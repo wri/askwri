@@ -1,71 +1,75 @@
-# AskWRI Model Inventory & Migration Plan
+# AskWRI model configuration & inventory
 
-**Scope:** every model the system calls, where it's configured, deprecation status (Aug 2026), and the recommended path. Stay within OpenAI for inference/generation; OCR/embed/rerank (Mistral/Cohere-via-Bedrock) are out of scope.
+**As of 2026-11-30.** Replaces the Aug-2026 migration plan: every id that plan named is retired,
+and no model id may live outside the two files below.
 
-## Inventory (Aug 2026, from source)
+## Mechanism: one registry per runtime
 
-**Inference — OpenAI** (all via `OPENAI_API_KEY`):
+The app tier and the search service are different processes in different runtimes, so each has
+exactly one place a model id is written down.
 
-| Job | File | Default | Override |
-|---|---|---|---|
-| Answer synthesis (user-facing) | `src/app/api/answer/route.ts` | `gpt-5.4` | `OPENAI_MODEL` (+ optional `gpt-5.4-nano` pre-filter, off) |
-| Why / batch-why | `why/route.ts`, `batch-why/route.ts` | `gpt-4o-mini` | `OPENAI_MODEL_WHY` → `OPENAI_MODEL` |
-| Relates / batch-relates | `batch-relates/route.ts` | `gpt-4o-mini` | `OPENAI_MODEL_RELATES` → `OPENAI_MODEL` |
-| Translation | `translate/route.ts` | `gpt-5-mini` | `OPENAI_MODEL_TRANSLATE` → `OPENAI_MODEL` |
-| Alignment | `alignment/route.ts` | `gpt-5-mini` | `OPENAI_MODEL_ALIGNMENT` → `OPENAI_MODEL` |
-| Worker: summaries + classify | `search-service/app/config.py:103` | `gpt-5.6-luna` (PR pending) | `WORKER_LLM_MODEL` |
-| Worker: query translation (disabled) | `config.py:96` | `gpt-5-mini` | `query_translation_model` |
+**App tier (Node) — `src/config/models.ts`**
 
-**Non-OpenAI (out of scope):** embeddings `cohere-embed-v4` (Bedrock `cohere.embed-v4:0`), rerank `cohere.rerank-v3-5:0`, OCR `mistral-ocr-latest` — all in `search-service/app/config.py`.
+| Export | Decides |
+|---|---|
+| `MODELS` | every id the code can be configured to run: tier, capability flags, $/1M |
+| `ASSIGNMENT` | the six tasks → the model each runs. Nothing else decides this |
+| `TASK_EFFORT`, `TASK_SERVICE_TIER`, `TASK_EVIDENCE` | the per-task knobs |
+| `LEVERS` (`MODEL_<TASK>`) + `resolveModel()` | the validated override: a lever naming an unregistered id throws at process load |
 
-**Cost/energy accounting:** `src/config/costs.ts` (default `openai/gpt-4o-mini`, stale `MODEL_PRICING`) and `src/config/energy.ts` (stale `MODEL_DEFAULTS`) — both fall back silently for unknown models.
+`src/lib/request-profile.ts` turns (task, model, input) into wire params.
+`src/__tests__/models-registry.test.ts` is the guard: assigned ids are known **and priced**, and
+no source file reads an `OPENAI_MODEL*` variable.
 
-**Terraform:** `worker_llm_model` in `variables.tf` (+ `qa.tfvars` pin pending). App-tier models come from `OPENAI_MODEL*` in the app task def's secret env.
+**Search service + ingestion worker (Python) — `search-service/app/config.py`**
 
-## Deprecation facts (OpenAI API docs, Aug 2026)
+`query_understanding_llm_model`, `query_translation_model`, `worker_llm_model` — the same three
+ids the worker and the request-path sidecars had hardcoded before.
+`search-service/tests/test_model_pins.py` is the guard: every OpenAI pin is a GPT-6 class id, and
+every `chat.completions.create` call declares its `reasoning_effort`.
 
-- `gpt-4o-mini` and `gpt-5-mini` **aliases are not deprecated in the API** — only dated snapshots retire (e.g. `gpt-5-mini-2025-08-07` → Dec 11 2026, replacement `gpt-5.6-terra`).
-- `gpt-4o-2024-05-13` retires Oct 23 2026 → `gpt-5.6-sol`.
-- GPT-4o/4.1/o4-mini retired from **ChatGPT** Feb 2026; **no API change then**.
-- Legacy ≠ broken, but migrate. OpenAI: "for new projects, start with gpt-5.6."
+**Rules that follow**
 
-## Current OpenAI models (Aug 2026)
+- A model id anywhere else is a bug: no `OPENAI_MODEL*` / `WORKER_LLM_MODEL` env vars, no
+  terraform default, no eval script with its own copy.
+- A reasoning model gets an explicit `reasoning_effort`. The GPT-6 class reasons by default when
+  the field is absent — measured 2026-11-27 on the real prompts: 5.0–6.4 s vs 0.9–1.1 s on the
+  understanding prompt, 18.9 s vs 1.98 s on the translate prompt, and a hard 400 wherever
+  `temperature` is set.
+- Retired ids stay in `MODELS` (known ≠ assigned) so a `MODEL_<TASK>` lever can back out to one.
 
-- `gpt-5.6` = `gpt-5.6-sol` — flagship, ~$5/$30/1M
-- `gpt-5.6-terra` — mid, ~$2/$12
-- `gpt-5.6-luna` — cost/high-volume, ~$0.20/$1.20
-- `gpt-5.4` / `gpt-5.4-mini` / `gpt-5.4-nano` (~$0.05/$0.40) — prev gen, current
+## Current inventory
 
-Structured Outputs (required by `chat_json`, `alignment`, `relates`) supported on all GPT-5.x.
+| Task | File | Model | Effort | Fast tier |
+|---|---|---|---|---|
+| answer synthesis | `src/config/models.ts` `ASSIGNMENT` | `gpt-6.1-terra` | low | yes |
+| answer pre-filter (flag off) | same | `gpt-6-luna` | none | no |
+| why / batch-why | same | `gpt-6-luna` | none | yes |
+| relates / batch-relates | same | `gpt-6-luna` | none | no |
+| alignment | same | `gpt-6.1-terra` | low | yes |
+| translate (passage translation) | same | `gpt-6-luna` | none | no |
+| query understanding sidecar | `search-service/app/config.py` | `gpt-6-luna` | none | no |
+| query translation (disabled) | same | `gpt-6-luna` | none | no |
+| worker: summaries, tagging, title_en, metadata | same | `gpt-6-luna` | none | no |
 
-## Recommended mapping
+Non-OpenAI, same config file: embeddings `cohere-embed-v4` (Bedrock `cohere.embed-v4:0`), rerank
+`cohere.rerank-v3-5:0`, OCR `mistral-ocr-latest`. Out of scope for this file's rule but priced in
+`search-service/app/usage_meter.py`.
 
-| Use case | Model | Eval-gated |
-|---|---|---|
-| Answer synthesis | `gpt-5.6` | **Yes** (tone/length side-by-side) |
-| Why / batch-why | `gpt-5.6-terra` | Yes (explanation spot-check) |
-| Relates / batch-relates | `gpt-5.6-luna` | Yes (extraction spot-check) |
-| Translation | `gpt-5.6-luna` | **Yes** (es/pt/zh spot-check) |
-| Alignment | `gpt-5.6-luna` | Yes (structured + timeout) |
-| Worker: summaries + classify | `gpt-5.6-luna` | Yes (scoped reclassify) |
-| Answer nano pre-filter | `gpt-5.4-nano` (keep) | No |
+**Terraform:** carries no model id. The worker's model reaches it only through
+`search-service/app/config.py`; the old `worker_llm_model` variable and `WORKER_LLM_MODEL` env
+injection were deleted (2026-11-30) so the settings module is the single source.
 
-**Global default** (currently missing): `gpt-5.6-luna` for most routes; `gpt-5.6` only for answer synthesis. Land via a shared `getOpenAIModel(route)` helper after the per-route PRs.
+**Sweepable on QA:** batch-why, batch-relates, alignment and translate take a per-request `model`
+override gated by `EVAL_MODEL_OVERRIDE_TOKEN` (`qa.tfvars`), so `npm run eval:routes` can compare
+two registered models on one frozen retrieval.
 
-**Sweepable on QA:** batch-why, batch-relates, alignment and translate take a per-request `model` override, gated by `EVAL_MODEL_OVERRIDE_TOKEN` in `qa.tfvars`, so `npm run eval:routes` can compare two models on one frozen retrieval.
+## Validation status
 
-## PR sequence
-
-1. **Worker → gpt-5.6-luna** (in flight). `config.py`, `variables.tf`, `qa.tfvars`, `topicsAdmin.ts` (EST_PER_DOC_COST 0.0008→0.0002). QA: scoped reclassify, check the log names the model.
-2. **Cost/energy accounting** — `costs.ts`/`energy.ts` defaults + price maps; `.env.example` `OPENAI_MODEL` off `gpt-4o-mini`.
-3. **Why/batch-why + relates** off `gpt-4o-mini` → `gpt-5.6-terra` / `gpt-5.6-luna`.
-4. **Translate + alignment** off `gpt-5-mini` → `gpt-5.6-luna`.
-5. **Answer synthesis** → `gpt-5.6` (eval-gated, user-facing).
-6. **Shared `getOpenAIModel(route)` helper** — the global default, after 3-5 land.
-
-## Open risks
-
-- Eval-gated: answer, translate — don't change without a QA eval on real content.
-- Eval harness (`gpt-4o*`, `claude-haiku-4-5`): not deployed; rerunning breaks on retired snapshots.
-- `query_translation_model` (disabled): the >3s timeout note is model-coupled; re-baseline if enabled.
-- Bedrock/Cohere/Mistral: out of scope here; same staleness check applies separately.
+- App tier: the `ASSIGNMENT` rows were measured against deployed QA on image `6ad67fc`
+  (`docs/superpowers/handoffs/2026-11-18-qa-baseline-models.md`) and the 6-class flips carry
+  evalset baselines (`evaluation/baselines/2026-11-18-*`).
+- Python sidecars and worker: **not eval-gated**. The 2026-11-30 switch to `gpt-6-luna` was
+  chosen on class tier, latency (above) and output shape (valid JSON on the same prompts), not on
+  retrieval quality. `npm run eval:qa` after the QA deploy is the check that is owed; the
+  understanding sidecar is flag-on only in QA, and query translation is disabled everywhere.

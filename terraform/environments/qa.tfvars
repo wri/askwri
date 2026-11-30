@@ -103,13 +103,11 @@ search_service_environment_variables = {
   "DEEP_RESCUE_MAX"                 = "10"
 }
 
-# Ingestion Worker LLM model: pin QA to the current small/fast classifier even
-# if the global default (variables.tf) is reverted. gpt-5.6-luna is the
-# cost tier of the newest (Feb 2026) GPT-5.6 line; supports structured
-# outputs via Chat Completions (required by worker/llm.py chat_json).
-worker_llm_model = "gpt-5.6-luna"
-
 # Ingestion Worker Environment Variables
+#
+# The worker's model comes from search-service/app/config.py (`worker_llm_model`)
+# — there is no WORKER_LLM_MODEL env var to pin here. The old pin named a GPT-5.6
+# id; one model source per the registry rule, the Python settings module.
 #
 # desired_count = 0: qa is a MIRROR, not an ingestion target. Both workers read
 # the shared askwri-data bucket, but each only lists its own intake_s3_prefix,

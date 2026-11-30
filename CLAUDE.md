@@ -105,7 +105,9 @@ flow; it was removed in #498 and README now points at the release runbook.
 
 ## Env vars
 See `.env.example`. DB: `DATABASE_URL` (or `DB_HOST/PORT/USER/PASSWORD/NAME`). Search:
-`SEARCH_SERVICE_URL`, `LLAMAINDEX_SERVICE_URL`. OpenAI: `OPENAI_API_KEY` (+ model overrides).
+`SEARCH_SERVICE_URL`, `LLAMAINDEX_SERVICE_URL`. OpenAI: `OPENAI_API_KEY`. Model ids are not env
+vars: the app tier's live mapping is `ASSIGNMENT` in `src/config/models.ts` (overridable by a
+validated `MODEL_<TASK>` lever), the search service's is `search-service/app/config.py`.
 Search-service: `RETRIEVAL_BACKEND` (`legacy`|`postgres`), `KEYWORD_BACKEND` (`sparse` default |
 `memory` legacy), `SPARSE_EN_HANDLES` (`false` default — English handles into sparse weights,
 must match across backfill shell + worker env), `DOCUMENTS_LOCAL_DIR`, `CACHE_DIR`,

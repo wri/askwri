@@ -101,6 +101,10 @@ def _translate_cached(query: str, languages: tuple, timeout_s: float) -> str:
     )
     resp = client.chat.completions.create(
         model=settings.query_translation_model,
+        # `none` because the volume tier reasons by default: at default effort
+        # gpt-5-mini spent 1664-1792 reasoning tokens and took 18.9s median
+        # here, luna at none takes 1.98s (measured 2026-11-27).
+        reasoning_effort="none",
         response_format={"type": "json_object"},
         messages=[
             {"role": "system", "content": _SYSTEM},
@@ -155,6 +159,7 @@ def _translate_answer_cached(query: str, languages: tuple, timeout_s: float) -> 
     )
     resp = client.chat.completions.create(
         model=settings.query_translation_model,
+        reasoning_effort="none",
         response_format={"type": "json_object"},
         messages=[
             {"role": "system", "content": _ANSWER_SYSTEM},
@@ -316,6 +321,7 @@ def _translate_grounded_cached(query: str, lang: str, terms: tuple,
     )
     resp = client.chat.completions.create(
         model=settings.query_translation_model,
+        reasoning_effort="none",
         response_format={"type": "json_object"},
         messages=[
             {"role": "system", "content": _GROUNDED_SYSTEM},
