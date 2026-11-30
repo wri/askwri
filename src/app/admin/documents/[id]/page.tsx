@@ -80,7 +80,7 @@ const EDITABLE: {
   {
     key: 'doi',
     label: 'DOI',
-    help: 'Digital Object Identifier — the permanent link publishers assign (e.g. https://doi.org/10.46830/…). Also used to match rows in CSV imports.',
+    help: 'Digital Object Identifier — the permanent link publishers assign (e.g. 10.46830/…). Also used to match rows in CSV imports.',
   },
   {
     key: 'authors',
