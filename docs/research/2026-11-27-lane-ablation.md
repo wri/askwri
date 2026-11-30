@@ -2,7 +2,9 @@
 
 **Date:** 2026-11-27
 **Status:** complete. Parts 1–3 measured (local diagnostic + A0/A1 on qa); Parts 4–5 the
-pre-registered A2 arm, also measured. Verdict: HOLD, no configuration dominates.
+pre-registered A2 arm, also measured. **Part 6 re-runs A2 with the sidecar on `gpt-6-luna`**
+(2026-11-30): same verdict, HOLD, and the sidecar model is not a factor. No configuration
+dominates.
 **Context:** cite_01 regresses on the default (flags-on) arm: 38.0 MAP vs 39.6 on the
 no-facet arm, and the 2026-11-24 promotion memo returned HOLD (cite_01 −2.0 pp,
 p95 +1.39 s). This diagnostic asks *which part* of the flags-on bundle costs the points.
@@ -288,3 +290,60 @@ cd search-service && ../../scripts/with-remote-env.sh qa bash -c '
 Wait for `Postgres-backed retrieval ready` before the first query — `/health` is up earlier and a
 query in that window returns 500. Assert the arm's env from the live task definition, not from the
 deploy workflow.
+
+## Part 6 — A2 re-run with the sidecar on `gpt-6-luna` (2026-11-30)
+
+**Why.** The sidecar moved off `gpt-5.4-mini` to `gpt-6-luna` (PR #538). A2 is the arm that
+isolates what the sidecar does, so it is the check that the swap did not change the bundle's
+verdict. Same pre-registered rule as Part 4, re-based on today's A0 rather than image `1eb671a`.
+
+**Arms.** Deployed QA, `EVAL_TARGET=https://qa.askwri-app.org`, two repeats per set. A2 is
+`2ffd3970` (PR #539: `QUERY_EXPANSION_LANES_ENABLED=false`, sidecar `true`), env asserted from
+task definition `askwri-app-qa-search-service:288`, not from the workflow. A0 was measured
+before it and restored after it (`f91102bf`, TD `:289`).
+
+**Note on `EVAL_EXPANSION=off`.** It is *not* A1. `understanding_active()` requires
+`request.expansion`, so the harness lever turns the deterministic tier off as well as the lanes
+and the sidecar — it is the **off** arm, which is why it reproduces the no-facet gate exactly.
+A1 and A2 are service-side env arms and need a deploy.
+
+| arm (2026-11-30) | sidecar model | cite_01 MAP / aR | cite_02 MAP / aR | cite_02 negatives | false pos. | p95 cite_01 / cite_02 |
+| A0 all-on | `gpt-6-luna` | 36.8 / 64.0 | **77.1** / 88.4 | 2/3 | 0 | 2.8–2.9 / 2.6–3.5 s |
+| off (gate arm) | — | 39.6 / 67.8 | 73.7 / 86.9 | 0/3 | 0 | 1.9 / 1.7 s |
+| **A2** lanes off, sidecar on | `gpt-6-luna` | **40.8 / 68.7** | 74.7 / 86.9 | **2/3** | 1 (`q5_micromobility`) | 5.6 cold → 2.2 warm / 3.7 cold → 2.4 warm |
+
+Both A2 repeats identical on MAP and aR, as Part 4 requires. A0 repeats 36.8 / 77.1, with a
+third run at 37.1 after the restore (0.3 pp run-to-run spread on this arm).
+
+**Rule applied against today's A0** (Part 4's thresholds are A0-relative):
+
+| # | criterion | threshold | A2 | verdict |
+| 1 | cite_01 MAP ≥ A0 + 1.0 | ≥ 37.8 | 40.8 | PASS |
+| 2 | cite_02 MAP ≥ A0 − 1.0 | ≥ 76.1 | 74.7 | **FAIL (−2.4)** |
+| 3 | no-facet gate both sets | pass | pass (39.6, 73.7) | PASS |
+| 4 | cite_02 negatives abstained | ≥ 2/3 | 2/3 | PASS |
+| 5 | positives falsely flagged | ≤ 1 | 1 | PASS |
+| 6 | p95 ≤ A0 per set | 2.9 / 3.5 s | 5.6 / 3.7 cold, 2.2 / 2.4 warm | **ambiguous** |
+
+### Verdict: HOLD — unchanged from Part 5
+
+Criterion 2 fails by the same mechanism as before, and criterion 6 keeps the same cold/warm
+ambiguity (first repeat pays the sidecar's cold start, second is warm; neither may be
+cherry-picked). A2 does not replace A0.
+
+**The result that matters: A2 with `gpt-6-luna` reproduces A2 with `gpt-5.4-mini` exactly** —
+40.8 / 68.7 and 74.7 / 86.9, negatives 2/3, the same single false positive on `q5_micromobility`.
+So Part 5's conclusion survives the model change: with the lanes off the sidecar's variants feed
+no lane, and the sidecar earns its latency only through abstention. The sidecar model is not a
+factor in this bundle.
+
+**Under lanes-on it is a small factor, in both directions.** A0 moved from the 2026-11-27
+evalset run (`ec9a0a24`, sidecar `gpt-5.4-mini`: cite_01 38.1 / cite_02 75.2) to today's
+`ef912454` (luna): cite_01 **−1.3**, cite_02 **+1.9**, net +0.6. Same shape of trade, slightly
+re-weighted — not an improvement to celebrate, and single runs on both sides. Only variants
+reach the retrieval path, and only when the lanes consume them.
+
+**What this does not settle.** Unchanged from Part 4: generalization beyond these 24 cases
+(#498 item 12), and the unretrieved-gold cases q1/q3/q7/q11. The A0/A2 comparison above is
+cross-commit (two images, same fixtures and corpus size 219), so the lanes-on deltas carry that
+caveat; the A2 arm itself was measured entirely within `2ffd3970`.
