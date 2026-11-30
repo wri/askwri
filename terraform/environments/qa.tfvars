@@ -87,7 +87,10 @@ search_service_environment_variables = {
   # positive case — cite_01 40.8/68.7, cite_02 74.7/86.9 — and failed the
   # pre-registered rule (cite_02 < 76.2). The sidecar restored abstentions only
   # (2/3) at a latency cost. The trade is lanes vs DOMAIN_EXPANSIONS; restored.
-  "QUERY_EXPANSION_LANES_ENABLED"   = "true"
+  # ABLATION ARM A2 (docs/research/2026-11-27-lane-ablation.md Part 4), 2026-11-30:
+  # lanes OFF, sidecar ON, re-run with the sidecar on gpt-6-luna. Restore to
+  # "true" as soon as the arm has been measured — this is not a proposal.
+  "QUERY_EXPANSION_LANES_ENABLED"   = "false"
   "QUERY_UNDERSTANDING_LLM_ENABLED" = "true"
   # EXPANSION_FACETS: which tag facets get a semantic retrieval lane. Code
   # default is topic-only (P2.5 byte-identical). Adding geography enables the
