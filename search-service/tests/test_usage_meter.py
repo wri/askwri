@@ -15,11 +15,11 @@ def test_record_without_start_is_noop():
 
 def test_token_call_priced_from_table():
     usage_meter.start()
-    # gpt-5-mini: $0.25/1M input, $2.00/1M output
-    usage_meter.record_tokens("query_translation", "gpt-5-mini",
+    # gpt-6-luna: $0.10/1M input, $0.50/1M output
+    usage_meter.record_tokens("query_translation", "gpt-6-luna",
                               input_tokens=1_000_000, output_tokens=500_000)
     s = usage_meter.summary()
-    assert s["total_usd"] == 1.25
+    assert s["total_usd"] == 0.35
     assert s["calls"][0]["call"] == "query_translation"
     assert s["calls"][0]["input_tokens"] == 1_000_000
 

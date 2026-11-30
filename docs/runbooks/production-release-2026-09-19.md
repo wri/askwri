@@ -835,6 +835,11 @@ against production's documents, and this release measures nothing about its cost
 Either pin `worker_llm_model` explicitly in `production.tfvars` (making it a recorded decision
 rather than an inherited default), or run an eval before the first production ingest.
 
+> **Superseded 2026-11-30.** The worker runs `gpt-6-luna`, and there is no `worker_llm_model`
+> variable left to pin: the id lives only in `search-service/app/config.py` (`worker_llm_model`),
+> priced in `usage_meter.py`. Still unevaluated against production's documents — the eval is owed,
+> the pin is no longer an option. See `docs/model-inventory-and-migration.md`.
+
 ### 8.3 `main` is still a downgrade trigger (H9)
 Either fast-forward `main` to the release commit (which itself fires a deploy — deliberately), or
 add a required reviewer to the `production` GitHub Environment. The Environment currently has

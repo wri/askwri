@@ -175,7 +175,7 @@ only (`topic_only=True`), and preserves protected rows. The status panel
 per-run total/done/error and cost. `retryReclassifyRun` resets terminal
 errors from one run preserving the original run ID.
 
-**Cost:** ~$0.0008 per document (`EST_PER_DOC_COST`, gpt-5-mini classify) —
+**Cost:** ~$0.00025 per document (`EST_PER_DOC_COST`, `gpt-6-luna` classify) —
 surfaced as an estimate before enqueue and tracked per run.
 
 ---

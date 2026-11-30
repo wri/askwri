@@ -1018,10 +1018,6 @@ resource "aws_ecs_task_definition" "ingestion_worker" {
             value = "http://search-service.${var.project_name}-${var.environment}.local:${var.search_service_container_port}"
           },
           {
-            name  = "WORKER_LLM_MODEL"
-            value = var.worker_llm_model
-          },
-          {
             # Python block-buffers stdout/stderr in a non-TTY container, so
             # log output (incl. caught exceptions from the embed/reclassify
             # sweeps) is stuck in a 4KB buffer and invisible in CloudWatch.

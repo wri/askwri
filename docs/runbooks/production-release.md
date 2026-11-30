@@ -101,7 +101,9 @@ actually being removed went unmentioned.
 **Terraform trap:** `git diff -- terraform/environments/` misses defaults changed in
 `terraform/infrastructure/variables.tf`. On 2026-09-19 that hid a change of
 `worker_llm_model` from `gpt-5-mini` to `gpt-5.6-luna`, which production inherits because
-`production.tfvars` never sets it. Diff all of `terraform/`.
+`production.tfvars` never sets it. Diff all of `terraform/`. (As of 2026-11-30 that variable no
+longer exists: the worker's model is `search-service/app/config.py`'s `worker_llm_model`, so a
+model change now shows up in the image diff, not in terraform at all.)
 
 ## 3. Freeze — BOTH environments
 
@@ -445,9 +447,10 @@ tables back. Never restore over a live instance.
 | translation pairs | flag off everywhere | sweep → review queue → eval gate first |
 | `container_memory` 1024 (prod) vs 512 (qa) | tfvars | prod has *more*. The cutover runbook's "qa runs 2048" is stale |
 
-`worker_llm_model` is **not** in this table — it is a `variables.tf` default that production
-silently inherits. Pin it explicitly in `production.tfvars` if you want it to be a decision
-rather than a side effect.
+`worker_llm_model` used to be a `variables.tf` default that production silently inherited. As of
+2026-11-30 the variable and its `WORKER_LLM_MODEL` env injection are deleted: the id lives only in
+`search-service/app/config.py`, so it rides with the image like any other code change and is visible
+in the diff. See `docs/model-inventory-and-migration.md`.
 
 ## 12. Standing items not yet discharged
 
@@ -470,8 +473,8 @@ rather than a side effect.
   ECS "stable" and the deployment circuit breaker are blind on the service that matters most.
 - **Secrets Manager migration.** `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `DB_PASSWORD`,
   `SESSION_SECRET` sit in task-definition `environment` entries rather than a `secrets` block.
-- **`worker_llm_model = gpt-5.6-luna`** has been live on production since 2026-09-19 and has
-  never been evaluated against production documents.
+- **`worker_llm_model` (`gpt-6-luna` as of 2026-11-30, `gpt-5.6-luna` before that)** has been live
+  on production since 2026-09-19 and has never been evaluated against production documents.
 - **Dead env vars** with no code reference: `HOTJAR_ID` and `LLAMA_CLOUD_API_KEY` on the
   search-service, `LLAMA_CLOUD_API_KEY` and `NEXT_PUBLIC_HOTJAR_ID` on the app. Removing them
   means editing GitHub Environment secrets and letting Terraform re-render, which triggers a

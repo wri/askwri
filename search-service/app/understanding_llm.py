@@ -70,6 +70,11 @@ def build_understanding_llm(query: str) -> dict | None:
         )
         resp = client.chat.completions.create(
             model=settings.query_understanding_llm_model,
+            # `none` is required, not an optimisation: this prompt sends
+            # temperature=0, which a reasoning model rejects unless an effort
+            # is given, and the default effort costs 5.0-6.4s here against
+            # 0.9-1.1s at none (measured 2026-11-27) under a 4.0s timeout.
+            reasoning_effort="none",
             temperature=0,  # Reduces variation; does not guarantee determinism.
             response_format={"type": "json_object"},
             messages=[
