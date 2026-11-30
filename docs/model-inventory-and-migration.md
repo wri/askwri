@@ -69,7 +69,14 @@ two registered models on one frozen retrieval.
 - App tier: the `ASSIGNMENT` rows were measured against deployed QA on image `6ad67fc`
   (`docs/superpowers/handoffs/2026-11-18-qa-baseline-models.md`) and the 6-class flips carry
   evalset baselines (`evaluation/baselines/2026-11-18-*`).
-- Python sidecars and worker: **not eval-gated**. The 2026-11-30 switch to `gpt-6-luna` was
-  chosen on class tier, latency (above) and output shape (valid JSON on the same prompts), not on
-  retrieval quality. `npm run eval:qa` after the QA deploy is the check that is owed; the
-  understanding sidecar is flag-on only in QA, and query translation is disabled everywhere.
+- Python sidecars and worker: **not eval-gated**, but no longer unmeasured either.
+  - The 2026-11-30 switch to `gpt-6-luna` was chosen on class tier, latency (above) and output
+    shape (valid JSON on the same prompts).
+  - Understanding sidecar: the pre-registered A2 arm re-run with luna reproduced the
+    `gpt-5.4-mini` result exactly (40.8 / 68.7 and 74.7 / 86.9, 2/3 abstained, one false
+    positive) — the sidecar model is not a retrieval factor with lanes off
+    (`docs/research/2026-11-27-lane-ablation.md` Part 6).
+  - Ingestion worker: 6-document spot-check through the deployed QA worker (2 en, 2 zh, 2 es),
+    0 errors, `model_version = gpt-6-luna` on every row, 28 of 29 topic tags semantically
+    unchanged, one document less specific. No eval; no production-document check.
+  - Query translation is disabled everywhere, so its model has no live exposure.

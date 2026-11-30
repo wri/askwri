@@ -475,6 +475,13 @@ in the diff. See `docs/model-inventory-and-migration.md`.
   `SESSION_SECRET` sit in task-definition `environment` entries rather than a `secrets` block.
 - **`worker_llm_model` (`gpt-6-luna` as of 2026-11-30, `gpt-5.6-luna` before that)** has been live
   on production since 2026-09-19 and has never been evaluated against production documents.
+  The 2026-11-30 swap got a **6-document spot-check on QA**, not an eval: 2 en, 2 zh, 2 es
+  re-classified through the deployed worker, 0 errors, every row written with
+  `model_version = gpt-6-luna`, 28 of 29 prior topic tags re-derived with the same meaning,
+  confidences 0.78–1.00 and shifts ≤ 0.07. One document (`Chengdu private vehicle strategies`)
+  came back less specific — `Public Transit`/`Urban Mobility` → `Transportation`/`Urban Planning`.
+  Treat that as a quality judgement to revisit, not a regression. Still owed: an eval against
+  production's own documents.
 - **Dead env vars** with no code reference: `HOTJAR_ID` and `LLAMA_CLOUD_API_KEY` on the
   search-service, `LLAMA_CLOUD_API_KEY` and `NEXT_PUBLIC_HOTJAR_ID` on the app. Removing them
   means editing GitHub Environment secrets and letting Terraform re-render, which triggers a
