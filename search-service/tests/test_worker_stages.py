@@ -970,7 +970,12 @@ class TestParseCache:
         (work / "texts" / "abc123.json").write_text(json.dumps(
             {"full_text": "batch text", "page_boundaries": [{"page": 1, "end_pos": 10}]}))
         (work / "manifest.json").write_text(json.dumps(
-            {"fingerprint": policy.fingerprint(), "stamp": stamp, "docs": {}, "skipped": []}))
+            {"fingerprint": policy.fingerprint(), "stamp": stamp,
+             # load only reads what the manifest declares (fix wave 2): the
+             # text file above is only a load target because the hash is here.
+             "docs": {"abc123": {"document_id": str(doc_id), "external_id": "test-doc",
+                                 "pages": 1, "blank": [], "layer_chars": {"1": 10}}},
+             "skipped": []}))
 
         enqueued = []
         monkeypatch.setattr("worker.queue.enqueue",

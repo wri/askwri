@@ -28,6 +28,7 @@ the repo root, hence the inner cd:
 """
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -81,6 +82,9 @@ def chunk_requests(reqs: list, max_bytes: int = BATCH_MAX_BYTES,
 
 
 def check_budget(pages_to_send: int, budget_usd: float) -> float:
+    if not (math.isfinite(budget_usd) and budget_usd > 0):
+        raise SystemExit(f"budget must be a positive finite dollar amount, got {budget_usd!r}; "
+                         "nothing submitted")
     est = pages_to_send * EST_USD_PER_PAGE
     if est > budget_usd:
         raise SystemExit(f"estimated ${est:,.0f} for {pages_to_send} pages exceeds the "
@@ -92,6 +96,9 @@ def load_manifest(work: Path) -> dict:
     m = json.loads((work / "manifest.json").read_text())
     if m["fingerprint"] != policy.fingerprint():
         raise SystemExit("the parse policy changed since `plan` ran; start a new WORK dir")
+    if m["stamp"] != stamp_model():
+        raise SystemExit(f"the parse model changed since `plan` ran "
+                         f"(plan used {m['stamp']}, now {stamp_model()}); start a new WORK dir")
     return m
 
 
@@ -186,6 +193,11 @@ def _results(work: Path) -> dict[str, dict]:
 
 
 def cmd_retry(work: Path, budget_usd: float) -> None:
+    state_path = work / "batches.json"
+    if state_path.exists() and any(not b.get("fetched")
+                                   for b in json.loads(state_path.read_text())):
+        raise SystemExit("a submitted batch has not been fetched; run `fetch` before `retry` "
+                         "(resubmitting now would double-spend)")
     m = load_manifest(work)
     res = _results(work)
     bad = set()
@@ -265,7 +277,10 @@ def cmd_assemble(work: Path) -> None:
                 per_page[n] = (r["finish"], r["text"])
         full, bounds, problems = assemble_doc(d, per_page)
         if problems:
-            incomplete.append({"external_id": d["external_id"], "problems": problems[:5]})
+            incomplete.append({"content_hash": h, "external_id": d["external_id"],
+                               "problems": problems[:5]})
+            # A text file from a previous run must not survive a re-assemble.
+            (work / "texts" / f"{h}.json").unlink(missing_ok=True)
             continue
         html += policy.has_html_table(full)
         _save(work / "texts", f"{h}.json", {"full_text": full, "page_boundaries": bounds})
@@ -282,14 +297,21 @@ def cmd_load(work: Path, apply: bool, batch_size: int) -> None:
     from worker.queue import enqueue
     m = load_manifest(work)
     stamp = m["stamp"]
-    hashes = [p.stem for p in (work / "texts").glob("*.json")]
+    inc_path = work / "incomplete.json"
+    incomplete = ({e["content_hash"] for e in json.loads(inc_path.read_text())
+                   if "content_hash" in e} if inc_path.exists() else set())
+    # Only what the manifest declares and assembled cleanly; a text file on
+    # disk for anything else is stale and must never be loaded.
+    hashes = [h for h in m["docs"]
+              if (work / "texts" / f"{h}.json").exists() and h not in incomplete]
     with get_pool().connection() as conn:
         rows = conn.execute(
-            """SELECT d.id, d.content_hash, t.parse_backend, t.parse_model
+            """SELECT d.id, d.content_hash, t.parse_backend, t.parse_model, t.parsed_content_hash
                FROM documents d LEFT JOIN document_texts t ON t.document_id = d.id
                WHERE d.status <> 'withdrawn' AND d.content_hash = ANY(%s)""",
             (hashes,)).fetchall()
-    todo = [(doc_id, h) for doc_id, h, b, mod in rows if (b, mod) != ("sonnet", stamp)]
+    todo = [(doc_id, h) for doc_id, h, b, mod, pch in rows
+            if (b, mod, pch) != ("sonnet", stamp, h)]
     print(f"{len(rows)} target documents match by content_hash; {len(todo)} to load "
           f"({len(rows) - len(todo)} already carry {stamp})")
     if not apply:
@@ -300,6 +322,15 @@ def cmd_load(work: Path, apply: bool, batch_size: int) -> None:
         with get_pool().connection() as conn:
             with conn.transaction():
                 for doc_id, h in group:
+                    # Re-check the row inside the transaction: it may have
+                    # changed (or been withdrawn) since the outer SELECT.
+                    row = conn.execute(
+                        "SELECT content_hash, status FROM documents WHERE id = %s",
+                        (doc_id,)).fetchone()
+                    if row is None or row[0] != h or row[1] == "withdrawn":
+                        print(f"skipped {doc_id}: the row changed since planning; not loaded",
+                              flush=True)
+                        continue
                     t = json.loads((work / "texts" / f"{h}.json").read_text())
                     conn.execute(
                         """INSERT INTO document_texts
