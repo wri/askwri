@@ -524,9 +524,9 @@ class TestWorkerPipeline:
     def test_reingest_makes_exactly_one_ocr_call(self, pipeline_test_db, monkeypatch, tmp_path):
         """Issue #310 follow-up (Fix 1): a full ingest followed by a re-ingest of
         the SAME bytes under the SAME parser must call OCR exactly once. Runs on
-        the mistral backend because that is qa's configuration — the OCR call is
-        stubbed, so what is counted is the call the cache is meant to eliminate.
-        Every other stage still runs on the re-ingest (that is the point)."""
+        the sonnet backend — the parse call is stubbed, so what is counted is the
+        call the cache is meant to eliminate. Every other stage still runs on
+        the re-ingest (that is the point)."""
         with psycopg.connect(pipeline_test_db) as conn:
             _seed_tags(conn)
 
@@ -540,9 +540,9 @@ class TestWorkerPipeline:
                 [{"page": 1, "end_pos": 58}, {"page": 2, "end_pos": 122}],
             )
 
-        monkeypatch.setenv("PARSE_BACKEND", "mistral")
-        monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
-        monkeypatch.setattr("worker.stages.parse._parse_pdf_mistral", fake_ocr)
+        monkeypatch.setenv("PARSE_BACKEND", "sonnet")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+        monkeypatch.setattr("worker.stages.parse._parse_pdf", fake_ocr)
 
         _run_full_pipeline(monkeypatch, tmp_path)
         assert len(ocr_calls) == 1, f"first ingest should OCR once, got {len(ocr_calls)}"
