@@ -74,6 +74,16 @@ def test_non_retryable_status_stops_at_once(monkeypatch, settings, status):
     assert len(api.bodies) == 1
 
 
+def test_fatal_error_names_the_page_not_the_upstream_body(monkeypatch, settings):
+    secret = "sk-or-fake-leaked-credential-12345"
+    install(monkeypatch, Resp(400, {"error": {"message": "no"}, "echo": secret}))
+    with pytest.raises(openrouter.FatalParseError) as exc:
+        openrouter.parse_page(settings, PAGE)
+    assert "page 4" in str(exc.value)
+    assert "no" in str(exc.value)
+    assert secret not in str(exc.value)
+
+
 def test_another_provider_or_model_is_fatal(monkeypatch, settings):
     install(monkeypatch, ok("t", provider="SomeHost"))
     with pytest.raises(openrouter.FatalParseError, match="provider"):
@@ -157,3 +167,15 @@ def test_missing_key_refuses_to_start():
     with pytest.raises(SystemExit, match="OPENROUTER_API_KEY"):
         document.check_parse_config(Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("")))
     document.check_parse_config(Settings(parse_backend="pypdf"))  # no key needed
+
+
+def test_model_route_mismatch_refuses_to_start():
+    with pytest.raises(SystemExit, match="PARSE_MODEL.*PARSE_OPENROUTER_MODEL"):
+        document.check_parse_config(
+            Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("sk-or-test"),
+                     parse_model="claude-sonnet-5-5",
+                     parse_openrouter_model="anthropic/claude-sonnet-4"))
+
+
+def test_default_model_pair_passes_the_config_check():
+    document.check_parse_config(Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("sk-or-test")))

@@ -1,5 +1,6 @@
 """A whole document under the parse policy: pages in parallel, all or nothing."""
 import logging
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -14,8 +15,17 @@ logger = logging.getLogger(__name__)
 def check_parse_config(settings) -> None:
     """At worker start: a misconfigured parser stops the worker rather than
     failing every job it claims."""
-    if settings.parse_backend == "sonnet" and not settings.openrouter_api_key.get_secret_value():
-        raise SystemExit("PARSE_BACKEND=sonnet requires OPENROUTER_API_KEY; refusing to start")
+    if settings.parse_backend == "sonnet":
+        if not settings.openrouter_api_key.get_secret_value():
+            raise SystemExit("PARSE_BACKEND=sonnet requires OPENROUTER_API_KEY; refusing to start")
+        # Same rule as tests/test_model_pins.py:test_parser_routes_name_the_same_model:
+        # the stamp records parse_model, the call goes to parse_openrouter_model.
+        expected = "anthropic/" + re.sub(r"-(\d+)-(\d+)$", r"-\1.\2", settings.parse_model)
+        if settings.parse_openrouter_model != expected:
+            raise SystemExit(
+                f"PARSE_MODEL={settings.parse_model} and "
+                f"PARSE_OPENROUTER_MODEL={settings.parse_openrouter_model} name different models "
+                f"(expected route {expected}); fix PARSE_MODEL/PARSE_OPENROUTER_MODEL")
 
 
 def parse_document(content: bytes) -> tuple[str, list]:

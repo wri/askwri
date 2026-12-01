@@ -37,6 +37,18 @@ class _Retryable(Exception):
         self.retry_after = retry_after
 
 
+def _error_detail(r) -> str:
+    """The upstream's own error message, capped at 200 chars. Never r.text:
+    a raw body can carry page content or an echoed credential into logs and
+    persisted job errors."""
+    try:
+        err = r.json().get("error")
+        msg = err.get("message") if isinstance(err, dict) else err
+        return msg[:200] if isinstance(msg, str) else ""
+    except Exception:
+        return ""
+
+
 def _auth_header(settings) -> str:
     # Never an f-string on the SecretStr itself: that renders '**********'.
     return f"Bearer {settings.openrouter_api_key.get_secret_value()}"
@@ -58,7 +70,9 @@ def _call(settings, page: SourcePage) -> tuple[str, str, float]:
     if r.status_code in RETRYABLE_STATUS:
         raise _Retryable(f"HTTP {r.status_code}", r.headers.get("Retry-After"))
     if r.status_code != 200:
-        raise FatalParseError(f"OpenRouter HTTP {r.status_code}: {r.text[:300]}")
+        detail = _error_detail(r)
+        raise FatalParseError(f"OpenRouter HTTP {r.status_code}: {detail}" if detail
+                              else f"OpenRouter HTTP {r.status_code}")
     body = r.json()
     served = body.get("model") or ""
     if served != settings.parse_openrouter_model:
@@ -83,6 +97,8 @@ def parse_page(settings, page: SourcePage) -> tuple[str, float]:
             last = str(exc)
             _backoff(attempt, exc.retry_after)
             continue
+        except FatalParseError as exc:
+            raise FatalParseError(f"page {page.number}: {exc}") from exc
         except requests.RequestException as exc:
             last = type(exc).__name__
             _backoff(attempt, None)
