@@ -24,7 +24,10 @@ _FINISH = {"end_turn": "stop", "stop_sequence": "stop", "max_tokens": "length"}
 
 
 class FatalParseError(RuntimeError):
-    """Retrying cannot help; stop the whole document."""
+    """Retrying cannot help; stop the whole document. Carries the billed cost of
+    the attempts already paid for, so a failure does not hide spend."""
+
+    cost = 0.0
 
 
 class PageError(RuntimeError):
@@ -104,7 +107,9 @@ def parse_page(settings, page: SourcePage) -> tuple[str, float]:
                 _backoff(attempt, exc.retry_after)
             continue
         except FatalParseError as exc:
-            raise FatalParseError(f"page {page.number}: {exc}") from exc
+            wrapped = FatalParseError(f"page {page.number}: {exc}")
+            wrapped.cost = cost + getattr(exc, "cost", 0.0)
+            raise wrapped from exc
         except requests.RequestException as exc:
             last = type(exc).__name__
             if attempt < attempts:

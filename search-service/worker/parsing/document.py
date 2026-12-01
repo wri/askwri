@@ -49,9 +49,18 @@ def parse_document(content: bytes) -> tuple[str, list]:
 
     with ThreadPoolExecutor(max_workers=settings.parse_concurrency) as pool:
         futures = [pool.submit(run, p) for p in todo]
+        done: set = set()
         try:
             for f in as_completed(futures):
-                number, text, c = f.result()
+                try:
+                    number, text, c = f.result()
+                except Exception as exc:
+                    # A failed page still billed for its paid attempts; count it
+                    # before the document fails so the spend is not invisible.
+                    cost += getattr(exc, "cost", 0.0)
+                    done.add(f)
+                    raise
+                done.add(f)
                 cost += c
                 if text is not None:
                     texts[number] = text
@@ -61,6 +70,16 @@ def parse_document(content: bytes) -> tuple[str, list]:
             stop.set()
             for f in futures:
                 f.cancel()
+            # Pages already in flight finish and are billed; collect their cost
+            # too, so the failure log does not under-report spend.
+            for f in futures:
+                if f in done or f.cancelled():
+                    continue
+                try:
+                    _, _, c = f.result()
+                except Exception as exc:
+                    c = getattr(exc, "cost", 0.0)
+                cost += c
             logger.info("sonnet parse failed: %d pages (%d blank, skipped), %d sent, "
                         "billed $%.4f for the pages that returned",
                         len(pages), len(pages) - len(todo), len(todo), cost)

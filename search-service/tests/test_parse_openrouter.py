@@ -227,3 +227,53 @@ def test_model_route_mismatch_refuses_to_start():
 
 def test_default_model_pair_passes_the_config_check():
     document.check_parse_config(Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("sk-or-test")))
+
+def test_fatal_error_carries_the_cost_of_attempts_already_billed(monkeypatch, settings):
+    """A page that billed one failed attempt then hit a fatal error must report
+    that spend, or a failed document's cost vanishes from the log."""
+    install(monkeypatch, ok("half", finish="max_tokens", cost=0.02), Resp(400, {"error": {"message": "no"}}))
+    with pytest.raises(openrouter.FatalParseError) as exc:
+        openrouter.parse_page(settings, PAGE)
+    assert exc.value.cost == 0.02
+    assert "page 4" in str(exc.value)
+
+
+def test_failed_document_counts_the_failing_pages_cost(monkeypatch, settings, caplog):
+    monkeypatch.setattr(document, "get_settings", lambda: settings)
+    monkeypatch.setattr(document, "split_pages", lambda c: _pages(2))
+
+    def fake(s, p):
+        if p.number == 2:
+            err = openrouter.PageError("page 2: refusal")
+            err.cost = 0.03
+            raise err
+        return "ok", 0.01
+
+    monkeypatch.setattr(document, "parse_page", fake)
+    with caplog.at_level("INFO"):
+        with pytest.raises(openrouter.PageError):
+            document.parse_document(b"%PDF-")
+    assert "billed $0.0400" in caplog.text
+
+
+def test_failed_document_counts_pages_still_in_flight(monkeypatch, settings, caplog):
+    """A failure must not hide the spend of pages already billed on other threads."""
+    import time
+    monkeypatch.setattr(document, "get_settings", lambda: settings)
+    monkeypatch.setattr(document, "split_pages", lambda c: _pages(3))
+
+    def fake(s, p):
+        if p.number == 2:
+            err = openrouter.PageError("page 2: refusal")
+            err.cost = 0.03
+            raise err
+        if p.number == 1:
+            time.sleep(0.05)
+            return "slow", 0.01
+        return "ok", 0.02
+
+    monkeypatch.setattr(document, "parse_page", fake)
+    with caplog.at_level("INFO"):
+        with pytest.raises(openrouter.PageError):
+            document.parse_document(b"%PDF-")
+    assert "billed $0.0600" in caplog.text
