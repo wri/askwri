@@ -20,9 +20,10 @@ Three sources merge into the container `environment` (see
 `terraform/infrastructure/ecs.tf`): terraform-static keys, an optional tfvars
 map, and `jsondecode(var.<...>_secret_env)` — the GitHub secret. For the
 ingestion worker the secret carries **8 keys** (the live task def's 14 minus 6
-terraform-static ones): `MISTRAL_API_KEY`, `OPENAI_API_KEY`, `DATABASE_URL`,
+terraform-static ones): `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `DATABASE_URL`,
 `PARSE_BACKEND`, `AWS_RETRY_MODE`, `AWS_MAX_ATTEMPTS`, `BEDROCK_EMBED_MODEL_ID`,
-`BEDROCK_EMBED_BATCH_SIZE`.
+`BEDROCK_EMBED_BATCH_SIZE`. (`OPENROUTER_API_KEY` replaced `MISTRAL_API_KEY`
+when the parser moved to Claude Sonnet 5.5 via OpenRouter, 2026-12-01.)
 
 **Secret scope differs by environment — this is load-bearing:**
 
@@ -80,7 +81,9 @@ the secret-rebuild script and verifies the result; the human runs the script
    rotated key swapped, nothing printed. Run in **your own terminal, not the
    Claude `!` prefix** — the new key must not enter the transcript. The script:
    - validates the new key against the provider API (status only) so a typo can
-     never reach the worker;
+     never reach the worker — for `OPENROUTER_API_KEY` that is
+     `GET https://openrouter.ai/api/v1/key` with the key as bearer, checking
+     the returned status only;
    - reads the current 8 values from the live task def;
    - rebuilds the JSON by an explicit key allowlist (not subtraction), asserts
      exactly 8 keys and that the rotated value actually changed;
@@ -96,7 +99,7 @@ the secret-rebuild script and verifies the result; the human runs the script
      across the old and new task-def revisions (digests only, never the value):
      ```
      aws ecs describe-task-definition --task-definition <family>:<rev> \
-       --query "taskDefinition.containerDefinitions[].environment[] | [?name=='MISTRAL_API_KEY'].value | [0]" \
+       --query "taskDefinition.containerDefinitions[].environment[] | [?name=='OPENROUTER_API_KEY'].value | [0]" \
        --output text | shasum -a 256
      ```
      Different, non-empty digests = the new value is live. (An all-`e3b0c442…`

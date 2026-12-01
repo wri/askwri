@@ -14,12 +14,10 @@ Backends:
              creds; async S3-in/S3-out)
   gemini   — Gemini vision parse to markdown (needs GEMINI_API_KEY;
              GEMINI_PARSE_MODEL overrides the default model id)
-  mistral  — Mistral OCR API (needs MISTRAL_API_KEY)
 
 Run: cd search-service && ./venv/bin/python -m scripts.parse_fixture <backend>
 Score afterwards with scripts/score_parse_fixture.py.
 """
-import base64
 import json
 import os
 import sys
@@ -38,28 +36,6 @@ def parse_pypdf(pdf_bytes: bytes, doc: dict) -> dict:
 
     full_text, boundaries = _parse_pdf(pdf_bytes)
     return {"full_text": full_text, "pages_parsed": len(boundaries)}
-
-
-def parse_mistral(pdf_bytes: bytes, doc: dict) -> dict:
-    import requests
-
-    api_key = os.environ.get("MISTRAL_API_KEY")
-    if not api_key:
-        raise RuntimeError("MISTRAL_API_KEY not set")
-    data_uri = ("data:application/pdf;base64,"
-                + base64.b64encode(pdf_bytes).decode())
-    r = requests.post(
-        "https://api.mistral.ai/v1/ocr",
-        headers={"Authorization": f"Bearer {api_key}"},
-        json={"model": os.environ.get("MISTRAL_OCR_MODEL", "mistral-ocr-latest"),
-              "document": {"type": "document_url", "document_url": data_uri}},
-        timeout=900,
-    )
-    r.raise_for_status()
-    pages = r.json().get("pages", [])
-    markdown = "\n\n".join(p.get("markdown", "") for p in pages)
-    return {"full_text": markdown, "markdown": markdown,
-            "pages_parsed": len(pages)}
 
 
 def parse_gemini(pdf_bytes: bytes, doc: dict) -> dict:
@@ -147,7 +123,7 @@ def parse_bda(pdf_bytes: bytes, doc: dict) -> dict:
 
 
 BACKENDS = {"pypdf": parse_pypdf, "bda": parse_bda,
-            "gemini": parse_gemini, "mistral": parse_mistral}
+            "gemini": parse_gemini}
 
 
 def main():

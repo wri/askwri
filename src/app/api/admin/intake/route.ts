@@ -12,11 +12,9 @@ export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
 
 const MAX_FILES = 20
-// 100MB. This is NOT the parse limit: Mistral OCR still rejects documents over
-// 50MB (MISTRAL_MAX_BYTES in worker/stages/parse.py). The gap is covered by the
-// parse-side Ghostscript shrink, which downsamples raster imagery to 300 dpi for
-// the OCR submission while S3 keeps the original file (#310 follow-up, Fix 2).
-// Measured on an 85MB 90-page image-heavy PDF: 23MB out in 13s, no pages lost.
+// 100MB. The parser no longer limits document size: it sends one page per
+// request (search-service/worker/parsing/), refusing only a single page over
+// ~22MB. This cap exists because this route buffers the whole upload in memory.
 //
 // This route is EXCLUDED from the proxy matcher (src/proxy.ts), so
 // next.config.js experimental.proxyClientMaxBodySize does NOT apply here and
@@ -26,8 +24,6 @@ const MAX_FILES = 20
 // truncation and the two in-memory copies that OOM-killed the 512MB qa task.
 // MAX_REQUEST_BYTES below is what bounds the body now.
 //
-// Above 100MB the shrink may not reach 50MB; the worker then fails the job with
-// a message naming the sizes, which surfaces in the review queue.
 const MAX_FILE_BYTES = 100 * 1024 * 1024
 // Content-Length ceiling for one request. The client sends one file per
 // request, so this is MAX_FILE_BYTES plus room for multipart framing

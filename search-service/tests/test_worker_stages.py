@@ -9,7 +9,6 @@ Uses the same hermetic pattern as test_worker_queue.py:
 Skip guard: requires DATABASE_URL (same convention as other DB tests).
 """
 import hashlib
-import json as json_mod
 import os
 import shutil
 import subprocess
@@ -21,6 +20,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from tests.conftest import _check_db_required
+from worker.parsing.policy import POLICY_VERSION
 
 # ---------------------------------------------------------------------------
 # Module-level loud-skip guard
@@ -662,9 +662,11 @@ class TestParseStage:
 
 
 class TestParseCache:
-    """Issue #310 follow-up (Fix 1): an unchanged PDF parsed by an unchanged
-    backend must not be re-OCR'd. Validity = same bytes + same parser, recorded
-    in document_texts.parsed_content_hash / parse_backend / parse_model."""
+    """Issue #310 follow-up (Fix 1): stored text is re-used whenever its
+    parsed_content_hash matches the document's content_hash and it came from a
+    model parser (mistral or sonnet, any model or policy version) or the
+    current backend. A hit keeps the row's ORIGINAL stamps; re-parsing is
+    deliberate only (changed bytes, a cleared stamp, FORCE_REPARSE=true)."""
 
     def _setup_pdf(self, tmp_path, monkeypatch, backend="pypdf"):
         intake_dir = tmp_path / "intake"
@@ -774,60 +776,57 @@ class TestParseCache:
         assert parsed == [1], "changed content_hash must miss the cache"
         assert self._stamps(stages_test_db, doc_id)[0] == "different", "re-parse re-stamps the new hash"
 
-    def test_cache_miss_on_backend_change(self, tmp_path, stages_test_db, monkeypatch):
-        """(b) A backend flip (pypdf<->mistral) invalidates stored text even
-        though the bytes are unchanged — the two parsers produce different text."""
-        self._setup_pdf(tmp_path, monkeypatch)
+    def _seed(self, tmp_path, monkeypatch, stages_test_db, text, backend, model, parsed_hash="abc123"):
+        self._setup_pdf(tmp_path, monkeypatch, backend="sonnet")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
         self._count_llm(monkeypatch, [])
-
         with psycopg.connect(stages_test_db) as conn:
             doc_id = _insert_document(conn, s3_key="documents/sample.pdf")
+            conn.execute(
+                """INSERT INTO document_texts (document_id, full_text, page_boundaries, char_count,
+                                               parsed_content_hash, parse_backend, parse_model)
+                   VALUES (%s, %s, '[]', %s, %s, %s, %s)""",
+                (doc_id, text, len(text), parsed_hash, backend, model))
+        return doc_id
 
+    def test_mistral_text_is_reused_under_sonnet_and_keeps_its_stamp(self, tmp_path, stages_test_db, monkeypatch):
+        """Existing Mistral text is re-used, not re-parsed, and stays labelled mistral."""
+        doc_id = self._seed(tmp_path, monkeypatch, stages_test_db,
+                            "mistral text", "mistral", "mistral-ocr-latest")
+        self._forbid_parse(monkeypatch)
         from worker.stages.parse import run
-        assert run(doc_id) is None
+        run(doc_id)
+        assert self._stamps(stages_test_db, doc_id) == (
+            "abc123", "mistral", "mistral-ocr-latest", "mistral text")
 
-        monkeypatch.setenv("PARSE_BACKEND", "mistral")
-        monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
-        from app.config import get_settings
-        get_settings.cache_clear()
-
-        monkeypatch.setattr("worker.stages.parse._parse_pdf_mistral",
-                            lambda content: ("OCR text from mistral", [{"page": 1, "end_pos": 21}]))
-        assert run(doc_id) is None
-
-        parsed_hash, backend, model, text = self._stamps(stages_test_db, doc_id)
-        assert text == "OCR text from mistral", "backend flip must re-parse, not reuse pypdf text"
-        assert (backend, model) == ("mistral", "mistral-ocr-latest"), (
-            f"stamps must record the new parser, got {backend!r}/{model!r}"
-        )
-        assert parsed_hash == "abc123"
-
-    def test_cache_miss_on_model_change(self, tmp_path, stages_test_db, monkeypatch):
-        """(b) Same backend, upgraded OCR model → miss (new model, new text)."""
-        self._setup_pdf(tmp_path, monkeypatch, backend="mistral")
-        monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
-        monkeypatch.setenv("MISTRAL_OCR_MODEL", "mistral-ocr-2505")
-        from app.config import get_settings
-        get_settings.cache_clear()
-        self._count_llm(monkeypatch, [])
-        monkeypatch.setattr("worker.stages.parse._parse_pdf_mistral",
-                            lambda content: ("v1 text", [{"page": 1, "end_pos": 7}]))
-
-        with psycopg.connect(stages_test_db) as conn:
-            doc_id = _insert_document(conn, s3_key="documents/sample.pdf")
-
+    def test_pypdf_text_is_not_reused_under_sonnet(self, tmp_path, stages_test_db, monkeypatch):
+        doc_id = self._seed(tmp_path, monkeypatch, stages_test_db, "layer text", "pypdf", "")
+        monkeypatch.setattr("worker.stages.parse._parse_pdf",
+                            lambda c: ("sonnet text", [{"page": 1, "end_pos": 11}]))
         from worker.stages.parse import run
-        assert run(doc_id) is None
-        assert self._stamps(stages_test_db, doc_id)[2] == "mistral-ocr-2505"
+        run(doc_id)
+        assert self._stamps(stages_test_db, doc_id) == (
+            "abc123", "sonnet", f"claude-sonnet-5-5+{POLICY_VERSION}", "sonnet text")
 
-        monkeypatch.setenv("MISTRAL_OCR_MODEL", "mistral-ocr-2510")
-        get_settings.cache_clear()
-        monkeypatch.setattr("worker.stages.parse._parse_pdf_mistral",
-                            lambda content: ("v2 text", [{"page": 1, "end_pos": 7}]))
-        assert run(doc_id) is None
+    def test_policy_bump_does_not_reparse(self, tmp_path, stages_test_db, monkeypatch):
+        doc_id = self._seed(tmp_path, monkeypatch, stages_test_db,
+                            "p1 text", "sonnet", "claude-sonnet-5-5+p1")
+        monkeypatch.setattr("worker.parsing.policy.POLICY_VERSION", "p2")
+        self._forbid_parse(monkeypatch)
+        from worker.stages.parse import run
+        run(doc_id)
+        assert self._stamps(stages_test_db, doc_id)[2] == "claude-sonnet-5-5+p1"
 
-        _, _, model, text = self._stamps(stages_test_db, doc_id)
-        assert (model, text) == ("mistral-ocr-2510", "v2 text"), "an OCR model upgrade must re-parse"
+    def test_cleared_stamp_reparses(self, tmp_path, stages_test_db, monkeypatch):
+        """What reingest_all --reparse does: a NULL parsed_content_hash misses."""
+        doc_id = self._seed(tmp_path, monkeypatch, stages_test_db,
+                            "mistral text", "mistral", "mistral-ocr-latest", parsed_hash=None)
+        monkeypatch.setattr("worker.stages.parse._parse_pdf",
+                            lambda c: ("sonnet text", [{"page": 1, "end_pos": 11}]))
+        from worker.stages.parse import run
+        run(doc_id)
+        assert self._stamps(stages_test_db, doc_id)[1:] == (
+            "sonnet", f"claude-sonnet-5-5+{POLICY_VERSION}", "sonnet text")
 
     def test_null_stamps_always_miss(self, tmp_path, stages_test_db, monkeypatch):
         """(b) Every pre-migration row has NULL stamps — that is what makes the
@@ -873,46 +872,6 @@ class TestParseCache:
                             lambda c: (parsed.append(1), real_parse(c))[1])
         assert run(doc_id) is None
         assert parsed == [1], "a NULL content_hash must miss the cache"
-
-    def test_shrunk_parse_is_tagged_and_never_cache_hits(self, tmp_path, stages_test_db, monkeypatch):
-        """A downsampled OCR submission is NOT the same product as a full-resolution
-        one, but content_hash (the ORIGINAL bytes) and the model id are identical
-        for both. The stamp is tagged so the two are distinguishable, and because
-        the read path compares against the untagged identity, a shrunk row never
-        hits — raising the cap and re-ingesting really does re-OCR at full
-        resolution instead of serving downsampled text forever."""
-        self._setup_pdf(tmp_path, monkeypatch, backend="mistral")
-        monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
-        from app.config import get_settings
-        get_settings.cache_clear()
-        self._count_llm(monkeypatch, [])
-
-        import worker.stages.parse as parse
-        # Any file counts as oversized, so run() takes the shrink-tagged path.
-        monkeypatch.setattr(parse, "MISTRAL_MAX_BYTES", 10)
-        ocr_calls = []
-        monkeypatch.setattr(parse, "_parse_pdf_mistral",
-                            lambda c: (ocr_calls.append(1), ("shrunk OCR text", [{"page": 1, "end_pos": 15}]))[1])
-
-        with psycopg.connect(stages_test_db) as conn:
-            doc_id = _insert_document(conn, s3_key="documents/sample.pdf")
-
-        from worker.stages.parse import run
-        assert run(doc_id) is None
-
-        parsed_hash, backend, model, _ = self._stamps(stages_test_db, doc_id)
-        assert (parsed_hash, backend) == ("abc123", "mistral")
-        assert model == "mistral-ocr-latest" + parse.SHRINK_POLICY_TAG, (
-            f"a shrunk parse must carry the policy tag, got {model!r}"
-        )
-        assert len(ocr_calls) == 1
-
-        # Second run: same bytes, same backend/model — but the tag means miss.
-        assert run(doc_id) is None
-        assert len(ocr_calls) == 2, (
-            "a shrunk row must NOT serve from cache; it re-OCRs until the "
-            "oversize situation changes"
-        )
 
     def test_summary_fallback_writes_no_stamps(self, tmp_path, stages_test_db, monkeypatch):
         """A document with no retrievable PDF falls back to title+summary text.
@@ -990,288 +949,50 @@ class TestParseCache:
         assert parsed == [1], "FORCE_REPARSE=true must re-parse despite matching stamps"
         assert self._stamps(stages_test_db, doc_id)[0] == "abc123", "a forced re-parse still stamps"
 
+    def test_batch_parse_load_writes_reusable_sonnet_rows(self, tmp_path, stages_test_db,
+                                                           monkeypatch, capsys):
+        """scripts/batch_parse.py `load`: the one-time rebuild writes rows
+        exactly as the worker stamps them, so the parse stage re-uses the text
+        and a re-ingest makes no parser call. clean_db already points app.db at
+        the scratch DB (cmd_load imports get_pool from app.db at call time); the
+        enqueue stub leaves no open job, so the job-count wait returns at once."""
+        import json
 
-class TestBatchOcrTargetSelection:
-    """scripts/batch_ocr.py selects the documents it will pay to OCR. Its
-    predicate is asserted here against REAL Postgres, because the hermetic unit
-    tests can only substring-match the SQL: swapping LEFT JOIN for JOIN — which
-    would silently drop the single biggest miss class, documents with no
-    document_texts row at all — passes every string assertion."""
+        from scripts import batch_parse as bp
+        from worker.parsing import policy
 
-    MODEL = "mistral-ocr-latest"
+        doc_id = self._seed(tmp_path, monkeypatch, stages_test_db,
+                            "mistral text", "mistral", "mistral-ocr-latest")
 
-    def _targets(self, db):
-        from scripts.batch_ocr import select_targets
-        with psycopg.connect(db) as conn:
-            return {t["external_id"] for t in select_targets(conn, self.MODEL, backend="mistral")}
+        work = tmp_path / "work"
+        (work / "texts").mkdir(parents=True)
+        stamp = f"claude-sonnet-5-5+{POLICY_VERSION}"
+        (work / "texts" / "abc123.json").write_text(json.dumps(
+            {"full_text": "batch text", "page_boundaries": [{"page": 1, "end_pos": 10}]}))
+        (work / "manifest.json").write_text(json.dumps(
+            {"fingerprint": policy.fingerprint(), "stamp": stamp,
+             # load only reads what the manifest declares (fix wave 2): the
+             # text file above is only a load target because the hash is here.
+             "docs": {"abc123": {"document_id": str(doc_id), "external_id": "test-doc",
+                                 "pages": 1, "blank": [], "layer_chars": {"1": 10}}},
+             "skipped": []}))
 
-    def _doc(self, conn, external_id):
-        """Insert a document with a UNIQUE content_hash (the documents table has
-        a unique partial index on it, so the shared helper's fixed hash collides)."""
-        doc_id = _insert_document(conn, external_id=external_id,
-                                  s3_key=f"documents/{external_id}.pdf")
-        conn.execute("UPDATE documents SET content_hash=%s WHERE id=%s",
-                     (f"hash-{external_id}", doc_id))
-        conn.commit()
-        return doc_id
+        enqueued = []
+        monkeypatch.setattr("worker.queue.enqueue",
+                            lambda conn, doc_id: enqueued.append(doc_id))
 
-    def _stamp(self, conn, doc_id, *, hash_=None, backend="mistral", model=MODEL):
-        conn.execute(
-            """INSERT INTO document_texts (document_id, full_text, page_boundaries,
-                   char_count, parsed_content_hash, parse_backend, parse_model)
-               VALUES (%s, 'stored text', '[{"page": 1, "end_pos": 11}]'::jsonb, 11, %s, %s, %s)
-               ON CONFLICT (document_id) DO UPDATE
-               SET parsed_content_hash = EXCLUDED.parsed_content_hash,
-                   parse_backend = EXCLUDED.parse_backend,
-                   parse_model = EXCLUDED.parse_model""",
-            (doc_id, hash_, backend, model))
+        bp.cmd_load(work, apply=True, batch_size=5)
+        assert enqueued == [doc_id], "load must enqueue a re-ingest per document"
+        assert self._stamps(stages_test_db, doc_id) == ("abc123", "sonnet", stamp, "batch text")
 
-    def test_selects_exactly_the_documents_that_would_miss_the_cache(self, stages_test_db):
-        with psycopg.connect(stages_test_db) as conn:
-            self._doc(conn, "no-text")
-            current = self._doc(conn, "current")
-            stale_hash = self._doc(conn, "stale-hash")
-            other_backend = self._doc(conn, "other-backend")
-            other_model = self._doc(conn, "other-model")
-            withdrawn = self._doc(conn, "withdrawn")
-            no_hash = self._doc(conn, "no-hash")
+        bp.cmd_load(work, apply=True, batch_size=5)  # idempotent: nothing left to load
+        assert "0 to load" in capsys.readouterr().out
 
-            self._stamp(conn, current, hash_="hash-current")
-            self._stamp(conn, stale_hash, hash_="a-previous-version")
-            self._stamp(conn, other_backend, hash_="hash-other-backend", backend="pypdf")
-            self._stamp(conn, other_model, hash_="hash-other-model", model="mistral-ocr-2505")
-            self._stamp(conn, withdrawn, hash_="hash-withdrawn")
-            conn.execute("UPDATE documents SET status='withdrawn' WHERE id=%s", (withdrawn,))
-            conn.execute("UPDATE documents SET content_hash=NULL WHERE id=%s", (no_hash,))
-            conn.commit()
-
-        selected = self._targets(stages_test_db)
-
-        # no-text has no document_texts row at all — the LEFT JOIN case, and the
-        # largest class in a fresh corpus import.
-        assert "no-text" in selected
-        assert "stale-hash" in selected, "changed bytes must be re-OCR'd"
-        assert "other-backend" in selected and "other-model" in selected
-        assert "current" not in selected, "a current stamp must NOT be paid for again"
-        assert "withdrawn" not in selected, "withdrawn documents are never re-OCR'd"
-        assert "no-hash" not in selected, "nothing to compare bytes against"
-
-    def test_shrunk_documents_are_selected_but_skipped_before_upload(self, stages_test_db):
-        """A +gs300 row never cache-hits, so SQL correctly sees it as a miss —
-        but batching it would be wasted spend, since the follow-up pipeline pass
-        re-OCRs it anyway. The size check in the execute path is what drops it."""
-        from worker.stages.parse import SHRINK_POLICY_TAG
-        with psycopg.connect(stages_test_db) as conn:
-            shrunk = self._doc(conn, "shrunk")
-            self._stamp(conn, shrunk, hash_="hash-shrunk",
-                        model=self.MODEL + SHRINK_POLICY_TAG)
-            conn.commit()
-
-        assert "shrunk" in self._targets(stages_test_db)
-
-
-class FakeMistralBatchAPI:
-    """A stand-in for the whole Mistral surface scripts/batch_ocr.py --execute
-    touches, wired to the shapes the live probe returned on 2026-08-05.
-
-    Records every call so the test can assert on the sequence, and fails loudly
-    on any URL the script is not supposed to hit.
-    """
-
-    def __init__(self, pages_by_custom_id, job_statuses=("QUEUED", "SUCCESS")):
-        self.pages_by_custom_id = pages_by_custom_id
-        self.job_statuses = list(job_statuses)
-        self.uploaded_pdfs = {}    # file id -> bytes
-        self.batch_jsonl = None
-        self.deleted = []
-        self.job_payload = None
-        self._n = 0
-
-    def install(self, monkeypatch):
-        monkeypatch.setattr("requests.post", self.post)
-        monkeypatch.setattr("requests.get", self.get)
-        monkeypatch.setattr("requests.delete", self.delete)
-        return self
-
-    def _resp(self, payload, text=None):
-        class _R:
-            status_code = 200
-
-            def raise_for_status(self):
-                pass
-
-            def json(self_inner):
-                return payload
-
-        r = _R()
-        if text is not None:
-            r.text = text
-        return r
-
-    def post(self, url, headers=None, files=None, data=None, json=None, timeout=None):
-        if url.endswith("/v1/files"):
-            purpose = data["purpose"]
-            content = files["file"][1]
-            if purpose == "ocr":
-                self._n += 1
-                fid = f"pdf-{self._n}"
-                self.uploaded_pdfs[fid] = content
-                return self._resp({"id": fid})
-            if purpose == "batch":
-                self.batch_jsonl = content
-                return self._resp({"id": "batchfile-1"})
-            raise AssertionError(f"unexpected purpose {purpose}")
-        if url.endswith("/v1/batch/jobs"):
-            self.job_payload = json
-            return self._resp({"id": "job-1", "status": "QUEUED"})
-        raise AssertionError(f"unexpected POST {url}")
-
-    def get(self, url, headers=None, params=None, timeout=None):
-        if url.endswith("/url"):
-            fid = url.split("/v1/files/")[1].split("/")[0]
-            return self._resp({"url": f"https://signed.invalid/{fid}?sig=x"})
-        if "/v1/batch/jobs/" in url:
-            status = self.job_statuses.pop(0) if len(self.job_statuses) > 1 \
-                else self.job_statuses[0]
-            return self._resp({"id": "job-1", "status": status,
-                               "succeeded_requests": len(self.pages_by_custom_id),
-                               "failed_requests": 0, "output_file": "out-1"})
-        if url.endswith("/v1/files/out-1/content"):
-            lines = [json_mod.dumps({"custom_id": cid, "error": None,
-                                     "response": {"status_code": 200,
-                                                  "body": {"pages": pages}}})
-                     for cid, pages in self.pages_by_custom_id.items()]
-            return self._resp({}, text="\n".join(lines))
-        raise AssertionError(f"unexpected GET {url}")
-
-    def delete(self, url, headers=None, timeout=None):
-        self.deleted.append(url.rsplit("/", 1)[-1])
-        return self._resp({})
-
-
-class TestBatchOcrEndToEnd:
-    """Drives scripts/batch_ocr.py --execute all the way through against a real
-    scratch database with the Mistral API mocked.
-
-    This is the path that a live run would take and that nothing else exercises:
-    select -> upload -> sign -> submit -> poll -> fetch -> write -> enqueue. The
-    final assertion is the one the whole design rests on — that the document the
-    script stored is then a parse-cache HIT, so the pipeline pass it enqueues
-    does not pay for OCR a second time.
-    """
-
-    def test_execute_writes_text_enqueues_and_leaves_a_cache_hit(
-        self, tmp_path, stages_test_db, monkeypatch
-    ):
-        from scripts import batch_ocr
-
-        intake_dir = tmp_path / "intake"
-        intake_dir.mkdir()
-        docs_dir = tmp_path / "documents"
-        docs_dir.mkdir()
-        shutil.copy(_FIXTURE_PDF, docs_dir / "batch-doc.pdf")
-
-        monkeypatch.setenv("INTAKE_LOCAL_DIR", str(intake_dir))
-        monkeypatch.delenv("DOCUMENTS_S3_BUCKET", raising=False)
-        monkeypatch.setenv("PARSE_BACKEND", "mistral")
-        monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
-        monkeypatch.delenv("FORCE_REPARSE", raising=False)
-        from app.config import get_settings
-        get_settings.cache_clear()
-
-        with psycopg.connect(stages_test_db) as conn:
-            doc_id = _insert_document(conn, external_id="batch-doc",
-                                      s3_key="documents/batch-doc.pdf")
-
-        pages = [{"index": 0, "markdown": "# Batched Report\n\nFirst page body."},
-                 {"index": 1, "markdown": "Second page body."}]
-        fake = FakeMistralBatchAPI({"batch-doc": pages}).install(monkeypatch)
-
-        written = batch_ocr.run(execute=True, poll_interval=0)
-
-        assert written == 1, "the document should have been stored"
-
-        # --- the API conversation looked the way the live probe did ---
-        assert len(fake.uploaded_pdfs) == 1, "one PDF uploaded"
-        assert list(fake.uploaded_pdfs.values())[0][:4] == b"%PDF", "the real file was uploaded"
-        assert fake.job_payload["endpoint"] == "/v1/ocr"
-        assert fake.job_payload["input_files"] == ["batchfile-1"]
-        entry = json_mod.loads(fake.batch_jsonl.decode().strip())
-        assert entry["custom_id"] == "batch-doc"
-        assert entry["body"]["document"]["document_url"].startswith("https://signed.invalid/")
-        assert fake.deleted == ["pdf-1"], "the uploaded copy is cleaned up after the job"
-
-        # --- the database got the text, the stamps, and a queued job ---
-        with psycopg.connect(stages_test_db) as conn:
-            text, boundaries, stamp_hash, backend, model = conn.execute(
-                """SELECT full_text, page_boundaries, parsed_content_hash,
-                          parse_backend, parse_model
-                   FROM document_texts WHERE document_id = %s""", (doc_id,)).fetchone()
-            jobs = conn.execute(
-                "SELECT count(*) FROM ingestion_jobs WHERE document_id = %s AND status = 'queued'",
-                (doc_id,)).fetchone()[0]
-        assert text == "# Batched Report\n\nFirst page body.\n\nSecond page body."
-        assert [b["page"] for b in boundaries] == [1, 2]
-        assert (stamp_hash, backend, model) == ("abc123", "mistral", "mistral-ocr-latest")
-        assert jobs == 1, "the document must be enqueued for the rest of the pipeline"
-
-        # --- THE POINT: the pipeline pass it enqueued does no OCR ---
-        import worker.stages.parse as parse_mod
-
-        def boom(*a, **k):
-            raise AssertionError("the enqueued pass must hit the parse cache, not re-OCR")
-
-        monkeypatch.setattr(parse_mod, "_parse_pdf", boom)
-        monkeypatch.setattr(parse_mod, "_load_pdf_bytes", boom)
-        monkeypatch.setattr("worker.llm.chat_json",
-                            lambda system, user, schema, model, max_tokens=1500: {
-                                f: None for f in schema["properties"]})
-
-        assert parse_mod.run(doc_id) is None
-        with psycopg.connect(stages_test_db) as conn:
-            after = conn.execute(
-                "SELECT full_text FROM document_texts WHERE document_id = %s",
-                (doc_id,)).fetchone()[0]
-        assert after == text, "the cached batch text survives the pipeline pass intact"
-
-    def test_execute_collects_partial_results_from_a_timed_out_job(
-        self, tmp_path, stages_test_db, monkeypatch
-    ):
-        """A TIMEOUT_EXCEEDED job has already produced and billed some pages.
-        Discarding them means paying twice, so they are collected anyway."""
-        from scripts import batch_ocr
-
-        intake_dir = tmp_path / "intake"
-        intake_dir.mkdir()
-        docs_dir = tmp_path / "documents"
-        docs_dir.mkdir()
-        shutil.copy(_FIXTURE_PDF, docs_dir / "partial.pdf")
-
-        monkeypatch.setenv("INTAKE_LOCAL_DIR", str(intake_dir))
-        monkeypatch.delenv("DOCUMENTS_S3_BUCKET", raising=False)
-        monkeypatch.setenv("PARSE_BACKEND", "mistral")
-        monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
-        from app.config import get_settings
-        get_settings.cache_clear()
-
-        with psycopg.connect(stages_test_db) as conn:
-            doc_id = _insert_document(conn, external_id="partial",
-                                      s3_key="documents/partial.pdf")
-
-        fake = FakeMistralBatchAPI(
-            {"partial": [{"index": 0, "markdown": "Recovered text"}]},
-            job_statuses=("TIMEOUT_EXCEEDED",),
-        ).install(monkeypatch)
-
-        written = batch_ocr.run(execute=True, poll_interval=0)
-
-        assert written == 1, "partial results must be collected, not thrown away"
-        assert fake.deleted == ["pdf-1"], "uploads are cleaned up even on a failed job"
-        with psycopg.connect(stages_test_db) as conn:
-            text = conn.execute(
-                "SELECT full_text FROM document_texts WHERE document_id = %s",
-                (doc_id,)).fetchone()[0]
-        assert text == "Recovered text"
+        self._forbid_parse(monkeypatch)
+        from worker.stages.parse import run
+        run(doc_id)
+        assert self._stamps(stages_test_db, doc_id) == ("abc123", "sonnet", stamp, "batch text"), \
+            "the parse stage must re-use the loaded text and keep the sonnet stamp"
 
 
 class TestParseTitleAndAuthors:

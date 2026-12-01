@@ -213,21 +213,33 @@ class Settings(BaseSettings):
     # while the 3-small rows/index still exist.
     embedding_model: str = "cohere-embed-v4"
 
-    # PDF parse backend (bake-off 2026-07-22, spec §7 amendment):
-    # "pypdf" (legacy text-layer extraction, current default until the
-    # Phase 1 retrieval gate passes) | "mistral" (Mistral OCR markdown,
-    # per-page emission — parser page indices fix the R4 zh page-boundary
-    # bug). pypdf remains the validation oracle either way.
-    parse_backend: str = "pypdf"
-    # SecretStr (see OPENAI_API_KEY above). Unwrap via _mistral_auth_header()
-    # in worker/stages/parse.py — a bare f-string would interpolate the mask.
-    mistral_api_key: SecretStr = SecretStr("")
-    mistral_ocr_model: str = "mistral-ocr-latest"
-    # Parse cache escape hatch (issue #310 follow-up). The parse stage reuses a
-    # stored document_texts row when its cache stamps match the document's
-    # content_hash and the current backend/model, skipping the download + OCR
-    # call. FORCE_REPARSE=true bypasses the read path for a deliberate re-OCR
-    # (e.g. after an OCR quality regression on an unchanged model id).
+    # PDF parse backend. "pypdf" = the PDF's text layer (code default: needs
+    # no key; stays the validation oracle). "sonnet" = Claude Sonnet 5.5
+    # transcribing one page per request under worker/parsing/policy.py.
+    # Selected per environment through the worker's env. Any other value fails
+    # at startup: before 2026-12 an unknown value silently fell through to
+    # pypdf. Existing rows stamped 'mistral' stay valid as data (see
+    # worker/stages/parse.py REUSABLE_BACKENDS).
+    parse_backend: Literal["pypdf", "sonnet"] = "pypdf"
+    # The parser model's canonical (Anthropic API) id, stamped on new rows as
+    # "<parse_model>+<POLICY_VERSION>". Changing it does NOT re-parse stored
+    # text: re-parsing is deliberate (reingest_all --reparse, FORCE_REPARSE).
+    parse_model: str = "claude-sonnet-5-5"
+    # The same model's OpenRouter route. tests/test_model_pins.py asserts it
+    # names parse_model; the worker refuses a response served by anything else.
+    parse_openrouter_model: str = "anthropic/claude-sonnet-5.5"
+    # SecretStr (see OPENAI_API_KEY above). Unwrap only in
+    # worker/parsing/openrouter.py:_auth_header.
+    openrouter_api_key: SecretStr = SecretStr("")
+    # Pages in flight per document. Measured 7.2 s/page (research §7.2), so 8
+    # keeps a 300-page document near 5 minutes, inside WORKER_REAP_MINUTES (15).
+    parse_concurrency: int = 8
+    parse_page_timeout_s: float = 300.0
+    # Attempts per page before the document fails (retryable HTTP, truncation,
+    # empty output on a page with text). A non-retryable error stops at once.
+    parse_page_attempts: int = 3
+    # Worker-wide escape hatch: bypass the parse cache for every job. For one
+    # document, use `reingest_all --ids <id> --reparse` instead.
     force_reparse: bool = False
 
     # Bedrock placement for embed-v4 (spec v3 §5): infra is us-east-2 but

@@ -471,7 +471,7 @@ in the diff. See `docs/model-inventory-and-migration.md`.
   fix is the Environment reviewer.
 - **`/health` on the search-service should 503 while initializing or degraded.** Until then,
   ECS "stable" and the deployment circuit breaker are blind on the service that matters most.
-- **Secrets Manager migration.** `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `DB_PASSWORD`,
+- **Secrets Manager migration.** `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DB_PASSWORD`,
   `SESSION_SECRET` sit in task-definition `environment` entries rather than a `secrets` block.
 - **`worker_llm_model` (`gpt-6-luna` as of 2026-11-30, `gpt-5.6-luna` before that)** has been live
   on production since 2026-09-19 and has never been evaluated against production documents.

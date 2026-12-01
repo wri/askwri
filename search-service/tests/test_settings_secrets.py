@@ -25,7 +25,7 @@ import pytest
 from app.config import Settings, get_settings
 
 SENTINEL_OPENAI = "sk-test-SENTINEL-openai-value-do-not-render"
-SENTINEL_MISTRAL = "SENTINEL-mistral-value-do-not-render"
+SENTINEL_OPENROUTER = "sk-or-SENTINEL-openrouter-value-do-not-render"
 
 
 @pytest.fixture(autouse=True)
@@ -38,7 +38,7 @@ def _clear_settings_cache():
 def _settings_with_secrets() -> Settings:
     return Settings(
         OPENAI_API_KEY=SENTINEL_OPENAI,
-        mistral_api_key=SENTINEL_MISTRAL,
+        openrouter_api_key=SENTINEL_OPENROUTER,
     )
 
 
@@ -50,7 +50,7 @@ def test_repr_does_not_leak_secret_values():
     rendered = repr(s)
 
     assert SENTINEL_OPENAI not in rendered
-    assert SENTINEL_MISTRAL not in rendered
+    assert SENTINEL_OPENROUTER not in rendered
 
 
 def test_str_does_not_leak_secret_values():
@@ -59,7 +59,7 @@ def test_str_does_not_leak_secret_values():
     rendered = str(s)
 
     assert SENTINEL_OPENAI not in rendered
-    assert SENTINEL_MISTRAL not in rendered
+    assert SENTINEL_OPENROUTER not in rendered
 
 
 def test_monkeypatch_attribute_error_does_not_leak_secret_values(monkeypatch):
@@ -77,34 +77,22 @@ def test_monkeypatch_attribute_error_does_not_leak_secret_values(monkeypatch):
 
     message = str(exc.value)
     assert SENTINEL_OPENAI not in message
-    assert SENTINEL_MISTRAL not in message
+    assert SENTINEL_OPENROUTER not in message
 
 
 def test_secret_values_are_still_retrievable():
     """Masking must not cost access — the values still have to reach the
-    Mistral and OpenAI clients."""
+    OpenAI and OpenRouter clients."""
     s = _settings_with_secrets()
 
-    assert s.mistral_api_key.get_secret_value() == SENTINEL_MISTRAL
+    assert s.openrouter_api_key.get_secret_value() == SENTINEL_OPENROUTER
     assert s.OPENAI_API_KEY.get_secret_value() == SENTINEL_OPENAI
 
 
-def test_missing_mistral_key_is_still_falsy():
-    """worker/stages/parse.py guards on `if not settings.mistral_api_key`.
-    An empty SecretStr must stay falsy or that guard silently stops firing."""
-    s = Settings(mistral_api_key="")
-
-    assert not s.mistral_api_key
+def test_missing_openrouter_key_is_still_falsy():
+    assert not Settings(openrouter_api_key="").openrouter_api_key.get_secret_value()
 
 
-def test_mistral_auth_header_carries_the_real_key_not_the_mask():
-    """The trap in this change: str(SecretStr) returns '**********', so an
-    f-string interpolation would send `Bearer **********` and break OCR with a
-    401 rather than a visible error. Pin the real value into the header."""
-    from worker.stages import parse as parse_stage
-
-    s = _settings_with_secrets()
-    header = parse_stage._mistral_auth_header(s)
-
-    assert header == f"Bearer {SENTINEL_MISTRAL}"
-    assert "**********" not in header
+def test_openrouter_auth_header_carries_the_real_key_not_the_mask():
+    from worker.parsing.openrouter import _auth_header
+    assert _auth_header(_settings_with_secrets()) == f"Bearer {SENTINEL_OPENROUTER}"

@@ -19,6 +19,7 @@ python-dotenv>=1.2.4
 llama-index>=0.14.25
 llama-index-readers-file>=0.7.0
 openai>=2.54.0
+anthropic>=2.15.0   # scripts/batch_parse.py: one-time Batch rebuild
 
 # Hybrid retrieval (dense encode + rerank are Bedrock API calls — spec v3;
 # no in-process models, so no sentence-transformers/onnxruntime/optimum)
