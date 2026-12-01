@@ -1,15 +1,19 @@
-# Sonnet 5.5 parser for new documents, and a measurement of the Mistral corpus — Implementation Plan
+# Sonnet 5.5 parser: measure, ship, and re-parse the whole corpus once via Batch — Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** (1) Measure, at no API cost, how much the Mistral-parsed production corpus lost, document by document. (2) Ship Claude Sonnet 5.5, through OpenRouter, as the parser for new and changed documents, while existing text is re-used until someone deliberately re-parses it. Whether to re-parse old documents, and which ones, is decided afterwards from (1).
+**Goal:**
+1. Measure how much the Mistral-parsed production corpus lost. **Done:** `docs/research/2026-12-01-mistral-corpus-loss.md`.
+2. Ship Claude Sonnet 5.5 as the parser. New and changed documents go through OpenRouter.
+3. Re-parse all 619 existing production documents **once**, through the Anthropic Message Batches API on the user's key. Validate on a QA copy of production, then load into production.
 
 **Architecture:**
-- **Part 1** is one read-only evaluation script. It scores each production document's stored Mistral text against its PDF's own text layer, then reports loss per document, language and status, with the re-parse cost at several thresholds.
-- **Part 2** adds a `worker/parsing/` package: one parse policy (prompt, budget, effort, routing pin, page split, blank rule, validation), a per-page OpenRouter client, and a page-parallel document parser. Mistral OCR and its Ghostscript shrink/split are removed.
-- **The parse cache changes from "re-parse whenever the parser changes" to "re-use text from these exact bytes until someone re-parses on purpose"**, with the original stamps preserved. A targeted re-parse becomes `reingest_all --ids … --reparse`.
+- **Part 1** (done) is a read-only scorer of stored text against each PDF's text layer.
+- **Part 2** adds a `worker/parsing/` package: one parse policy (prompt, budget, effort, routing pin, page split, blank rule, validation) used by two transports. The worker calls OpenRouter page by page; `scripts/batch_parse.py` calls the Batch API for the one-time rebuild. Mistral OCR and its Ghostscript shrink/split are removed.
+- **The parse cache changes** from "re-parse whenever the parser changes" to "re-use text from these exact bytes until someone re-parses on purpose", with original stamps preserved. Rows the batch writes are therefore re-used on re-ingest: neither QA nor production calls a parser for them. A deliberate single-document re-parse is `reingest_all --ids … --reparse`.
+- **Part 3** runs the batch, validates on QA, releases, and loads production.
 
-**Tech Stack:** Python 3.12, `requests`, `pypdf`, `pypdfium2` (eval only), psycopg 3, boto3 (eval read-only), pytest.
+**Tech Stack:** Python 3.12, `requests` (OpenRouter), `anthropic` SDK (Batch script only), `pypdf`, `pypdfium2` (eval only), psycopg 3, boto3, pytest.
 
 ---
 
@@ -19,17 +23,19 @@
 
 | Decision | Choice |
 |---|---|
-| Existing documents | **Not re-parsed now.** Their Mistral text is re-used. Part 1 measures the damage; a full or targeted re-parse is a separate decision taken on that evidence. |
+| Existing documents | **All 619 re-parsed once through the Anthropic Batch API on the user's key** (one-time cost, about $285–355). Part 1 found the loss widespread: only 159 of 619 documents keep 98% or more of their numbers. Re-parsing only the searchable documents through OpenRouter, then the documents in review on promotion, would cost about $570–700 in total. Batch for everything now is about half that and consistent at once. |
+| Validation | **QA first:** clone production into QA, load the batch text, re-ingest, re-derive the cite floor, and run evals against a Mistral baseline taken just before. Evals only run against QA, the production release waits for the WRI key anyway, and rolling back production means a whole-database restore. Then load the same archive into production. |
 | New and changed documents | Sonnet 5.5 through OpenRouter (WRI org key), pinned to Anthropic. |
 | Re-parse trigger | **Only deliberate:** `reingest_all --ids … --reparse`, or `FORCE_REPARSE=true` on the worker. A routine re-ingest, a parser-model change or a policy-version bump never re-parses on its own, so a tagging or prompt campaign can't silently re-parse the corpus at about $600. |
 | Mistral removal | Same PR. Existing Mistral rows remain as data, with their `mistral` stamps intact. |
 | Key storage | `OPENROUTER_API_KEY` goes in the `INGESTION_WORKER_ENV` GitHub secret (qa repo-level, production env-scoped), per `docs/runbooks/secret-rotation.md`. The user does the secret write. Secrets Manager stays separate. |
 | Prompt | The evaluated prompt verbatim plus format rules, passed through the Part 2 quality gate before shipping. |
 | Routing | `provider: {only: ["anthropic"], allow_fallbacks: false, data_collection: "deny"}`. The consistency guarantee is unchanged: Anthropic's endpoint or nothing, and no host that trains on the data. **Zero data retention is not required** (user, 2026-12-01). Anthropic's own retention policy applies, and the corpus is published WRI material. |
-| Keys until WRI's exists | There is no WRI OpenRouter key yet. **Local tests use the user's personal key, small runs only**: the quality gate is staged (8 → 27 → 100 pages, about $3 total) and needs the user's go-ahead per stage. The personal key is read from the login Keychain item the parser evaluation already uses (account `askwri-parser-eval`, service `openrouter-api-key`), and is **never** put in `.env*`, a GitHub secret or a deployed environment. Deploying anywhere (Task 13 Steps 3–4) is blocked until the WRI key exists. |
+| Keys until WRI's exists | There is no WRI OpenRouter key yet. **Local tests use the user's personal key, small runs only**: the quality gate is staged (8 → 27 → 100 pages, about $3 total) and needs the user's go-ahead per stage. The personal key is read from the login Keychain item the parser evaluation already uses (account `askwri-parser-eval`, service `openrouter-api-key`), and is **never** put in `.env*`, a GitHub secret or a deployed environment. The production release (Task 17) is blocked until the WRI key exists; QA validation (Task 16) runs before it with an interim `PARSE_BACKEND=pypdf` that never parses. |
 | Page failure | Fails the document, naming the page. Nothing partial is stored. |
 | Cost levers kept | Format rules (fewer output tokens); skip blank pages; retry a page rather than the document, and stop fast when an error cannot recover; a spend cap on the WRI OpenRouter key; the policy-version guard. |
-| Dropped from the earlier plan | The Anthropic Batch rebuild, its archive and load tooling, and the `anthropic` SDK. If Part 1 calls for a full rebuild, the default is the worker on OpenRouter (`--reparse` in batches). Batch is revisited only if its roughly $300 saving matters. |
+| Transport parity | The Batch rows are produced by the Anthropic API directly; day-to-day parsing goes through OpenRouter. Both build requests from the same policy module, and the gate (Task 11) runs the 8 reference pages through both and requires equal scores before any batch spend. |
+| Anthropic key | The user's own key, resolved by the SDK (`ANTHROPIC_API_KEY` exported in the user's terminal, or an `ant auth login` profile). Used only from the user's machine for the gate's Anthropic arm and the batch; never in a file, a secret or a deployed environment. |
 
 ### Measured facts relied on
 
@@ -38,12 +44,17 @@
   - Mistral keeps 85.5% of numbers on ordinary pages and 77.1% over the 24 hard documents. Losses concentrate on chart pages, which come back as an `![img-N.jpeg]` placeholder, and on decimal-point drops.
   - Sonnet keeps 99.9% on ordinary pages and 99.8% on hard pages, with 96/96 reference cells via Claude Code but 80/96 via OpenRouter (one figure written as a flat list).
   - OpenRouter billed $18.52 per 1,000 ordinary pages and $23 per 1,000 dense pages.
-- **Sonnet 5.5 API:** `claude-sonnet-5-5`. Omitting `thinking` runs adaptive thinking; `disabled` thinking and a non-default `temperature` are both a 400. Effort defaults to `high`. A request is capped at 32 MB.
+- **Part 1 (2026-12-01, conservative figures):** 87.8% of numbers kept overall; searchable zh 76.7%; 2,323 chart pages lost at least half their numbers. Production has 30,687 pages.
+- **Sonnet 5.5 API:**
+  - Model `claude-sonnet-5-5`, $2/$10 per million tokens, half that through Batch.
+  - Omitting `thinking` runs adaptive thinking; `disabled` thinking and a non-default `temperature` are both a 400. Effort defaults to `high`.
+  - A request is capped at 32 MB. A batch is capped at 100,000 requests or 256 MB, and results are kept 29 days.
+  - `fallbacks` is rejected on Batches.
 - **Evaluated prompt** (`evaluation/results/parser-comparison-2026-11-24/recovery-v2/run-settings.json`, gitignored): verbatim in Task 4.
 
 ### Not in scope
 
-Re-parsing existing documents (decided after Part 1). Secrets Manager. Retrieval tuning. The number-check guard. Self-hosting.
+Secrets Manager. Retrieval tuning beyond the cite-floor re-derivation every corpus change requires. The number-check guard. Self-hosting. Page-level resume across job retries.
 
 ---
 
@@ -59,7 +70,9 @@ Re-parsing existing documents (decided after Part 1). Secrets Manager. Retrieval
 | `search-service/scripts/reingest_all.py` | modify | `--reparse`: clear the cache stamp of the named documents before enqueuing |
 | `search-service/scripts/batch_ocr.py`, `tests/test_batch_ocr_script.py` | delete | Mistral batch path |
 | `search-service/scripts/parse_fixture.py`, `Dockerfile`, `tests/test_dockerfile_worker.py`, `.github/workflows/pr-check.yml`, `.env.example` | modify | drop Mistral and Ghostscript |
-| `evaluation/parser-eval/run_adapter.py` | create | the production policy over an eval page set (quality gate) |
+| `evaluation/parser-eval/run_adapter.py` | create | the production policy over an eval page set, through either transport (quality gate) |
+| `search-service/scripts/batch_parse.py`, `tests/test_batch_parse_script.py` | create | one-time Batch rebuild: plan, submit, fetch, retry, assemble, load |
+| `search-service/requirements.in` (+ compiled `.txt`) | modify | add `anthropic` |
 | tests: `test_parse_policy.py`, `test_parse_pages.py`, `test_parse_openrouter.py` | create | |
 | tests: `test_parse_backend.py`, `test_worker_stages.py`, `test_worker_pipeline.py`, `test_settings_secrets.py`, `test_model_pins.py`, `test_reingest_all_script.py` | modify | |
 | `src/app/api/admin/intake/route.ts`, `src/app/admin/upload/page.tsx` | modify | comments and help text only |
@@ -71,7 +84,7 @@ Re-parsing existing documents (decided after Part 1). Secrets Manager. Retrieval
 
 ## Part 1 — Measure the stored Mistral corpus (no API calls, no writes)
 
-Part 1 is independent of Part 2 and can run first or in parallel.
+**Status: done** (2026-12-01). Commits `7d20251` (scorer) and `1fede49` (findings, `docs/research/2026-12-01-mistral-corpus-loss.md`). The tasks below are kept as the record of what ran.
 
 ### Task 1: Per-document scorer for stored text
 
@@ -84,7 +97,7 @@ Why a new script rather than `score_qa_text.py`:
 
 This script includes every page and aggregates from the raw per-page rows. It excludes only pages whose text layer is damaged, and reports suspect pages separately rather than dropping them.
 
-- [ ] **Step 1: Create the script:**
+- [x] **Step 1: Create the script:**
 
 ```python
 """Per-document loss report for the text an environment already stores.
@@ -252,7 +265,7 @@ lines += ["", f"Full re-parse of all {all_pages} pages: "
 print((a.out_dir / "summary.md").read_text())
 ```
 
-- [ ] **Step 2: Smoke-run on 5 documents against qa**, which holds Mistral text for a subset. First set up the eval venv once: `python3 -m venv /tmp/parser-eval-venv && /tmp/parser-eval-venv/bin/pip install "psycopg[binary]" boto3 pypdf pypdfium2`. Read the qa worker's bucket name (non-secret) from its task definition:
+- [x] **Step 2: Smoke-run on 5 documents against qa**, which holds Mistral text for a subset. First set up the eval venv once: `python3 -m venv /tmp/parser-eval-venv && /tmp/parser-eval-venv/bin/pip install "psycopg[binary]" boto3 pypdf pypdfium2`. Read the qa worker's bucket name (non-secret) from its task definition:
 
 ```bash
 aws ecs describe-task-definition --region us-east-2 --task-definition askwri-app-qa-ingestion-worker \
@@ -263,13 +276,13 @@ aws ecs describe-task-definition --region us-east-2 --task-definition askwri-app
 
   Expected: 5 documents listed, then a `summary.md` printed with non-empty tables. Check one document by hand: open `documents.csv`, pick a page under 50% in `set/text-layer-scores.json`, and compare the PDF page with `set/stored/<page>.md`. The loss should be visible, typically a chart or table.
 
-- [ ] **Step 3: Add the README row.** Under Workflow in `evaluation/parser-eval/README.md`, add step `0c | score_stored_corpus.py <pdf_dir> <out_dir> --bucket B [--limit N] | Per-document loss report for any environment's stored text: every page, including ones the parser dropped; suspect pages counted, not hidden. Read-only; run through scripts/with-remote-env.sh <env>`.
+- [x] **Step 3: Add the README row.** Under Workflow in `evaluation/parser-eval/README.md`, add step `0c | score_stored_corpus.py <pdf_dir> <out_dir> --bucket B [--limit N] | Per-document loss report for any environment's stored text: every page, including ones the parser dropped; suspect pages counted, not hidden. Read-only; run through scripts/with-remote-env.sh <env>`.
 
-- [ ] **Step 4: Commit.** `git add evaluation/parser-eval && git commit -m "eval(parser): per-document loss report for stored corpus text"`
+- [x] **Step 4: Commit.** `git add evaluation/parser-eval && git commit -m "eval(parser): per-document loss report for stored corpus text"`
 
 ### Task 2: Run it on production and write it up
 
-- [ ] **Step 1: Run against production** (read-only; the user has authorised read-only production access for this measurement). Use the production worker's bucket, read the same way with `askwri-app-production-ingestion-worker`.
+- [x] **Step 1: Run against production** (read-only; the user has authorised read-only production access for this measurement). Use the production worker's bucket, read the same way with `askwri-app-production-ingestion-worker`.
 
 ```bash
 ./scripts/with-remote-env.sh production /tmp/parser-eval-venv/bin/python evaluation/parser-eval/score_stored_corpus.py \
@@ -278,9 +291,9 @@ aws ecs describe-task-definition --region us-east-2 --task-definition askwri-app
 
   Expected: about 619 documents and about 30,700 pages. It takes tens of minutes, mostly S3 download and page rendering.
 
-- [ ] **Step 2: Check the suspect and worst pages by eye.** Take the 10 worst documents and every document with suspect pages. For 2 pages each, compare the rendered page, the text layer and the stored text. Record whether the loss is real (chart placeholder, dropped decimal, missing table) or hidden text in the layer.
+- [x] **Step 2: Check the suspect and worst pages by eye.** Take the 10 worst documents and every document with suspect pages. For 2 pages each, compare the rendered page, the text layer and the stored text. Record whether the loss is real (chart placeholder, dropped decimal, missing table) or hidden text in the layer.
 
-- [ ] **Step 3: Write up the findings.** Write `docs/research/2026-12-0X-mistral-corpus-loss.md`:
+- [x] **Step 3: Write up the findings.** Write `docs/research/2026-12-0X-mistral-corpus-loss.md`:
   - headline numbers by status and language;
   - the threshold table (documents, pages, cost);
   - what the by-eye checks found;
@@ -293,7 +306,7 @@ aws ecs describe-task-definition --region us-east-2 --task-definition askwri-app
 
 ---
 
-## Part 2 — Sonnet for new and changed documents (one PR to `qa`)
+## Part 2 — Code: Sonnet parser, re-use rule, Batch rebuild script (one PR to `qa`)
 
 ### Task 3: Settings
 
@@ -394,7 +407,7 @@ def test_stamp_names_model_and_policy_version(monkeypatch):
     force_reparse: bool = False
 ```
 
-- [ ] **Step 4: Create the package marker.** Create `worker/parsing/__init__.py` containing `"""Sonnet page parser: one policy (policy.py), one transport (openrouter.py)."""`
+- [ ] **Step 4: Create the package marker.** Create `worker/parsing/__init__.py` containing `"""Sonnet page parser: one policy (policy.py), two transports (openrouter.py for the worker, scripts/batch_parse.py for the one-time rebuild)."""`
 
 - [ ] **Step 5: Commit.** The remaining tests in this file pass at Task 7. `git add search-service/app/config.py search-service/worker/parsing/__init__.py search-service/tests/test_parse_backend.py && git commit -m "feat(parse): validate PARSE_BACKEND; Sonnet parser settings"`
 
@@ -439,6 +452,20 @@ def test_body_carries_prompt_budget_effort_and_no_sampling_or_thinking():
     assert "temperature" not in o and "thinking" not in o
 
 
+def test_both_transports_send_the_same_prompt_budget_and_effort():
+    """The batch rebuild (Anthropic API) and the worker (OpenRouter) must ask
+    for the same thing, or batch-written rows would not match what the worker
+    produces for new documents."""
+    o = policy.openrouter_body("anthropic/claude-sonnet-5.5", PDF)
+    a = policy.anthropic_params("claude-sonnet-5-5", PDF)
+    a_text = [p for p in a["messages"][0]["content"] if p["type"] == "text"][0]["text"]
+    assert a_text == policy.PROMPT
+    assert a["max_tokens"] == o["max_tokens"] == policy.MAX_TOKENS
+    assert a["output_config"] == {"effort": policy.EFFORT}
+    assert "temperature" not in a and "thinking" not in a and "fallbacks" not in a
+    assert [p["type"] for p in a["messages"][0]["content"]] == ["document", "text"]
+
+
 def test_pinned_to_anthropic_with_native_pdf_and_document_first():
     o = policy.openrouter_body("anthropic/claude-sonnet-5.5", PDF)
     assert o["provider"] == {"only": ["anthropic"], "allow_fallbacks": False,
@@ -473,6 +500,11 @@ def test_html_table_detection():
 
 ```python
 """The parse policy: what a PDF page is turned into, and how that is asked for.
+
+Two transports build their requests here: the worker through OpenRouter
+(openrouter_body) and the one-time rebuild through the Anthropic Batch API
+(anthropic_params). Same model, prompt, budget and effort either way, so a page
+becomes the same kind of text whichever path parsed it.
 
 POLICY_VERSION is stamped on every row the Sonnet parser writes
 ("<parse_model>+<POLICY_VERSION>"). Bump it whenever anything that changes
@@ -578,6 +610,23 @@ def openrouter_body(route: str, pdf: bytes) -> dict:
             {"type": "file", "file": {
                 "filename": "page.pdf",
                 "file_data": "data:application/pdf;base64," + base64.b64encode(pdf).decode()}},
+            {"type": "text", "text": PROMPT},
+        ]}],
+    }
+
+
+def anthropic_params(model: str, pdf: bytes) -> dict:
+    """Messages API params for one page: the one-time Batch rebuild
+    (scripts/batch_parse.py). Same prompt, budget and effort as openrouter_body;
+    thinking omitted (adaptive, as evaluated); no fallbacks (another model's
+    text would break consistency, and Batches reject them anyway)."""
+    return {
+        "model": model,
+        "max_tokens": MAX_TOKENS,
+        "output_config": {"effort": EFFORT},
+        "messages": [{"role": "user", "content": [
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+                                            "data": base64.b64encode(pdf).decode()}},
             {"type": "text", "text": PROMPT},
         ]}],
     }
@@ -1017,7 +1066,7 @@ def parse_page(settings, page: SourcePage) -> tuple[str, float]:
     raise PageError(f"page {page.number}: {last} after {attempts} attempts")
 ```
 
-  The served-model check is an exact match. If the Task 12 canary shows that Chat Completions echoes a dated variant of the route, widen the check to that exact string, never to a prefix.
+  The served-model check is an exact match. If the Task 11 gate (stage 1) shows that Chat Completions echoes a dated variant of the route, widen the check to that exact string, never to a prefix.
 
 - [ ] **Step 4: Create `worker/parsing/document.py`:**
 
@@ -1363,6 +1412,459 @@ grep -n -i "ghostscript\|\bgs\b" search-service/Dockerfile search-service/tests/
 
 - [ ] **Step 3: Commit.** `git add src && git commit -m "docs(upload): the parser has no document-size cap; 100MB is a memory cap"`
 
+### Task 10A: Add the Anthropic SDK (Batch script and gate only)
+
+**Files:** Modify `search-service/requirements.in`, regenerated `search-service/requirements.txt`
+
+- [ ] **Step 1: Find the current release.** Run `PY -m pip index versions anthropic` and note the top version, V.
+- [ ] **Step 2: Add the dependency.** Add `anthropic>=V   # scripts/batch_parse.py: one-time Batch rebuild` to `requirements.in`, next to `openai`.
+- [ ] **Step 3: Recompile the pins.** Run `search-service/scripts/compile-requirements.sh`. Expected: `requirements.txt` gains `anthropic==…` and its dependencies. Never hand-edit the `.txt`.
+- [ ] **Step 4: Install locally.** Run `PY -m pip install -r search-service/requirements.txt && PY -c "import anthropic; print(anthropic.__version__)"`.
+- [ ] **Step 5: Commit.** `git add search-service/requirements.in search-service/requirements.txt && git commit -m "build: add the anthropic SDK for the one-time Batch rebuild"`
+
+### Task 10B: The one-time Batch rebuild script
+
+**Files:** Create `search-service/scripts/batch_parse.py`; Test `search-service/tests/test_batch_parse_script.py`
+
+- [ ] **Step 1: Write the failing tests** in `tests/test_batch_parse_script.py`. They cover the pure parts; DB and API calls are stubbed.
+
+```python
+import json
+
+import pytest
+
+from scripts import batch_parse as bp
+from worker.parsing import pages, policy
+
+
+def test_custom_id_round_trips_and_fits_the_api_pattern():
+    h = "ab" * 32
+    cid = bp.custom_id(h, 123)
+    assert len(cid) <= 64 and all(c.isalnum() or c in "-_" for c in cid)
+    assert bp.parse_custom_id(cid) == (h[:40], 123)
+
+
+def test_requests_are_chunked_under_the_batch_limits():
+    reqs = [{"custom_id": f"r{i}", "params": {"x": "y" * 1000}} for i in range(50)]
+    chunks = bp.chunk_requests(reqs, max_bytes=10_000, max_count=20)
+    assert sum(len(c) for c in chunks) == 50
+    assert all(len(c) <= 20 for c in chunks)
+    assert all(len(json.dumps(c)) <= 10_000 for c in chunks)
+
+
+def test_request_params_are_the_policy_params():
+    req = bp.page_request("ab" * 32, pages.SourcePage(3, b"%PDF-x", 10, False), "claude-sonnet-5-5")
+    assert req["params"] == policy.anthropic_params("claude-sonnet-5-5", b"%PDF-x")
+
+
+def test_assemble_matches_the_worker_stitch_and_validation():
+    doc = {"pages": 3, "blank": [2], "layer_chars": {"1": 900, "3": 900}}
+    full, bounds, problems = bp.assemble_doc(doc, {1: ("stop", "```\none\n```"), 3: ("stop", "three")})
+    assert problems == []
+    assert (full, bounds) == pages.stitch({1: "one", 3: "three"})
+
+
+def test_assemble_refuses_a_document_with_a_bad_or_missing_page():
+    doc = {"pages": 2, "blank": [], "layer_chars": {"1": 900, "2": 900}}
+    _, _, problems = bp.assemble_doc(doc, {1: ("refusal", "")})
+    assert any("page 1" in p for p in problems) and any("page 2" in p for p in problems)
+
+
+def test_every_step_refuses_a_changed_policy(tmp_path):
+    (tmp_path / "manifest.json").write_text(json.dumps({"fingerprint": "old", "docs": {}}))
+    with pytest.raises(SystemExit, match="policy changed"):
+        bp.load_manifest(tmp_path)
+
+
+def test_submit_refuses_over_budget():
+    with pytest.raises(SystemExit, match="budget"):
+        bp.check_budget(pages_to_send=40_000, budget_usd=100.0)
+```
+
+- [ ] **Step 2: Run them to see them fail.** Run `PY -m pytest tests/test_batch_parse_script.py -v`. Expected: FAIL with `ImportError`.
+
+- [ ] **Step 3: Create `scripts/batch_parse.py`:**
+
+```python
+"""One-time Sonnet re-parse of an environment's existing documents through the
+Anthropic Message Batches API (half the per-token price of the worker's
+OpenRouter path), written as document_texts rows the worker then re-uses.
+
+Same parse policy as the worker (worker/parsing/policy.py, pages.py): same
+model, prompt, budget, effort, page split, blank rule and validation. Rows are
+stamped as the worker stamps (parse_backend='sonnet',
+parse_model='<model>+<POLICY_VERSION>'), and the parse stage re-uses any
+sonnet row whose bytes match, so a re-ingest makes no parser call. Every step
+re-checks the policy fingerprint and refuses to mix two policies in one run.
+
+Steps (resumable; state lives in WORK, a durable directory outside the repo):
+  plan WORK --bucket B [--ids-file F]   select, download, split, estimate (read-only DB)
+  submit WORK --budget-usd N            send every pending page (spends money)
+  fetch WORK                            wait for batches; store raw results
+  retry WORK --budget-usd N             resubmit errored/expired/failed pages
+  assemble WORK                         per-document text; list incomplete docs
+  load WORK [--apply] [--batch-size N]  write texts + enqueue re-ingest, N docs
+                                        at a time, waiting for each group
+
+Key: the Anthropic SDK reads ANTHROPIC_API_KEY or an `ant auth login` profile.
+Never put the key in a file, a command line, or this repository.
+
+DB-touching steps (plan, load) go through the environment helper, which cds to
+the repo root, hence the inner cd:
+  ./scripts/with-remote-env.sh production bash -c \
+    'cd search-service && ./venv/bin/python -m scripts.batch_parse plan ~/WORK --bucket askwri-data'
+"""
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+from app.env import load_env
+
+load_env()  # same bootstrap as worker/main.py (boto3 reads os.environ)
+
+from app.config import get_settings  # noqa: E402
+from worker.parsing import pages as pg, policy  # noqa: E402
+
+# Estimate for the budget gate only: half the dense-page OpenRouter rate
+# ($23 per 1,000 pages), so on the high side. `fetch` reports real spend.
+EST_USD_PER_PAGE = 0.0115
+BATCH_MAX_BYTES = 200 * 1024 * 1024   # API limit 256 MB; headroom for framing
+BATCH_MAX_COUNT = 90_000              # API limit 100,000
+USD_PER_MTOK_IN, USD_PER_MTOK_OUT = 1.0, 5.0   # Sonnet 5.5 batch rates
+
+
+def stamp_model() -> str:
+    return f"{get_settings().parse_model}+{policy.POLICY_VERSION}"
+
+
+def custom_id(content_hash: str, page: int) -> str:
+    return f"h{content_hash[:40]}-p{page}"
+
+
+def parse_custom_id(cid: str) -> tuple[str, int]:
+    h, p = cid[1:].rsplit("-p", 1)
+    return h, int(p)
+
+
+def page_request(content_hash: str, page: pg.SourcePage, model: str) -> dict:
+    return {"custom_id": custom_id(content_hash, page.number),
+            "params": policy.anthropic_params(model, page.pdf)}
+
+
+def chunk_requests(reqs: list, max_bytes: int = BATCH_MAX_BYTES,
+                   max_count: int = BATCH_MAX_COUNT) -> list[list]:
+    chunks, cur, size = [], [], 2
+    for r in reqs:
+        n = len(json.dumps(r)) + 2
+        if cur and (size + n > max_bytes or len(cur) >= max_count):
+            chunks.append(cur)
+            cur, size = [], 2
+        cur.append(r)
+        size += n
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def check_budget(pages_to_send: int, budget_usd: float) -> float:
+    est = pages_to_send * EST_USD_PER_PAGE
+    if est > budget_usd:
+        raise SystemExit(f"estimated ${est:,.0f} for {pages_to_send} pages exceeds the "
+                         f"budget ${budget_usd:,.0f}; nothing submitted")
+    return est
+
+
+def load_manifest(work: Path) -> dict:
+    m = json.loads((work / "manifest.json").read_text())
+    if m["fingerprint"] != policy.fingerprint():
+        raise SystemExit("the parse policy changed since `plan` ran; start a new WORK dir")
+    return m
+
+
+def _save(directory: Path, name: str, obj) -> None:
+    tmp = directory / f".{name}.tmp"
+    tmp.write_text(json.dumps(obj, ensure_ascii=False))
+    tmp.replace(directory / name)
+
+
+def cmd_plan(work: Path, bucket: str, ids_file: str | None) -> None:
+    import boto3
+
+    from app.db import get_pool
+    (work / "pdfs").mkdir(parents=True, exist_ok=True)
+    ids = [l.strip() for l in Path(ids_file).read_text().splitlines() if l.strip()] if ids_file else None
+    sql = """SELECT DISTINCT ON (content_hash) id::text, external_id, content_hash, s3_key
+             FROM documents
+             WHERE status <> 'withdrawn' AND content_hash IS NOT NULL AND s3_key IS NOT NULL"""
+    params: tuple = ()
+    if ids is not None:
+        sql += " AND id = ANY(%s::uuid[])"
+        params = (ids,)
+    sql += " ORDER BY content_hash, updated_at DESC"
+    with get_pool().connection() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    s3 = boto3.client("s3")
+    docs, skipped = {}, []
+    for doc_id, ext, h, key in rows:
+        path = work / "pdfs" / f"{h}.pdf"
+        if not path.exists():
+            try:
+                path.write_bytes(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
+            except s3.exceptions.NoSuchKey:
+                skipped.append((ext, "PDF missing in S3"))
+                continue
+        split = pg.split_pages(path.read_bytes())
+        too_big = [p.number for p in split if len(p.pdf) > policy.MAX_PAGE_PDF_BYTES]
+        if too_big:
+            skipped.append((ext, f"pages over the request limit: {too_big}"))
+            continue
+        docs[h] = {"document_id": doc_id, "external_id": ext, "pages": len(split),
+                   "blank": [p.number for p in split if p.blank],
+                   "layer_chars": {str(p.number): p.layer_chars for p in split}}
+    send = sum(d["pages"] - len(d["blank"]) for d in docs.values())
+    _save(work, "manifest.json", {"fingerprint": policy.fingerprint(), "stamp": stamp_model(),
+                                  "docs": docs, "skipped": skipped})
+    print(f"{len(docs)} documents, {send} pages to send, "
+          f"{sum(len(d['blank']) for d in docs.values())} blank pages skipped, "
+          f"{len(skipped)} documents skipped; estimate ${send * EST_USD_PER_PAGE:,.0f}")
+
+
+def _pending(work: Path, m: dict, only: set[str] | None) -> list:
+    model = get_settings().parse_model
+    reqs = []
+    for h in m["docs"]:
+        for p in pg.split_pages((work / "pdfs" / f"{h}.pdf").read_bytes()):
+            if p.blank:
+                continue
+            if only is None or custom_id(h, p.number) in only:
+                reqs.append(page_request(h, p, model))
+    return reqs
+
+
+def _submit(work: Path, reqs: list, budget_usd: float) -> None:
+    import anthropic
+    check_budget(len(reqs), budget_usd)
+    client = anthropic.Anthropic()
+    state_path = work / "batches.json"
+    state = json.loads(state_path.read_text()) if state_path.exists() else []
+    for chunk in chunk_requests(reqs):
+        b = client.messages.batches.create(requests=chunk)
+        state.append({"id": b.id, "count": len(chunk), "fetched": False})
+        _save(work, "batches.json", state)
+        print(f"submitted {b.id}: {len(chunk)} pages")
+
+
+def cmd_submit(work: Path, budget_usd: float) -> None:
+    m = load_manifest(work)
+    if (work / "batches.json").exists():
+        raise SystemExit("already submitted; use `fetch` / `retry`")
+    _submit(work, _pending(work, m, None), budget_usd)
+
+
+def _results(work: Path) -> dict[str, dict]:
+    """Latest result per custom_id across every fetched batch, in fetch order."""
+    out = {}
+    for f in sorted((work / "results").glob("*.jsonl"), key=lambda p: p.stat().st_mtime):
+        for line in f.read_text().splitlines():
+            r = json.loads(line)
+            out[r["custom_id"]] = r
+    return out
+
+
+def cmd_retry(work: Path, budget_usd: float) -> None:
+    m = load_manifest(work)
+    res = _results(work)
+    bad = set()
+    for h, d in m["docs"].items():
+        for n in range(1, d["pages"] + 1):
+            if n in d["blank"]:
+                continue
+            cid = custom_id(h, n)
+            r = res.get(cid)
+            if r is None or r["type"] != "succeeded" or policy.page_problem(
+                    policy.normalize(r["text"]), r["finish"], d["layer_chars"][str(n)]):
+                bad.add(cid)
+    print(f"{len(bad)} pages to resubmit")
+    if bad:
+        _submit(work, _pending(work, m, bad), budget_usd)
+
+
+def cmd_fetch(work: Path) -> None:
+    import anthropic
+    client = anthropic.Anthropic()
+    (work / "results").mkdir(exist_ok=True)
+    state = json.loads((work / "batches.json").read_text())
+    tokens_in = tokens_out = 0
+    for b in state:
+        if b["fetched"]:
+            continue
+        while client.messages.batches.retrieve(b["id"]).processing_status != "ended":
+            print(f"{b['id']}: processing; waiting 60s", flush=True)
+            time.sleep(60)
+        lines = []
+        for r in client.messages.batches.results(b["id"]):
+            row = {"custom_id": r.custom_id, "type": r.result.type, "finish": None, "text": ""}
+            if r.result.type == "succeeded":
+                msg = r.result.message
+                row["finish"] = {"end_turn": "stop", "max_tokens": "length"}.get(
+                    msg.stop_reason, msg.stop_reason)
+                row["text"] = "".join(c.text for c in msg.content if c.type == "text")
+                tokens_in += msg.usage.input_tokens
+                tokens_out += msg.usage.output_tokens
+            lines.append(json.dumps(row, ensure_ascii=False))
+        (work / "results" / f"{b['id']}.jsonl").write_text("\n".join(lines))
+        b["fetched"] = True
+        _save(work, "batches.json", state)
+    usd = tokens_in / 1e6 * USD_PER_MTOK_IN + tokens_out / 1e6 * USD_PER_MTOK_OUT
+    print(f"fetched; this run billed about ${usd:,.2f} ({tokens_in:,} in / {tokens_out:,} out)")
+
+
+def assemble_doc(d: dict, results: dict[int, tuple[str, str]]) -> tuple[str, list, list]:
+    """results: {page: (finish, raw text)} -> (full_text, boundaries, problems)."""
+    texts, problems = {}, []
+    for n in range(1, d["pages"] + 1):
+        if n in d["blank"]:
+            continue
+        if n not in results:
+            problems.append(f"page {n}: no result")
+            continue
+        finish, raw = results[n]
+        text = policy.normalize(raw)
+        problem = policy.page_problem(text, finish, d["layer_chars"][str(n)])
+        if problem:
+            problems.append(f"page {n}: {problem}")
+        texts[n] = text
+    full, bounds = pg.stitch(texts)
+    return full, bounds, problems
+
+
+def cmd_assemble(work: Path) -> None:
+    m = load_manifest(work)
+    res = _results(work)
+    (work / "texts").mkdir(exist_ok=True)
+    done, incomplete, html = 0, [], 0
+    for h, d in m["docs"].items():
+        per_page = {}
+        for n in range(1, d["pages"] + 1):
+            r = res.get(custom_id(h, n))
+            if r and r["type"] == "succeeded":
+                per_page[n] = (r["finish"], r["text"])
+        full, bounds, problems = assemble_doc(d, per_page)
+        if problems:
+            incomplete.append({"external_id": d["external_id"], "problems": problems[:5]})
+            continue
+        html += policy.has_html_table(full)
+        _save(work / "texts", f"{h}.json", {"full_text": full, "page_boundaries": bounds})
+        done += 1
+    _save(work, "incomplete.json", incomplete)
+    print(f"{done} documents assembled, {len(incomplete)} incomplete (incomplete.json), "
+          f"{html} with an HTML table")
+
+
+def cmd_load(work: Path, apply: bool, batch_size: int) -> None:
+    from psycopg.types.json import Jsonb
+
+    from app.db import get_pool
+    from worker.queue import enqueue
+    m = load_manifest(work)
+    stamp = m["stamp"]
+    hashes = [p.stem for p in (work / "texts").glob("*.json")]
+    with get_pool().connection() as conn:
+        rows = conn.execute(
+            """SELECT d.id, d.content_hash, t.parse_backend, t.parse_model
+               FROM documents d LEFT JOIN document_texts t ON t.document_id = d.id
+               WHERE d.status <> 'withdrawn' AND d.content_hash = ANY(%s)""",
+            (hashes,)).fetchall()
+    todo = [(doc_id, h) for doc_id, h, b, mod in rows if (b, mod) != ("sonnet", stamp)]
+    print(f"{len(rows)} target documents match by content_hash; {len(todo)} to load "
+          f"({len(rows) - len(todo)} already carry {stamp})")
+    if not apply:
+        print("dry run: nothing written. Re-run with --apply.")
+        return
+    for i in range(0, len(todo), batch_size):
+        group = todo[i:i + batch_size]
+        with get_pool().connection() as conn:
+            with conn.transaction():
+                for doc_id, h in group:
+                    t = json.loads((work / "texts" / f"{h}.json").read_text())
+                    conn.execute(
+                        """INSERT INTO document_texts
+                               (document_id, full_text, page_boundaries, char_count,
+                                parsed_content_hash, parse_backend, parse_model)
+                           VALUES (%s, %s, %s, %s, %s, 'sonnet', %s)
+                           ON CONFLICT (document_id) DO UPDATE
+                           SET full_text = EXCLUDED.full_text,
+                               page_boundaries = EXCLUDED.page_boundaries,
+                               char_count = EXCLUDED.char_count,
+                               parsed_content_hash = EXCLUDED.parsed_content_hash,
+                               parse_backend = EXCLUDED.parse_backend,
+                               parse_model = EXCLUDED.parse_model""",
+                        (doc_id, t["full_text"], Jsonb(t["page_boundaries"]),
+                         len(t["full_text"]), h, stamp))
+                    enqueue(conn, doc_id)
+        # Wait for the group before loading the next. Between this write and the
+        # document's embed stage, its chunks still come from the old text, so
+        # keep that window to one group's worth of documents.
+        ids = [g[0] for g in group]
+        while True:
+            with get_pool().connection() as conn:
+                still_open = conn.execute(
+                    """SELECT count(*) FROM ingestion_jobs
+                       WHERE document_id = ANY(%s) AND status IN ('queued','running')""",
+                    (ids,)).fetchone()[0]
+            if not still_open:
+                break
+            print(f"group {i // batch_size + 1}: {still_open} jobs open; waiting 30s", flush=True)
+            time.sleep(30)
+        print(f"loaded {min(i + batch_size, len(todo))}/{len(todo)}", flush=True)
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("plan")
+    p.add_argument("work")
+    p.add_argument("--bucket", required=True)
+    p.add_argument("--ids-file")
+    for name in ("submit", "retry"):
+        p = sub.add_parser(name)
+        p.add_argument("work")
+        p.add_argument("--budget-usd", type=float, required=True)
+    for name in ("fetch", "assemble"):
+        sub.add_parser(name).add_argument("work")
+    p = sub.add_parser("load")
+    p.add_argument("work")
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--batch-size", type=int, default=20)
+    a = ap.parse_args(argv)
+    work = Path(a.work).expanduser()
+    {"plan": lambda: cmd_plan(work, a.bucket, a.ids_file),
+     "submit": lambda: cmd_submit(work, a.budget_usd),
+     "retry": lambda: cmd_retry(work, a.budget_usd),
+     "fetch": lambda: cmd_fetch(work),
+     "assemble": lambda: cmd_assemble(work),
+     "load": lambda: cmd_load(work, a.apply, a.batch_size)}[a.cmd]()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+- [ ] **Step 4: Run the tests.** Run `PY -m pytest tests/test_batch_parse_script.py -v`. Expected: PASS.
+
+- [ ] **Step 5: Add a DB-backed load test** to `tests/test_worker_stages.py`, in the parse-cache class, reusing `_seed`, `_forbid_parse` and `_stamps`:
+  - Seed a document with Mistral text.
+  - Write a WORK dir: a `manifest.json` with the current `policy.fingerprint()` and stamp `claude-sonnet-5-5+<POLICY_VERSION>`, plus `texts/abc123.json`.
+  - Point `scripts.batch_parse.get_pool` at the scratch DB the way the other DB tests do, and stub the job-count wait to return 0.
+  - Run `cmd_load(work, apply=True, batch_size=5)`. Assert the row now carries `('sonnet', 'claude-sonnet-5-5+<version>')` and the new text, and that a second run reports 0 to load.
+  - Run the parse stage on that document with `_forbid_parse` installed. It must re-use the loaded text and keep the `sonnet` stamp.
+
+  Run `PY -m pytest tests/test_worker_stages.py -v -k batch_parse`. Expected: PASS.
+
+- [ ] **Step 6: Commit.** `git add search-service/scripts/batch_parse.py search-service/tests && git commit -m "feat(parse): one-time Batch API rebuild writing re-usable document_texts rows"`
+
 ### Task 11: Quality gate through the production code (≈$5–10)
 
 **Files:** Create `evaluation/parser-eval/run_adapter.py`; Modify `evaluation/parser-eval/README.md`
@@ -1378,12 +1880,18 @@ normalization and validation are exactly what the worker sends. Outputs land
 where score_text_layer.py and score_v2_method.py read them.
 
 Usage (repo root, search-service venv):
-  search-service/venv/bin/python evaluation/parser-eval/run_adapter.py <set_dir> [--limit N]
+  search-service/venv/bin/python evaluation/parser-eval/run_adapter.py <set_dir> \
+      [--transport openrouter|anthropic] [--limit N]
 
-Key: OPENROUTER_API_KEY if set, else the login-Keychain item run_openrouter.py
-stores (account askwri-parser-eval, service openrouter-api-key). It is read
-with `security`, never printed or written to output. Prints the page count and
-an estimate before calling anything; --limit caps the pages sent.
+Keys, never printed or written to output:
+  openrouter  OPENROUTER_API_KEY if set, else the login-Keychain item
+              run_openrouter.py stores (account askwri-parser-eval,
+              service openrouter-api-key)
+  anthropic   the SDK's own resolution: ANTHROPIC_API_KEY or an
+              `ant auth login` profile. Same params as scripts/batch_parse.py,
+              sent synchronously, so the gate measures what the batch produces.
+Prints the page count and an estimate before calling anything; --limit caps
+the pages sent.
 """
 import argparse
 import json
@@ -1403,29 +1911,51 @@ from worker.parsing.pages import split_pages  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("set_dir", type=pathlib.Path)
+ap.add_argument("--transport", choices=["openrouter", "anthropic"], default="openrouter")
 ap.add_argument("--limit", type=int)
 a = ap.parse_args()
 SET = a.set_dir
 manifest = json.loads((SET / "manifest.json").read_text())
-out = SET / "adapter" / f"sonnet-{policy.POLICY_VERSION}"
+out = SET / "adapter" / f"sonnet-{policy.POLICY_VERSION}-{a.transport}"
 out.mkdir(parents=True, exist_ok=True)
+settings = get_settings()
 
-key = os.environ.get("OPENROUTER_API_KEY") or subprocess.run(
-    ["security", "find-generic-password", "-a", "askwri-parser-eval", "-s", "openrouter-api-key", "-w"],
-    capture_output=True, text=True).stdout.strip()
-if not key:
-    sys.exit("No OpenRouter key (OPENROUTER_API_KEY or the Keychain item); nothing sent.")
-settings = get_settings().model_copy(update={"openrouter_api_key": SecretStr(key)})
+if a.transport == "openrouter":
+    key = os.environ.get("OPENROUTER_API_KEY") or subprocess.run(
+        ["security", "find-generic-password", "-a", "askwri-parser-eval", "-s", "openrouter-api-key", "-w"],
+        capture_output=True, text=True).stdout.strip()
+    if not key:
+        sys.exit("No OpenRouter key (OPENROUTER_API_KEY or the Keychain item); nothing sent.")
+    settings = settings.model_copy(update={"openrouter_api_key": SecretStr(key)})
+else:
+    import anthropic
+    client = anthropic.Anthropic()
+
+
+def parse_anthropic(page) -> tuple[str, dict]:
+    msg = client.messages.create(**policy.anthropic_params(settings.parse_model, page.pdf))
+    finish = {"end_turn": "stop", "max_tokens": "length"}.get(msg.stop_reason, msg.stop_reason)
+    text = policy.normalize("".join(c.text for c in msg.content if c.type == "text"))
+    problem = policy.page_problem(text, finish, page.layer_chars)
+    if problem:
+        raise RuntimeError(f"page {page.number}: {problem}")
+    return text, {"input_tokens": msg.usage.input_tokens, "output_tokens": msg.usage.output_tokens}
 
 
 def one(ident: str) -> dict:
     page = split_pages((SET / "source-pages" / f"{ident}.pdf").read_bytes())[0]
-    row = {"id": ident, "policy": policy.POLICY_VERSION, "fingerprint": policy.fingerprint()}
+    row = {"id": ident, "transport": a.transport, "policy": policy.POLICY_VERSION,
+           "fingerprint": policy.fingerprint()}
     t = time.monotonic()
     try:
-        text, cost = openrouter.parse_page(settings, page)
+        if a.transport == "openrouter":
+            text, cost = openrouter.parse_page(settings, page)
+            row["cost"] = cost
+        else:
+            text, usage = parse_anthropic(page)
+            row.update(usage)
         (out / f"{ident}.md").write_text(text)
-        row.update(status="ok", chars=len(text), cost=cost, html_table=policy.has_html_table(text))
+        row.update(status="ok", chars=len(text), html_table=policy.has_html_table(text))
     except Exception as e:  # noqa: BLE001: record and continue; scoring shows the gap
         row.update(status="error", error=type(e).__name__, detail=str(e)[:300])
     row["seconds"] = round(time.monotonic() - t, 2)
@@ -1442,16 +1972,17 @@ with ThreadPoolExecutor(4) as pool:
 print("DONE", out, "cost $%.2f" % sum(r.get("cost", 0) for r in rows))
 ```
 
-- [ ] **Step 2: Add the README row.** Add step `4c | run_adapter.py <set_dir> | The production policy (search-service/worker/parsing) over a page set; outputs under <set>/adapter/sonnet-<version>/, scored by steps 5 and 5b with that folder`.
+- [ ] **Step 2: Add the README row.** Add step `4c | run_adapter.py <set_dir> [--transport openrouter|anthropic] | The production policy (search-service/worker/parsing) over a page set, through either transport; outputs under <set>/adapter/sonnet-<version>-<transport>/, scored by steps 5 and 5b with that folder`.
 
-- [ ] **Step 3: Run the gate in stages on the user's personal key.** Ask for the user's go-ahead before each stage. The WRI-account run that research §7.4 says is still owed moves to Task 13 Step 3, once the WRI key exists.
-  1. The 8 reference pages (about $0.20). Stop here if any row errors, or if the provider and served-model checks reject the responses. The exact-match `model` and `provider` values OpenRouter returns are confirmed here: if Chat Completions echoes a dated route, widen the check to that exact string (Task 6 note).
-  2. The 27 hard pages (about $0.60).
-  3. The 100 ordinary pages (about $2).
+- [ ] **Step 3: Run the gate in stages on the user's personal keys.** Ask for the user's go-ahead before each stage. The WRI-account run that research §7.4 says is still owed moves to Part 3, once the WRI key exists.
+  1. **The 8 reference pages, both transports** (about $0.20 OpenRouter, $0.10 Anthropic). Stop here if any row errors, or if the provider and served-model checks reject the OpenRouter responses. The exact-match `model` and `provider` values OpenRouter returns are confirmed here: if Chat Completions echoes a dated route, widen the check to that exact string (Task 6 note).
+  2. **The 27 hard pages, OpenRouter** (about $0.60).
+  3. **The 100 ordinary pages, OpenRouter** (about $2).
 
   Then score:
-  - `score_text_layer.py SET SET/adapter/sonnet-p1` for the hard and ordinary sets;
-  - `score_v2_method.py <recovery-v2> out.json p1=REFSET/adapter/sonnet-p1` for the reference set. Its control candidates must reproduce the published numbers first.
+  - `score_text_layer.py SET SET/adapter/sonnet-p1-openrouter` for the hard and ordinary sets;
+  - `score_v2_method.py <recovery-v2> out.json p1or=REFSET/adapter/sonnet-p1-openrouter p1an=REFSET/adapter/sonnet-p1-anthropic` for the reference set. Its control candidates must reproduce the published numbers first.
+  - `score_text_layer.py REFSET REFSET/adapter/sonnet-p1-openrouter REFSET/adapter/sonnet-p1-anthropic` for transport parity on numbers.
 
 | Measure | Bar |
 |---|---|
@@ -1462,6 +1993,7 @@ print("DONE", out, "cost $%.2f" % sum(r.get("cost", 0) for r in rows))
 | Outputs with HTML tables, wrapping fences or preamble | 0 |
 | `status == "error"` | 0. A FatalParseError naming the provider or the served model means the routing pin or the exact-match check needs attention; stop and report it, and do not loosen the pin |
 | $ per 1,000 ordinary pages | recorded (expect ≤ $18.52) |
+| **Transport parity** (reference pages, Anthropic vs OpenRouter) | cells equal; prose edits within 2; numbers kept within 0.5 pt; median output tokens within 15%. If parity fails, compare `usage`: OpenRouter's `reasoning.effort` mapping may differ from `output_config.effort`. Fix `policy.openrouter_body` under test **before any batch spend**. |
 
 - [ ] **Step 4: Iterate if needed.** If a bar fails because of the format rules, edit `FORMAT_RULES`, bump to `p2`, re-pin the fingerprint, and repeat. Record the result in `docs/research/2026-12-0X-sonnet-policy-gate.md`.
 
@@ -1473,7 +2005,7 @@ print("DONE", out, "cost $%.2f" % sum(r.get("cost", 0) for r in rows))
   - `docs/model-inventory-and-migration.md`: add the parser row (`parse_model` / `parse_openrouter_model`, `claude-sonnet-5-5`, effort `high`, OpenRouter pinned to Anthropic, policy `p1`). Replace "OCR `mistral-ocr-latest`". Correct the claim that OCR is priced in `usage_meter.py` (it never was; the worker logs OpenRouter's billed cost per document).
   - `docs/document-management.md`:
     - The parse row (line 250): backends `pypdf`/`sonnet`; the per-page policy; the **re-use rule and `--reparse`**; original stamps kept; `mistral` rows as data; blank rule; fail-the-document; no document-size cap.
-    - Delete the transport, shrink and split paragraphs and the `batch_ocr.py` section (around line 330).
+    - Delete the transport, shrink and split paragraphs. Replace the `batch_ocr.py` section (around line 330) with `batch_parse.py`: what it does, that its rows carry the worker's stamp and are re-used on re-ingest, and its plan → submit → fetch → retry → assemble → load steps.
     - Fix line 63 (writers) and line 714 (stamps).
   - `docs/runbooks/pdf-parser-migration.md` §1: `sonnet` is integrated, Mistral is removed, and re-parsing is per document through `--reparse`.
   - `docs/runbooks/secret-rotation.md`: `MISTRAL_API_KEY` → `OPENROUTER_API_KEY` in the worker's key list. Validation is `https://openrouter.ai/api/v1/key`, status only.
@@ -1485,51 +2017,137 @@ print("DONE", out, "cost $%.2f" % sum(r.get("cost", 0) for r in rows))
 
 - [ ] **Step 3: Commit.** `git add -A docs CLAUDE.md && git commit -m "docs: Sonnet parser for new documents; deliberate re-parse; Mistral removed"`
 
-### Task 13: Verify, PR, deploy
+### Task 13: Verify and open the PR
 
 - [ ] **Step 1: Run the full suites.** `cd search-service && PY -m pytest tests/ -q`, then `cd .. && npm test -- --silent && npm run lint && npm run format:check`. Expected: all PASS. Report any failure with its output.
-- [ ] **Step 2: Open the PR to `qa`** (never `main`). The body links this plan and the Task 11 gate result, and states:
-  - merging deploys qa, whose worker is at 0;
-  - **before qa's worker is ever scaled up**, the user rebuilds the qa `INGESTION_WORKER_ENV` secret by allowlist: `PARSE_BACKEND=sonnet`, plus `OPENROUTER_API_KEY`, minus `MISTRAL_API_KEY`. Otherwise the worker refuses to start.
-- [ ] **Blocked until WRI's OpenRouter org key exists.** Steps 1–2 can proceed, and merging is safe because qa's worker is at 0. Steps 3–4 need the WRI key: the personal test key must never go into a GitHub secret.
-- [ ] **Step 3: Canary on qa after merge, with the WRI key.** This is also the first run on WRI's OpenRouter account. The user does the secret write. Then:
-  - Scale the qa worker to 1: `aws ecs update-service --region us-east-2 --cluster askwri-app-qa-cluster --service askwri-app-qa-ingestion-worker --desired-count 1`.
-  - Upload 4 short new PDFs (en, zh, es, pt) through qa's admin upload.
-  - Confirm each reaches `done`, has `document_texts.parse_backend='sonnet'`, its log shows `sonnet parse: … billed $…`, and its citations land on the right page.
-  - Re-ingest one existing Mistral document **without** `--reparse`. Confirm the log shows `parse cache hit (mistral)` and the stamp is still `mistral`.
-  - Scale back to 0.
-- [ ] **Step 4: Production.** Follow `docs/runbooks/production-release.md` start to finish. In the same release, the user updates the `--env production` `INGESTION_WORKER_ENV` secret (`PARSE_BACKEND=sonnet`, plus `OPENROUTER_API_KEY`, minus `MISTRAL_API_KEY`) **before the worker rolls**, or ingestion stops. **Do not mirror qa data for this release**: it changes code only.
-  - Afterwards, check the first new production upload the same way as the qa canary.
-  - Set a credit limit on the WRI OpenRouter key equal to the agreed monthly budget.
-- [ ] **Step 5: Revoke the Mistral key** after production has been verified.
+- [ ] **Step 2: Open the PR to `qa`** (never `main`). The body links this plan, the Part 1 findings, and the Task 11 gate result. It states:
+  - Merging deploys qa, whose worker is at 0.
+  - **Before qa's worker is ever scaled up**, the qa `INGESTION_WORKER_ENV` secret must drop `MISTRAL_API_KEY` and set a valid `PARSE_BACKEND` (Part 3, Task 16 Step 1). Otherwise the worker refuses to start.
+- [ ] **Step 3: Merge only after the Task 11 gate passes.** If the gate bumps the policy, that commit lands in this PR.
 
 ---
 
-## After Part 1 and Part 2: the re-parse decision (not planned here)
+## Part 3 — Re-parse the corpus once, validate on QA, then production
 
-The user chooses from the Part 1 report. Every option runs through the shipped worker. No new tooling is needed:
+Run from the main checkout on `qa` after the merge, with `search-service/venv`.
+
+- The user runs every command that uses their Anthropic key, in their own terminal.
+- `WORK` is a durable directory outside the repo, e.g. `~/askwri-parse-rebuild-2026-12/`. It holds the PDFs and the text archive; back it up. Batch results are kept by Anthropic for 29 days; the archive in `WORK` is ours indefinitely.
+- Production's bucket is `askwri-data` (read from the task definition 2026-12-01).
+
+### Task 14: Plan and canary the batch
+
+- [ ] **Step 1: Plan the full run** (read-only DB; S3 GETs):
 
 ```bash
-# per batch of ids (UUIDs), smallest first; production; costs money
 ./scripts/with-remote-env.sh production bash -c \
-  'cd search-service && ./venv/bin/python -m scripts.reingest_all --ids <id,id,...> --reparse'
+  'cd search-service && ./venv/bin/python -m scripts.batch_parse plan ~/askwri-parse-rebuild-2026-12 --bucket askwri-data'
 ```
 
-After any large batch: rebuild sparse keyword statistics, reindex, re-derive `cite_logit_floor`, then refresh qa from production. Those steps get their own short plan once the scope is known.
+  Expected:
+  - about 619 documents;
+  - about 30,000 pages to send, minus blank pages;
+  - an estimate near $350, the high side;
+  - a `skipped` list in `manifest.json`. Explain every entry before going on.
+
+- [ ] **Step 2: Set a cap.** The user sets a workspace spend limit on their Anthropic account at about 1.25× the estimate.
+
+- [ ] **Step 3: Canary with 4 documents in their own WORK.** Write the UUIDs of 4 short production documents (en, zh, es, pt; one with a table and one with a chart) to `~/canary-ids.txt`. Then:
+
+```bash
+./scripts/with-remote-env.sh production bash -c \
+  'cd search-service && ./venv/bin/python -m scripts.batch_parse plan ~/askwri-canary --bucket askwri-data --ids-file ~/canary-ids.txt'
+cd search-service
+./venv/bin/python -m scripts.batch_parse submit ~/askwri-canary --budget-usd 5
+./venv/bin/python -m scripts.batch_parse fetch ~/askwri-canary
+./venv/bin/python -m scripts.batch_parse assemble ~/askwri-canary
+```
+
+  Expected: 4 assembled, 0 incomplete, and the real spend printed. Read each `texts/*.json` against its PDF, especially the chart pages Mistral had replaced with placeholders.
+
+### Task 15: Full batch
+
+- [ ] **Step 1: Submit.** Run `submit ~/askwri-parse-rebuild-2026-12 --budget-usd <estimate × 1.1>`. Expected: 1–2 batches of up to 200 MB each, with their ids printed.
+- [ ] **Step 2: Fetch and retry.** Run `fetch`; it polls and usually finishes within an hour, 24 h at most. Then run `retry --budget-usd 20` and `fetch` until `retry` reports 0 pages, or the same pages keep failing (usually refusals or truncation).
+- [ ] **Step 3: Assemble.** Run `assemble`. Expected: nearly all documents assembled. `incomplete.json` lists the rest with page-level reasons.
+  - Those documents keep their Mistral text for now.
+  - After the production release, they are re-parsed through the worker: `reingest_all --ids … --reparse`, Task 18 Step 5.
+  - Record the counts and the real spend in the migration record (`docs/runbooks/pdf-parser-migration.md` §12).
+
+### Task 16: Validate on QA
+
+- [ ] **Step 1: Interim qa worker configuration (user).** There is no WRI OpenRouter key yet, and the personal key never goes in a secret.
+  - Rebuild the qa `INGESTION_WORKER_ENV` secret by allowlist (`docs/runbooks/secret-rotation.md`): `PARSE_BACKEND=pypdf`, minus `MISTRAL_API_KEY`.
+  - This is safe for this run because only loaded documents are enqueued, and every one of them re-uses its Sonnet text. pypdf never parses anything here.
+  - Redeploy qa with `gh workflow run deploy-qa.yml --ref qa`, and verify the running image is the merged SHA.
+- [ ] **Step 2: Make qa a copy of production.**
+  - Confirm no qa-only work would be lost: `./scripts/sync-corpus.sh qa production` (dry run). Expected: 0 documents to copy. If not 0, stop and resolve with the user.
+  - Then run `./scripts/clone-corpus.sh production qa` (it TRUNCATEs qa's corpus tables; `ingestion_jobs` is not cloned), then `./scripts/fingerprint-corpus.sh production qa`. Expected: parity.
+- [ ] **Step 3: Rebuild search state and take a Mistral baseline.**
+  - Rebuild sparse statistics and reindex per `docs/runbooks/qa-push-deploy.md`.
+  - Run `npm run eval:qa` and save the output under `evaluation/baselines/2026-12-XX-qa-mistral-prod-clone*`.
+  - Capture cite scores with `search-service/scripts/capture_cite_scores.py`.
+- [ ] **Step 4: Check for open qa jobs** before the worker starts: `./scripts/with-remote-env.sh qa psql -c "select status, count(*) from ingestion_jobs where status in ('queued','running') group by 1"`. Expected: none. Otherwise, resolve them first, because they would run under pypdf.
+- [ ] **Step 5: Scale up and load.**
+  - Scale up: `aws ecs update-service --region us-east-2 --cluster askwri-app-qa-cluster --service askwri-app-qa-ingestion-worker --desired-count 1`. Logs show `Ingestion worker started`.
+  - Dry run: `./scripts/with-remote-env.sh qa bash -c 'cd search-service && ./venv/bin/python -m scripts.batch_parse load ~/askwri-parse-rebuild-2026-12'`. Expected: about 619 targets.
+  - Repeat with `--apply`. It loads 20 documents, waits for their jobs, and moves on.
+- [ ] **Step 6: Prove the corpus was parsed once.**
+  - Every loaded document logs `parse cache hit (sonnet)`, and no log line shows a parse.
+  - `SELECT parse_backend, parse_model, count(*) FROM document_texts GROUP BY 1,2` shows `sonnet | claude-sonnet-5-5+p1` for all but the incomplete documents, which stay `mistral`.
+  - Then scale the qa worker back to 0.
+- [ ] **Step 7: Acceptance.**
+  - Rebuild sparse statistics and reindex. `SPARSE_EN_HANDLES=true` must match qa.tfvars.
+  - Run `npm run eval:qa` against the Step 3 baseline, plus the cite eval.
+  - Re-derive `cite_logit_floor` with `capture_cite_scores.py` and `analyze_cite_scores.py`.
+  - Spot-check 2 documents per language against their source pages: chart values present, citations on the right page.
+  - Confirm `human` and `external` metadata and tags are untouched.
+  - Record everything in `docs/research/2026-12-XX-sonnet-rebuild-qa-acceptance.md`.
+- [ ] **Step 8: Ship the new cite floor.** If it moved, change it in `search-service/app/config.py` in a small PR to `qa`, with the derivation numbers in the comment. It ships with the production release.
+
+### Task 17: Production release (needs the WRI OpenRouter key)
+
+- [ ] **Step 1: Read the release runbook** (`docs/runbooks/production-release.md`) start to finish and follow it. **Do not mirror qa data for this release**; Task 18 changes production's data.
+- [ ] **Step 2: Update the production secret (user).** Before the worker rolls, update `--env production` `INGESTION_WORKER_ENV`: `PARSE_BACKEND=sonnet`, plus `OPENROUTER_API_KEY` (the WRI key, validated status-only against `https://openrouter.ai/api/v1/key`), minus `MISTRAL_API_KEY`. Without it the new worker refuses to start, and ingestion stops.
+  - Production's worker also still carries a `WORKER_LLM_MODEL` env var (seen 2026-12-01), which `docs/model-inventory-and-migration.md` says was retired. Drop it in the same secret rebuild if it is in the secret; if Terraform injects it, raise it as a separate finding.
+- [ ] **Step 3: First run on WRI's OpenRouter account.** After the release, the first new production upload is the canary.
+  - Check that it reaches `done` with `parse_backend='sonnet'`, its log shows `sonnet parse: … billed $…`, and its citations land on the right page.
+  - Set a credit limit on the WRI key at the agreed monthly budget.
+
+### Task 18: Load production
+
+- [ ] **Step 1: Take the recovery point.** `aws rds create-db-snapshot --region us-east-2 --db-instance-identifier askwri-db1 --db-snapshot-identifier askwri-db1-pre-sonnet-load-2026-12-XX`. Wait for `available`, and record the id.
+- [ ] **Step 2: Dry-run, then load.** Run `load` through `with-remote-env.sh production`, in a low-traffic window, then repeat with `--apply`. Each group's documents leave search while they process and are restored to their prior status at publish (#310).
+- [ ] **Step 3: Prove no parser calls.** Production's logs show `parse cache hit (sonnet)` for every loaded document. The WRI OpenRouter key's usage does not move during the load.
+- [ ] **Step 4: Rebuild search state.** Run the sparse rebuild and reindex. Then run `./scripts/fingerprint-corpus.sh qa production`. Expected: texts match for every document both hold. Explain any document production has that qa lacks (uploads since the clone).
+- [ ] **Step 5: Catch up the stragglers through the worker** (OpenRouter, WRI key). These are documents uploaded after Task 14's plan (still `mistral`) plus `incomplete.json`. List them with `SELECT d.id FROM documents d JOIN document_texts t ON t.document_id = d.id WHERE d.status <> 'withdrawn' AND t.parse_backend = 'mistral'`, then run `reingest_all --ids … --reparse` through `with-remote-env.sh production`. Expected afterwards: 0 `mistral` rows, or each remaining one explained (a page that still fails lands in review naming the page).
+- [ ] **Step 6: Check production.** Use the runbook's production checks, and spot-check citations on 4 documents (en, zh, es, pt).
+
+### Task 19: Close out
+
+- [ ] **Step 1: Point qa at Sonnet properly.** Once the WRI key exists, set qa's worker secret to `PARSE_BACKEND=sonnet` plus `OPENROUTER_API_KEY`, so qa matches production.
+- [ ] **Step 2: Revoke the Mistral key** after production has been verified.
+- [ ] **Step 3: Delete the PDF copies.** Remove the copies in `WORK` and `~/askwri-pdfs` after the next production release confirms nothing needs them. Keep `WORK/texts/` as the rebuild's record.
+- [ ] **Step 4: Update the migration record** (`docs/runbooks/pdf-parser-migration.md` §12): Batch and OpenRouter spend, counts, incomplete documents and their outcomes.
+
+---
 
 ## Self-review notes
 
 - **Spec coverage:**
-  - Measure first: Tasks 1–2.
-  - Sonnet for new documents via OpenRouter: Tasks 3–7.
-  - Leave Mistral text and re-use it, with no surprise re-parse: Task 7 (rule plus original stamps) and Task 8 (`--reparse`).
+  - Measure first: Tasks 1–2 (done).
+  - Sonnet via OpenRouter for new documents: Tasks 3–7.
+  - Re-use stored text, with no surprise re-parse: Tasks 7–8.
   - Model settings in one place: Task 3 and the Task 9 pin test.
-  - Key storage: Task 13 and the docs.
+  - Key storage: Tasks 16, 17 and 19, plus the docs.
   - Mistral removed: Tasks 7 and 9.
-  - Quality and consistency: Task 4 (format rules, routing pin, validation), Task 6 (served-model check), Task 11 (gate).
-  - Cost levers: Task 4 (format rules, version guard), Task 5 (blank skip), Task 6 (page retry, fast stop), Task 13 (spend cap).
+  - Quality and consistency: Task 4 (format rules, routing pin, both transports from one policy), Task 6 (served-model check), Task 11 (gate and transport parity).
+  - Cost levers: Task 4 (format rules, version guard), Task 5 (blank skip), Task 6 (page retry, fast stop), Task 14 (spend cap), Task 17 (OpenRouter credit limit), and Batch for the rebuild.
+  - Parse once: Tasks 16 Step 6 and 18 Step 3 prove it.
+  - QA first: Task 16, before the release in Task 17.
 - **Judgement calls for review:**
-  - Zero data retention not required (user decision). Adding it later is a policy bump.
-  - Personal key for local stages only; deployment waits for the WRI key.
-  - Re-using Mistral text for a document whose bytes never change, until someone re-parses it deliberately.
-  - Re-using pypdf text under `sonnet` is refused (it would be a quality regression); text from any model parser is re-used.
+  - Zero data retention not required (user decision); adding it later is a policy bump.
+  - The personal OpenRouter key is used for local gate stages only; the user's Anthropic key for the gate's Anthropic arm and the batch. No personal key ever enters a secret.
+  - qa runs `PARSE_BACKEND=pypdf` only during Task 16, while the WRI key doesn't exist. It never parses, because only loaded documents are enqueued.
+  - Mistral text is re-used for documents the batch could not complete until Task 18 Step 5 re-parses them.
+  - pypdf text is never re-used under `sonnet`; text from any model parser is.
