@@ -277,3 +277,11 @@ def test_failed_document_counts_pages_still_in_flight(monkeypatch, settings, cap
         with pytest.raises(openrouter.PageError):
             document.parse_document(b"%PDF-")
     assert "billed $0.0600" in caplog.text
+
+
+def test_wrong_provider_response_still_reports_its_billed_cost(monkeypatch, settings):
+    """A 200 served by the wrong host is billed; the fatal must carry the cost."""
+    install(monkeypatch, ok("t", provider="SomeHost", cost=0.02))
+    with pytest.raises(openrouter.FatalParseError) as exc:
+        openrouter.parse_page(settings, PAGE)
+    assert exc.value.cost == 0.02

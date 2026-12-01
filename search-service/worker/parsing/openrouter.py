@@ -83,15 +83,22 @@ def _call(settings, page: SourcePage) -> tuple[str, str, float]:
     except ValueError as exc:   # requests' JSONDecodeError is a ValueError
         raise _Retryable("HTTP 200 with a non-JSON body") from exc
     served = body.get("model") or ""
+    # Read the billed cost before the checks below: a response served by the wrong
+    # model or provider was still billed, and the document total must see it.
+    billed = float((body.get("usage") or {}).get("cost") or 0.0)
     if served != settings.parse_openrouter_model:
-        raise FatalParseError(f"OpenRouter served {served!r}, not {settings.parse_openrouter_model!r}")
+        err = FatalParseError(f"OpenRouter served {served!r}, not {settings.parse_openrouter_model!r}")
+        err.cost = billed
+        raise err
     if (body.get("provider") or "").lower() != "anthropic":
-        raise FatalParseError(f"page served by provider {body.get('provider')!r}, not Anthropic")
+        err = FatalParseError(f"page served by provider {body.get('provider')!r}, not Anthropic")
+        err.cost = billed
+        raise err
     choice = (body.get("choices") or [{}])[0]
     native = choice.get("native_finish_reason")
     finish = _FINISH.get(native, native) if native else (choice.get("finish_reason") or "unknown")
     text = (choice.get("message") or {}).get("content") or ""
-    return text, finish, float((body.get("usage") or {}).get("cost") or 0.0)
+    return text, finish, billed
 
 
 def parse_page(settings, page: SourcePage) -> tuple[str, float]:
