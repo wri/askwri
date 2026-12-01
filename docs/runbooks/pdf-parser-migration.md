@@ -7,7 +7,14 @@ Source review: 25 November 2026. This document describes repository behavior, no
 
 A parser turns a source PDF into text with page locations. A parser migration is complete only after the affected PDFs have been parsed again, their chunks and embeddings rebuilt, the keyword index refreshed, and search/citations checked.
 
-**Current readiness:** Mistral and native pypdf are integrated into ingestion. OpenAI, Sonnet and Docling were evaluated offline; those evaluation runners are not production ingestion adapters. Do not set `PARSE_BACKEND=openai`, `claude` or `docling` on the current code: only `mistral` is explicitly dispatched, and other values fall through to pypdf.
+**Current readiness (2026-12-01):** `sonnet` (Claude Sonnet 5.5 via OpenRouter, one page per
+request, policy `p1`) and native pypdf are integrated into ingestion; **Mistral has been removed**
+(code, Dockerfile, CI install and its scripts). `PARSE_BACKEND` is a validated Literal — an unknown
+value now fails at worker startup instead of silently falling through to pypdf. OpenAI and Docling
+were evaluated offline; those evaluation runners are not production ingestion adapters. Re-parsing
+is deliberate and per document: `reingest_all --ids … --reparse` (or a one-time bulk rebuild via
+`scripts/batch_parse.py`). Existing rows stamped `mistral` remain valid as data — the parse cache
+re-uses any model-parser row whose bytes match.
 
 **Important correction:** the current pipeline writes into the configured database and replaces each document's chunks in place. It does not implement a versioned parallel index, automatic corpus-wide cutover, or one-command rollback. The separate rebuild described below requires engineering preparation. Do not assume changing a model setting creates a second index.
 
@@ -45,7 +52,7 @@ The `embed` stage performs both chunking and dense embedding; there is no separa
 
 ### Terms used below
 
-- **Backend:** parser implementation, currently `mistral` or `pypdf`.
+- **Backend:** parser implementation, currently `sonnet` or `pypdf`.
 - **Model:** provider's model ID; prefer an immutable version when available.
 - **Chunk:** a searchable passage taken from extracted text or a summary.
 - **Embedding:** numerical representation of a chunk used by dense retrieval.
@@ -111,7 +118,9 @@ Have the implementing engineer complete this table. Blank entries block the corr
 
 For a parser-only change, freeze the embedding model, chunking parameters, keyword analysis/English-handle flag, fusion, reranking, query set and judgments. Changed parsed text will still change chunks and vectors. Do not combine an embedding-model migration with this operation unless separately designed and assessed.
 
-If retaining Mistral and changing only its model, the adapter may already be sufficient. Still verify the cache stamp, deploy settings, canary and full rebuild. A mutable `mistral-ocr-latest` alias can change without changing the cache identity.
+If changing only the parser's model id, the adapter is already sufficient. Still verify the
+cache stamp, deploy settings, canary and full rebuild — and note the stamps deliberately do not
+invalidate stored text on a model change: re-parsing is per document through `--reparse`.
 
 The current Docker image copies `app/` and `worker/`, **not `scripts/`**. Commands such as `python -m scripts.reingest_all` or `python -m scripts.build_sparse_keyword` will not work in that image merely because ECS Exec is available. Engineering must supply a tested runner containing the scripts, or an equivalent reviewed execution procedure. Do not improvise a production runner from a personal laptop.
 
@@ -160,7 +169,10 @@ A successful job is not a quality score. `extraction_confidence` is a heuristic 
 
 ### What should change during re-ingestion?
 
-- Parse cache: text is reused only when source hash, backend and model stamp match and `FORCE_REPARSE` is false. A different backend/model should trigger a miss if integration is correct.
+- Parse cache: stored text is re-used when the source hash matches and the row came from a model
+  parser (`mistral` or `sonnet`, any model/version) or from the current backend; `FORCE_REPARSE`
+  bypasses it. A backend flip alone does not miss — Mistral-era text is re-used under the `sonnet`
+  backend. Deliberate per-document re-parse is `reingest_all --ids … --reparse`.
 - `FORCE_REPARSE=true`: bypasses cache in the **worker that executes parse**. Setting it only on an enqueue command does not affect an already-running worker. Use it only when needed; restore false afterward.
 - Language detection runs again; verify bilingual covers did not cause the wrong document language.
 - Generated summaries and LLM metadata/tags can refresh; human/external values are protected by source precedence. Collections and IDs should remain intact. Confirm rather than manually deleting protected rows.

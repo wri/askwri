@@ -60,7 +60,7 @@ Phase 0 migration history (TypeORM raw-SQL under `src/db/migrations/`): `1781280
 | Table | Purpose | Key columns | Written by |
 |---|---|---|---|
 | `documents` | One row per document. System of record. | `id` (uuid PK), `external_id` (unique, legacy doc_id), `s3_key`, `title`, `language`, `languages[]`, `status`, `source_metadata` (jsonb) — full column-by-column inventory in §13 | App tier + ingestion worker (two writer) |
-| `document_texts` | Full extracted text per document (for query-time passage context). | `document_id` (PK, FK → documents), `full_text`, `page_boundaries` (jsonb), `char_count`, parse-cache stamps `parsed_content_hash` / `parse_backend` / `parse_model` (nullable; see the parse stage) | Worker (parse stage, `batch_ocr.py`) |
+| `document_texts` | Full extracted text per document (for query-time passage context). | `document_id` (PK, FK → documents), `full_text`, `page_boundaries` (jsonb), `char_count`, parse-cache stamps `parsed_content_hash` / `parse_backend` / `parse_model` (nullable; see the parse stage) | Worker (parse stage, `batch_parse.py`) |
 | `document_summaries` | Per-language summaries (long/short). | `(document_id, language, kind)` composite PK, `text`, `source`, `model_version` | Migration script (CSV seed) + worker (summarize stage) |
 | `document_chunks` | Retrieval units (text chunks + embeddings). One row per chunk or summary node. | `id` (uuid PK), `document_id` (FK), `legacy_chunk_id` (unique, e.g. `2021_doc_chunk_0`), `chunk_index`, `unit_type` (`text`\|`summary`), `text`, `node_metadata` (jsonb, full legacy metadata verbatim), `embedding` (vector), `embedding_model`, `dimension`, `sparse` (sparsevec — BM25 impact vectors, the live keyword lane; populated by `scripts/build_sparse_keyword.py` backfill and the worker embed stage), `corpus_order` | Worker (embed stage) + backfill scripts |
 | `tags` | Controlled vocabulary. Taxonomy v1. | `id` (uuid PK), `facet`, `value_id`, `taxonomy_version` | App tier / migration script |
@@ -247,7 +247,7 @@ queued → running → queued (next stage) → … → done | needs_review | err
 
 | Stage | What it does |
 |---|---|
-| **parse** | Dispatches on `PARSE_BACKEND` (multilingual-v3, 2026-07-22): `pypdf` (default — PDFReader/LlamaIndex text layer) or `mistral` (Mistral OCR markdown, per-page emission; parser page indices drive `page_boundaries`, fixing the zh page-attribution drift). Ratified parser for Phase C per the bake-off (`docs/plans/2026-07-22-parse-bakeoff-phase0-results.md`). Selected per-environment via worker env — qa runs `mistral` and its corpus is fully re-parsed (2026-07-23); the code default stays `pypdf` deliberately (see the parse-backend note above). Writes `document_texts` (`full_text`, `page_boundaries`). Sets document `status='processing'`. Falls back to title+summary text for CSV-imported docs with no associated file. If no text can be extracted at all, advances to `needs_review`. Also runs one structured-output LLM call that extracts `title`, `title_en`, `authors`, `doi`, `year_published`, `article_type`, `wri_primary_office`, each written under the `metadata_source` provenance guard (overwrite only when NULL/`llm`). Since issue #303 this stage owns the `title`/`title_en` pair: `title` is the native-language title **alone** and `title_en` the document's own English title when the cover carries one, else a translation — asking for a single "title" returned bilingual covers concatenated into both columns.<br><br>Author names are returned as structured family/given-name parts, transliterated to Latin script, and deterministically stored as `Family, Given` entries separated by semicolons; organization and single-name authors are preserved without an invented comma. `date_published` and `publication_title` are not parse-stage model fields. **Parse cache (issue #310 follow-up):** each write stamps `document_texts.parsed_content_hash` / `parse_backend` / `parse_model` (empty model for pypdf). On a later run, if all three match the document's current `content_hash` and the worker's current backend/model, the stage reuses the stored text and skips **both the S3 download and the OCR call**; metadata extraction and every downstream stage still run, so prompt-tuning re-ingests re-run the cheap stages only. Misses on NULL stamps (all pre-migration rows — that is what makes the migration behavior-neutral), NULL `content_hash` (CSV-era rows), changed bytes, a backend flip, or a change to the stamped `MISTRAL_OCR_MODEL` **string**. Two things the stamps deliberately do NOT track, both requiring `FORCE_REPARSE=true` (or a changed model string) to invalidate: a change to what the parse code *emits* under an unchanged backend (the 2026-07-22 per-page boundary fix is the precedent), and Mistral repointing the default `mistral-ocr-latest` alias — pin a dated model id per environment if you want that to invalidate on its own. `FORCE_REPARSE=true` bypasses the read path for a deliberate re-OCR. Making an existing corpus cache-eligible is a per-environment ops step (see `docs/runbooks/qa-push-deploy.md`), not a migration: the correct `parse_backend` value differs by environment. **Transport (2026-08-05):** the document is uploaded to Mistral file storage (`purpose='ocr'`) and referenced by a signed URL, then deleted after the call — it is NOT inlined as a base64 data URI. Base64 is 1.37x, so a 50MB PDF became a ~68MB request body, and it was never established whether the 50MB limit applies to the document or the body (i.e. whether the real raw ceiling was ~36MB). Uploading removes the question, verified against the live API, and drops peak per-parse memory by roughly two copies of the file. `scripts/batch_ocr.py` shares the same helper, so both transports submit documents identically. **Oversize shrink (issue #310 follow-up, mistral backend only):** Mistral OCR rejects files over 50MB (`MISTRAL_MAX_BYTES`). A PDF over that is passed through Ghostscript (raster images downsampled to 300 dpi — not the 150 dpi `/ebook` preset, which costs OCR legibility on small figure labels) and the **shrunk bytes are submitted to OCR only**; S3 and the app keep the original file. Ghostscript exit 0 is not trusted on its own — the output is re-read and rejected if it is empty, unreadable, or has fewer pages than the source (gs 10's repair path can silently drop pages, which would OCR clean and cache as complete). A shrunk parse stamps `parse_model` with a `+gs300` policy tag, so it is distinguishable from a full-resolution parse of the same bytes and **never hits the cache** — once the cap is raised, re-ingesting genuinely re-OCRs at full resolution rather than serving downsampled text forever. `WHERE parse_model LIKE '%+gs%'` finds every affected document. If `gs` is missing or fails outright, the stage raises with the sizes named and the job lands in the review queue. **If the shrink cannot get under the cap, the document is split on page ranges instead** (2..10 parts, each targeted at 90% of the limit), OCR'd part by part, and stitched back together with page indices rebased onto the whole document so citations keep pointing at the right page. This is lossless and exists because downsampling does nothing for a file whose size is page count rather than image resolution: the real 304-page `wri-india-nup-report.pdf` (59.2MB of already ~72dpi imagery) gave back 2.1MB at 300 dpi and 2.8MB at 150 dpi, while `/ebook` and `/screen` crashed outright; splitting it into 3 parts yields 37.2 / 19.3 / 2.7MB. Note the reachable lane: the admin upload route still rejects >50MB at the door (`MAX_FILE_BYTES`, deliberately unchanged), so today this path only fires for files dropped directly into the S3 intake prefix, which has no size cap. Raising the upload cap is a separate decision to make **after** the mechanism is proven on the 59MB `wri-india-nup-report.pdf`. |
+| **parse** | Dispatches on `PARSE_BACKEND` — `pypdf` (default — PDFReader/LlamaIndex text layer, the validation oracle) or `sonnet` (Claude Sonnet 5.5 via OpenRouter, one page per request under `worker/parsing/policy.py` policy `p1`). `PARSE_BACKEND` is a validated Literal: any other value fails at worker startup (before 2026-12 an unknown value silently fell through to pypdf). Mistral OCR — the ratified Phase C parser of 2026-07 — has been removed; its rows live on as data (see the re-use rule below). Selected per-environment via worker env — production runs `sonnet` with the WRI org OpenRouter key; qa/validation runs `pypdf` until that key exists. Writes `document_texts` (`full_text`, `page_boundaries`). Sets document `status='processing'`. Falls back to title+summary text for CSV-imported docs with no associated file. If no text can be extracted at all, advances to `needs_review`. Also runs one structured-output LLM call that extracts `title`, `title_en`, `authors`, `doi`, `year_published`, `article_type`, `wri_primary_office`, each written under the `metadata_source` provenance guard (overwrite only when NULL/`llm`). Since issue #303 this stage owns the `title`/`title_en` pair: `title` is the native-language title **alone** and `title_en` the document's own English title when the cover carries one, else a translation — asking for a single "title" returned bilingual covers concatenated into both columns.<br><br>Author names are returned as structured family/given-name parts, transliterated to Latin script, and deterministically stored as `Family, Given` entries separated by semicolons; organization and single-name authors are preserved without an invented comma. `date_published` and `publication_title` are not parse-stage model fields. **Parse cache:** each write stamps `document_texts.parsed_content_hash` / `parse_backend` / `parse_model` (pypdf leaves the model empty; sonnet stamps `parse_model='<model>+<policy>'`, e.g. `claude-sonnet-5-5+p1`). On a later run the stored text is RE-USED when `parsed_content_hash == content_hash` **and** the row came from a model parser (`mistral` or `sonnet`, whatever model/version/policy) or from the current backend — the hit KEEPS the row's original `parse_backend`/`parse_model`, so Mistral-era text stays labelled `mistral`. The hit skips the S3 download and the parse call; metadata extraction and every downstream stage still run, so prompt-tuning re-ingests re-run the cheap stages only. Misses on changed bytes, a NULL stamp (all pre-migration rows — that is what makes the migration behavior-neutral — and CSV-era rows with NULL `content_hash`), empty text, pypdf text under a model backend, or `FORCE_REPARSE=true`. Changing `parse_model`/policy in config does NOT invalidate stored text — re-parsing is deliberate: `reingest_all --ids <id>… --reparse` (clears those documents' `parsed_content_hash`) for one document or a set, `FORCE_REPARSE=true` for the worker as a whole.<br><br>**Sonnet page policy (`p1`, `worker/parsing/policy.py`):** the source PDF is split into pages and each is sent as its own one-page OpenRouter request, page-parallel with `PARSE_CONCURRENCY=8` (`parse_concurrency`). A page with no text, no XObject and a content stream ≤ 64 bytes is emitted blank rather than sent. A page that exceeds `MAX_PAGE_PDF_BYTES` (22 MB as a single-page PDF) fails the document — there is no document-size cap and no shrink/split path (the Mistral-era Ghostscript shrink and page-range split are gone; the admin upload route's `MAX_FILE_BYTES` still applies at the door). Any failed page fails the document and nothing partial is stored. HTML-table output gets one retry, then the page is kept with a warning. Every response's served model AND provider are checked exactly against config, and `check_parse_config` refuses to start the worker with a missing `OPENROUTER_API_KEY` or a `parse_model`/`parse_openrouter_model` mismatch. |
 | **language** | langdetect; supported set: `{en, es, zh, pt, id}` (Indonesian added in Phase 1). Unsupported languages fall back to `en`. Long docs vote across head/middle/late windows (2026-07-22): WRI zh/es/pt reports open with English cover pages, and a head-only sample flipped `documents.language` to `en` on re-ingest. |
 | **summarize** | Generates native-language + English long/short summaries via the worker's `worker_llm_model` (`gpt-6-luna`), `source='generated'`. Skips rows that already exist (including CSV-seeded `source='external'` rows). Also a **fallback** writer of `title_en`, for documents the parse extraction never reached (CSV rows with no PDF; extraction-call failures) — it fires only when `title_en` is still blank: English docs get `= title`, non-English docs an LLM translation. Provenance-guarded via `metadata_source->>'title_en'` (overwrite only when NULL/`llm`; never `human`/`external`). Since issue #303 the parse stage owns the `title`/`title_en` pair and refreshes both together on re-ingest, so they never drift. |
 | **classify** | LLM classification uses embedded topic candidates plus the complete v1 vocabularies for the other facets. Topic results are corrective: after a successful call the worker deduplicates at most five selections, deletes stale LLM-owned topic assignments, and refreshes selected LLM confidence/status/model fields. It never updates or deletes `source='human'` or `source='external'` rows. `status='accepted'` when confidence ≥ `TAG_CONFIDENCE_ACCEPT` (default 0.7), otherwise `suggested`. |
@@ -304,7 +304,7 @@ A review UI shipped in Phase 2; see §11 below.
 | `SEARCH_SERVICE_URL` | — | Used by publish stage to trigger `/reindex` |
 | `OPENAI_API_KEY` | — | Required for summarize and embed stages |
 | `DATABASE_URL` | — | Postgres connection string |
-| `FORCE_REPARSE` | `false` | Bypass the parse cache and re-OCR every document (see the parse stage) |
+| `FORCE_REPARSE` | `false` | Bypass the parse cache and re-parse every document (see the parse stage; for one document or a set use `reingest_all --ids … --reparse`) |
 
 Every worker tick performs missing/stale topic-embedding maintenance before it
 claims reclassification jobs. With `RECLASSIFY_POLL_FIRST=true`, it then claims
@@ -313,54 +313,35 @@ embedding sweep is logged and isolated from ingestion, while a topic-only job
 with no usable candidate embeddings fails for retry instead of being marked
 done. `FOR UPDATE SKIP LOCKED` remains the arbiter across threads and replicas.
 
-### 10.6b Bulk OCR via the Batch API (`scripts/batch_ocr.py`)
+### 10.6b One-time batch re-parse (`scripts/batch_parse.py`)
 
-Gated ops script, 50% cheaper than per-document OCR ($2 vs $4 per 1k pages).
-**Not for prompt-tuning re-ingests** — with the parse cache those already make
-zero OCR calls. It pays off for a bulk NEW-corpus import, or a re-OCR campaign
-after an OCR-model upgrade.
+Gated ops script that rebuilds an environment's existing documents through the
+Anthropic Message Batches API (half the per-token price of the worker's
+OpenRouter path). **Not for prompt-tuning re-ingests** — with the parse cache
+those already make zero parser calls. It pays off for a one-time corpus
+re-parse after a parser change.
 
-It selects documents that would MISS the parse cache (the same predicate
-`_cached_parse` uses), uploads each PDF for a signed URL, submits one batch job
-against `endpoint=/v1/ocr`, polls it, then writes `document_texts` **with the
-cache stamps** and enqueues each document — so the follow-up pipeline pass runs
-language→summarize→classify→embed→publish against a guaranteed cache hit and
-never pays for OCR twice. Batch entries reference signed URLs rather than
-inlining base64 (verified against the live API 2026-08-05): a 50MB PDF inlined
-would be a ~67MB JSONL line, where the reference is ~500 bytes.
+It runs the same parse policy as the worker (`worker/parsing/policy.py`,
+`pages.py`): same model, prompt, budget, effort, page split, blank rule and
+validation. It writes `document_texts` stamped exactly as the worker stamps
+them — `parse_backend='sonnet'`, `parse_model='<model>+<p1>'`,
+`parsed_content_hash=<content_hash>` — and enqueues each document, so the
+follow-up pipeline pass runs language→summarize→classify→embed→publish against
+a guaranteed cache hit and never pays for a parser call twice.
 
-**Dry run is the default** — it prints the selected documents and the exact
-JSONL/job payload, performing no uploads, no job, and no writes. `--execute`
-opts in to spending money. Documents over the 50MB OCR limit are skipped and
-left to the worker's Ghostscript shrink path, since a shrunk row is stamped
-`+gs300` and would be re-OCR'd by the follow-up pass anyway.
+Steps (resumable; state lives in a work directory outside the repo):
+**plan** (select, download, split, estimate — read-only) → **submit** (send
+every pending page; spends money) → **fetch** (wait for batches, store raw
+results) → **retry** (resubmit errored/expired/failed pages) → **assemble**
+(per-document text; list incomplete docs) → **load** (write texts + enqueue
+re-ingest). `load` is a dry run unless `--apply`, and writes in groups of 20 by
+default, waiting for each group's jobs to finish before the next. Every
+DB-touching step refuses to run if the policy fingerprint changed since
+`plan` — a run never mixes two policies.
 
-**It refuses to run in two environments**, because in both the spend would be
-wasted and a dry run would not reveal it (it would just list the whole corpus,
-which reads like confirmation that they all need OCR):
-
-- `PARSE_BACKEND != mistral` — the script stamps rows `mistral`, so under pypdf
-  (the code default, and production's setting) every document looks like a cache
-  miss and the follow-up pypdf parse would overwrite the OCR text just paid for.
-- `FORCE_REPARSE=true` — the enqueued pass would bypass the cache and re-OCR
-  everything synchronously at full price. Unset it, run the script, re-set it.
-
-**Recovery.** The job id is logged at submission and the poll timeout repeats it.
-If a run is interrupted after submission the work is already paid for — collect
-it with `--resume-job <id> --execute`, which rebuilds the document map from the
-database (`custom_id` is `external_id`) and writes the results. Partial results
-from a `TIMEOUT_EXCEEDED` or `FAILED` job are collected too, rather than
-discarded. The write-back commits per document, so a late failure keeps
-everything already stored. Each write is guarded on the document's current
-`content_hash`: a version replaced at intake mid-job is left alone rather than
-overwritten with OCR of the superseded bytes. Uploaded copies are deleted from
-Mistral storage when the job finishes, on every path.
-
-```bash
-cd search-service && ./venv/bin/python -m scripts.batch_ocr            # dry run
-cd search-service && ./venv/bin/python -m scripts.batch_ocr --execute
-cd search-service && ./venv/bin/python -m scripts.batch_ocr --resume-job <id> --execute
-```
+The Anthropic SDK reads `ANTHROPIC_API_KEY` (or an `ant auth login` profile) —
+never the worker's `OPENROUTER_API_KEY`. Never put the key in a file, a command
+line, or this repository. See the script's docstring for the exact commands.
 
 ### 10.7 Taxonomy human-gate note
 
@@ -710,8 +691,8 @@ No TypeORM entity — the app reads it in raw SQL (`getCatalogItems.ts`,
 
 | Column | Written by |
 |---|---|
-| `full_text`, `page_boundaries` (jsonb array), `char_count` | parse stage / `batch_ocr.py` |
-| `parsed_content_hash`, `parse_backend`, `parse_model` | parse stage — the cache stamps; a `+gs300` suffix marks a Ghostscript-shrunk OCR (see the parse row in §10.4) |
+| `full_text`, `page_boundaries` (jsonb array), `char_count` | parse stage / `batch_parse.py` |
+| `parsed_content_hash`, `parse_backend`, `parse_model` | parse stage — the cache stamps; sonnet rows carry the policy suffix (`parse_model='<model>+<policy>'`, e.g. `claude-sonnet-5-5+p1`; see the parse row in §10.4) |
 
 ### 13.6 `document_chunks.node_metadata` — what `/query` returns
 

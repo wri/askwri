@@ -112,6 +112,10 @@ Search-service: `RETRIEVAL_BACKEND` (`legacy`|`postgres`), `KEYWORD_BACKEND` (`s
 `memory` legacy), `SPARSE_EN_HANDLES` (`false` default — English handles into sparse weights,
 must match across backfill shell + worker env), `DOCUMENTS_LOCAL_DIR`, `CACHE_DIR`,
 S3 sync vars (`DOCUMENTS_S3_BUCKET`, `DOCUMENTS_S3_PREFIX`, `CACHE_S3_PREFIX`).
+Worker parse: `PARSE_BACKEND` (`pypdf`|`sonnet`) and `OPENROUTER_API_KEY`
+(required for `sonnet` — the WRI org key); the parser model lives in
+`search-service/app/config.py`, and a deliberate re-parse is
+`reingest_all --ids … --reparse`.
 Admin auth: `SESSION_SECRET` (>= 32 chars, required for `/admin`), `ADMIN_API_TOKEN` (optional bearer).
 Assistant-facing search: `MCP_SHARED_KEY` — the shared key for `/api/mcp`. Empty means
 that endpoint refuses everything. See `docs/runbooks/askwri-mcp-connector.md`.

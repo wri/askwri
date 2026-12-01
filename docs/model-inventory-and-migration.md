@@ -51,10 +51,13 @@ every `chat.completions.create` call declares its `reasoning_effort`.
 | query understanding sidecar | `search-service/app/config.py` | `gpt-6-luna` | none | no |
 | query translation (disabled) | same | `gpt-6-luna` | none | no |
 | worker: summaries, tagging, title_en, metadata | same | `gpt-6-luna` | none | no |
+| worker: PDF parse | same | `claude-sonnet-5-5` (`parse_model`; OpenRouter route `parse_openrouter_model` = `anthropic/claude-sonnet-5.5`) | high | — |
 
 Non-OpenAI, same config file: embeddings `cohere-embed-v4` (Bedrock `cohere.embed-v4:0`), rerank
-`cohere.rerank-v3-5:0`, OCR `mistral-ocr-latest`. Out of scope for this file's rule but priced in
-`search-service/app/usage_meter.py`.
+`cohere.rerank-v3-5:0`, and the PDF parser above. The parser runs through OpenRouter under parse
+policy `p1` (`search-service/worker/parsing/policy.py`), with the request pinned to Anthropic only
+(`allow_fallbacks=false`, `data_collection=deny`); the worker logs OpenRouter's billed cost per
+document — parse cost has never flowed through `search-service/app/usage_meter.py`.
 
 **Terraform:** carries no model id. The worker's model reaches it only through
 `search-service/app/config.py`; the old `worker_llm_model` variable and `WORKER_LLM_MODEL` env
