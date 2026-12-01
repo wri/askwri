@@ -55,7 +55,7 @@ every `chat.completions.create` call declares its `reasoning_effort`.
 
 Non-OpenAI, same config file: embeddings `cohere-embed-v4` (Bedrock `cohere.embed-v4:0`), rerank
 `cohere.rerank-v3-5:0`, and the PDF parser above. The parser runs through OpenRouter under parse
-policy `p1` (`search-service/worker/parsing/policy.py`), with the request pinned to Anthropic only
+policy `p2` (`search-service/worker/parsing/policy.py`), with the request pinned to Anthropic only
 (`allow_fallbacks=false`, `data_collection=deny`); the worker logs OpenRouter's billed cost per
 document — parse cost has never flowed through `search-service/app/usage_meter.py`.
 

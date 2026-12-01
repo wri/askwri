@@ -260,6 +260,8 @@ SELECT parse_backend, parse_model, count(*)
 FROM document_texts GROUP BY 1, 2;
 ```
 
+---
+
 ## Step 4: Push qa
 
 ```bash

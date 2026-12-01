@@ -8,7 +8,7 @@ Source review: 25 November 2026. This document describes repository behavior, no
 A parser turns a source PDF into text with page locations. A parser migration is complete only after the affected PDFs have been parsed again, their chunks and embeddings rebuilt, the keyword index refreshed, and search/citations checked.
 
 **Current readiness (2026-12-01):** `sonnet` (Claude Sonnet 5.5 via OpenRouter, one page per
-request, policy `p1`) and native pypdf are integrated into ingestion; **Mistral has been removed**
+request, policy `p2`) and native pypdf are integrated into ingestion; **Mistral has been removed**
 (code, Dockerfile, CI install and its scripts). `PARSE_BACKEND` is a validated Literal — an unknown
 value now fails at worker startup instead of silently falling through to pypdf. OpenAI and Docling
 were evaluated offline; those evaluation runners are not production ingestion adapters. Re-parsing
