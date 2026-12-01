@@ -29,7 +29,7 @@ from collections import defaultdict
 
 from app.env import load_env
 
-# Before boto3: it reads os.environ, not Settings (see scripts/batch_ocr.py).
+# Before boto3: it reads os.environ, not Settings (see app/env.py).
 load_env()
 
 from app.db import get_pool  # noqa: E402

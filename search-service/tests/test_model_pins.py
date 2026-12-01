@@ -44,3 +44,12 @@ def test_every_openai_call_declares_its_effort():
         assert calls == declared, (
             f"{path}: {calls} call(s) but {declared} reasoning_effort"
         )
+
+
+def test_parser_routes_name_the_same_model():
+    """The stamp records parse_model; the worker calls parse_openrouter_model.
+    They must be one model, or rows would name a model the worker never called."""
+    s = get_settings()
+    assert re.fullmatch(r"claude-sonnet-\d+(-\d+)?", s.parse_model), s.parse_model
+    expected = "anthropic/" + re.sub(r"-(\d+)-(\d+)$", r"-\1.\2", s.parse_model)
+    assert s.parse_openrouter_model == expected
