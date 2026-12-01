@@ -38,8 +38,11 @@ def _is_blank(page, layer_chars: int) -> bool:
     resources = resources.get_object() if resources is not None else {}
     if resources.get("/XObject"):
         return False
-    contents = page.get_contents()
-    data = contents.get_data() if contents is not None else b""
+    try:
+        contents = page.get_contents()
+        data = contents.get_data() if contents is not None else b""
+    except Exception:  # noqa: BLE001: an unreadable stream is still a page to send
+        return False
     return len(data.strip()) <= BLANK_MAX_STREAM_BYTES
 
 

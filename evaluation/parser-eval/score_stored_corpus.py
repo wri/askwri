@@ -120,6 +120,8 @@ for r in rows:
     ext = r["page"].rsplit("--p", 1)[0]
     g = agg[ext]
     if r["damaged_ref"] is True or r["ref_numbers"] < 5 or r["num_recall"] is None:
+        # An unscorable page can still be an empty one; count it before skipping.
+        g["empty"] += bool(r["missing_output"])
         continue
     g["scored"] += 1
     g["ref"] += r["ref_numbers"]

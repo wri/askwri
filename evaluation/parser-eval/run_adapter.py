@@ -73,11 +73,15 @@ def parse_anthropic(page) -> tuple[str, dict]:
 
 
 def one(ident: str) -> dict:
-    page = split_pages((SET / "source-pages" / f"{ident}.pdf").read_bytes())[0]
     row = {"id": ident, "transport": a.transport, "policy": policy.POLICY_VERSION,
            "fingerprint": policy.fingerprint()}
     t = time.monotonic()
+    # A .md from an earlier successful run must not outlive this attempt — before the
+    # try, so an unreadable source page cannot leave the stale file behind.
+    (out / f"{ident}.md").unlink(missing_ok=True)
     try:
+        # Inside the try: one unreadable page file is an errored row, not a dead run.
+        page = split_pages((SET / "source-pages" / f"{ident}.pdf").read_bytes())[0]
         if a.transport == "openrouter":
             text, cost = openrouter.parse_page(settings, page)
             row["cost"] = cost
@@ -88,6 +92,8 @@ def one(ident: str) -> dict:
         row.update(status="ok", chars=len(text), html_table=policy.has_html_table(text))
     except Exception as e:  # noqa: BLE001: record and continue; scoring shows the gap
         row.update(status="error", error=type(e).__name__, detail=str(e)[:300])
+        if a.transport == "openrouter":
+            row["cost"] = getattr(e, "cost", 0)   # a page can fail after a paid attempt
     row["seconds"] = round(time.monotonic() - t, 2)
     print(ident, row["status"], row.get("chars"), flush=True)
     return row
@@ -99,4 +105,7 @@ print(f"{len(idents)} pages, about ${len(idents) * 0.023:.2f} at the dense-page 
 with ThreadPoolExecutor(4) as pool:
     rows = list(pool.map(one, idents))
 (out / "results.json").write_text(json.dumps(rows, indent=2))
-print("DONE", out, "cost $%.2f" % sum(r.get("cost", 0) for r in rows))
+if a.transport == "anthropic":
+    print("DONE", out, "cost n/a (anthropic tokens recorded)")
+else:
+    print("DONE", out, "cost $%.2f" % sum(r.get("cost", 0) for r in rows))

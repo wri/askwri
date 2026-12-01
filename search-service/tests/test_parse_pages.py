@@ -44,6 +44,33 @@ def test_blank_only_when_no_text_no_images_and_no_drawing():
     assert got[0].layer_chars > 0 and got[1].layer_chars == 0
 
 
+def test_corrupt_content_stream_is_not_blank_and_split_survives(monkeypatch):
+    """A content stream that raises on read is a page to send (not blank), and
+    one unreadable stream must not stop the other pages from splitting."""
+    import pypdf.generic as generic
+
+    w = PdfWriter()
+    w.add_blank_page(300, 300)               # page 1: an ordinary blank page
+    p2 = w.add_blank_page(300, 300)          # page 2: the corrupt one
+    stream = DecodedStreamObject()
+    stream.set_data(b"0 0 1 rg detonate 10 10 40 40 re f")
+    p2[NameObject("/Contents")] = w._add_object(stream)
+    buf = io.BytesIO()
+    w.write(buf)
+
+    real = generic.ContentStream.get_data
+
+    def detonating(self):
+        data = real(self)
+        if b"detonate" in data:
+            raise RuntimeError("corrupt stream")
+        return data
+
+    monkeypatch.setattr(generic.ContentStream, "get_data", detonating)
+    got = pages.split_pages(buf.getvalue())
+    assert [p.blank for p in got] == [True, False]
+
+
 def test_stitch_matches_the_page_boundary_contract():
     full, bounds = pages.stitch({3: "three", 1: "one", 2: "  "})
     assert full == "one\n\nthree"

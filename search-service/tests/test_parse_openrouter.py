@@ -1,3 +1,5 @@
+import logging
+
 import pytest
 from pydantic import SecretStr
 
@@ -64,6 +66,37 @@ def test_sends_the_policy_body_with_the_real_key(monkeypatch, settings):
 def test_retries_429_then_succeeds(monkeypatch, settings):
     install(monkeypatch, Resp(429, headers={"Retry-After": "1"}), ok("text"))
     assert openrouter.parse_page(settings, PAGE)[0] == "text"
+
+
+def test_no_backoff_after_the_last_attempt(monkeypatch):
+    """An exhausted page must not sleep up to 60s for a retry that never comes."""
+    settings = Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("sk-or-test"),
+                        parse_page_attempts=2)
+    sleeps = []
+    monkeypatch.setattr(openrouter.time, "sleep", sleeps.append)
+    install(monkeypatch, Resp(503), Resp(503))
+    with pytest.raises(openrouter.PageError):
+        openrouter.parse_page(settings, PAGE)
+    assert len(sleeps) <= 1
+
+
+def test_non_json_200_body_is_retried(monkeypatch, settings):
+    class BadJson(Resp):
+        def json(self):
+            raise ValueError("expecting value")
+
+    install(monkeypatch, BadJson(200), ok("recovered"))
+    assert openrouter.parse_page(settings, PAGE)[0] == "recovered"
+
+
+def test_page_error_carries_what_was_already_billed(monkeypatch):
+    settings = Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("sk-or-test"),
+                        parse_page_attempts=2)
+    install(monkeypatch, ok("half", finish="max_tokens", cost=0.02),
+           ok("", finish="refusal", cost=0.01))
+    with pytest.raises(openrouter.PageError) as exc:
+        openrouter.parse_page(settings, PAGE)
+    assert exc.value.cost == pytest.approx(0.03)
 
 
 @pytest.mark.parametrize("status", [400, 401, 402, 403, 404])
@@ -152,6 +185,21 @@ def test_one_failed_page_fails_the_document(monkeypatch, settings):
     monkeypatch.setattr(document, "parse_page", fake)
     with pytest.raises(openrouter.PageError, match="page 2"):
         document.parse_document(b"%PDF-")
+
+
+def test_failed_document_still_logs_its_spend(monkeypatch, settings, caplog):
+    monkeypatch.setattr(document, "get_settings", lambda: settings)
+    monkeypatch.setattr(document, "split_pages", lambda c: _pages(3))
+
+    def fake(s, p):
+        if p.number == 2:
+            raise openrouter.PageError("page 2: refusal")
+        return "ok", 0.01
+    monkeypatch.setattr(document, "parse_page", fake)
+    with caplog.at_level(logging.INFO, logger="worker.parsing.document"):
+        with pytest.raises(openrouter.PageError):
+            document.parse_document(b"%PDF-")
+    assert "billed" in caplog.text
 
 
 def test_oversized_page_is_refused_before_any_call(monkeypatch, settings):

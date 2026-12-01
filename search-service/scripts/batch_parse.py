@@ -290,6 +290,21 @@ def cmd_assemble(work: Path) -> None:
           f"{html} with an HTML table")
 
 
+def _wait_for_open_jobs(ids: list, label: str) -> None:
+    """Block until no document in the group has a queued/running ingestion job."""
+    from app.db import get_pool
+    while True:
+        with get_pool().connection() as conn:
+            still_open = conn.execute(
+                """SELECT count(*) FROM ingestion_jobs
+                   WHERE document_id = ANY(%s) AND status IN ('queued','running')""",
+                (ids,)).fetchone()[0]
+        if not still_open:
+            return
+        print(f"{label}: {still_open} jobs open; waiting 30s", flush=True)
+        time.sleep(30)
+
+
 def cmd_load(work: Path, apply: bool, batch_size: int) -> None:
     from psycopg.types.json import Jsonb
 
@@ -319,6 +334,11 @@ def cmd_load(work: Path, apply: bool, batch_size: int) -> None:
         return
     for i in range(0, len(todo), batch_size):
         group = todo[i:i + batch_size]
+        ids = [g[0] for g in group]
+        # Wait BEFORE writing too: enqueue() returns an existing queued/running
+        # job, so a job that read the OLD text could finish with no new job
+        # enqueued, leaving stale chunks and no error.
+        _wait_for_open_jobs(ids, f"group {i // batch_size + 1} before load")
         with get_pool().connection() as conn:
             with conn.transaction():
                 for doc_id, h in group:
@@ -350,17 +370,7 @@ def cmd_load(work: Path, apply: bool, batch_size: int) -> None:
         # Wait for the group before loading the next. Between this write and the
         # document's embed stage, its chunks still come from the old text, so
         # keep that window to one group's worth of documents.
-        ids = [g[0] for g in group]
-        while True:
-            with get_pool().connection() as conn:
-                still_open = conn.execute(
-                    """SELECT count(*) FROM ingestion_jobs
-                       WHERE document_id = ANY(%s) AND status IN ('queued','running')""",
-                    (ids,)).fetchone()[0]
-            if not still_open:
-                break
-            print(f"group {i // batch_size + 1}: {still_open} jobs open; waiting 30s", flush=True)
-            time.sleep(30)
+        _wait_for_open_jobs(ids, f"group {i // batch_size + 1}")
         print(f"loaded {min(i + batch_size, len(todo))}/{len(todo)}", flush=True)
 
 

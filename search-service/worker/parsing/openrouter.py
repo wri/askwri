@@ -30,6 +30,8 @@ class FatalParseError(RuntimeError):
 class PageError(RuntimeError):
     """A page still failed after all its attempts."""
 
+    cost = 0.0   # billed before the failure: a page can fail after a paid attempt
+
 
 class _Retryable(Exception):
     def __init__(self, reason: str, retry_after: str | None = None):
@@ -73,7 +75,10 @@ def _call(settings, page: SourcePage) -> tuple[str, str, float]:
         detail = _error_detail(r)
         raise FatalParseError(f"OpenRouter HTTP {r.status_code}: {detail}" if detail
                               else f"OpenRouter HTTP {r.status_code}")
-    body = r.json()
+    try:
+        body = r.json()
+    except ValueError as exc:   # requests' JSONDecodeError is a ValueError
+        raise _Retryable("HTTP 200 with a non-JSON body") from exc
     served = body.get("model") or ""
     if served != settings.parse_openrouter_model:
         raise FatalParseError(f"OpenRouter served {served!r}, not {settings.parse_openrouter_model!r}")
@@ -95,13 +100,15 @@ def parse_page(settings, page: SourcePage) -> tuple[str, float]:
             raw, finish, c = _call(settings, page)
         except _Retryable as exc:
             last = str(exc)
-            _backoff(attempt, exc.retry_after)
+            if attempt < attempts:   # no backoff after the last attempt
+                _backoff(attempt, exc.retry_after)
             continue
         except FatalParseError as exc:
             raise FatalParseError(f"page {page.number}: {exc}") from exc
         except requests.RequestException as exc:
             last = type(exc).__name__
-            _backoff(attempt, None)
+            if attempt < attempts:
+                _backoff(attempt, None)
             continue
         cost += c
         text = policy.normalize(raw)
@@ -115,4 +122,6 @@ def parse_page(settings, page: SourcePage) -> tuple[str, float]:
         if policy.has_html_table(text):
             logger.warning("page %d: HTML table kept after one retry", page.number)
         return text, cost
-    raise PageError(f"page {page.number}: {last} after {attempts} attempts")
+    err = PageError(f"page {page.number}: {last} after {attempts} attempts")
+    err.cost = cost
+    raise err

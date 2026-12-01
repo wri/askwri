@@ -18,10 +18,10 @@ What this means for search, by inference (no retrieval experiment has been run):
 
 ## What was measured
 
-Every page of every non-withdrawn production document was scored, **including pages Mistral dropped entirely**. Each page's stored text (split by `page_boundaries`) was compared with that page's own PDF text layer, using `score_text_layer.py`'s number matching.
+Not every page was measured. Each page of every non-withdrawn production document was **attempted** — including pages Mistral dropped entirely (a dropped page scores as empty) — by comparing the page's stored text (split by `page_boundaries`) with that page's own PDF text layer, using `score_text_layer.py`'s number matching. But the scorer **excludes** pages with fewer than 5 reference numbers in the layer, pages whose layer is damaged, and pages whose recall could not be computed; a dropped page among those excluded counts as nothing in the figures below.
 
 - 619 documents, 30,687 pages.
-- 24,009 pages are scorable: at least 5 numbers in the layer, and the layer not damaged. Two documents have no scorable page.
+- 24,009 pages are scorable: at least 5 numbers in the layer, the layer undamaged, and recall computable. The other 6,678 pages (22%) are unmeasured. Two documents have no scorable page.
 - No document was skipped: every PDF was present in S3 and readable.
 
 ## Results

@@ -61,6 +61,9 @@ def parse_document(content: bytes) -> tuple[str, list]:
             stop.set()
             for f in futures:
                 f.cancel()
+            logger.info("sonnet parse failed: %d pages (%d blank, skipped), %d sent, "
+                        "billed $%.4f for the pages that returned",
+                        len(pages), len(pages) - len(todo), len(todo), cost)
             raise
     logger.info("sonnet parse: %d pages (%d blank, skipped), %d sent, billed $%.4f",
                 len(pages), len(pages) - len(todo), len(todo), cost)

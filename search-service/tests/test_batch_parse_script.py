@@ -209,8 +209,9 @@ def test_load_rechecks_the_row_inside_the_transaction(tmp_path, stub_pool, capsy
     h1 = "aa" * 32
     doc_id = "11111111-1111-1111-1111-111111111111"
     _load_work(tmp_path, docs=[h1], texts=[h1])
-    # outer SELECT, inner re-SELECT (hash changed), job-count poll
+    # outer SELECT, pre-write poll, inner re-SELECT (hash changed), post-write poll
     conn, enqueued = stub_pool([[(doc_id, h1, None, None, None)],
+                               [(0,)],
                                [("dd" * 32, "draft")],
                                [(0,)]])
     bp.cmd_load(tmp_path, apply=True, batch_size=20)
@@ -224,11 +225,35 @@ def test_load_rechecks_the_row_when_withdrawn(tmp_path, stub_pool):
     doc_id = "11111111-1111-1111-1111-111111111111"
     _load_work(tmp_path, docs=[h1], texts=[h1])
     conn, enqueued = stub_pool([[(doc_id, h1, None, None, None)],
+                               [(0,)],
                                [(h1, "withdrawn")],
                                [(0,)]])
     bp.cmd_load(tmp_path, apply=True, batch_size=20)
     assert not any("INSERT INTO document_texts" in s for s, _ in conn.queries)
     assert enqueued == []
+
+
+def test_load_waits_for_open_jobs_before_writing(tmp_path, stub_pool, monkeypatch):
+    """enqueue() returns an existing queued/running job, so writing while one is
+    open could leave stale chunks with no new job: the write must wait."""
+    h1 = "aa" * 32
+    doc_id = "11111111-1111-1111-1111-111111111111"
+    _load_work(tmp_path, docs=[h1], texts=[h1])
+    monkeypatch.setattr(bp.time, "sleep", lambda s: None)
+    # outer SELECT, pre-write poll (1 open), pre-write poll again (clear),
+    # inner re-SELECT, INSERT, post-write poll
+    conn, enqueued = stub_pool([[(doc_id, h1, None, None, None)],
+                               [(1,)], [(0,)],
+                               [(h1, "draft")],
+                               [],
+                               [(0,)]])
+    bp.cmd_load(tmp_path, apply=True, batch_size=20)
+    insert_at = next(i for i, (s, _) in enumerate(conn.queries)
+                     if "INSERT INTO document_texts" in s)
+    polls = [i for i, (s, _) in enumerate(conn.queries)
+             if "status IN ('queued','running')" in s]
+    assert polls[1] < insert_at < polls[-1]   # written only once the wait cleared
+    assert enqueued == [doc_id]
 
 
 def test_load_skips_only_on_a_full_match_of_backend_model_and_hash(tmp_path, stub_pool, capsys):
@@ -238,6 +263,7 @@ def test_load_skips_only_on_a_full_match_of_backend_model_and_hash(tmp_path, stu
     doc_id = "11111111-1111-1111-1111-111111111111"
     _load_work(tmp_path, docs=[h1], texts=[h1])
     conn, enqueued = stub_pool([[(doc_id, h1, "sonnet", bp.stamp_model(), "ee" * 32)],
+                               [(0,)],
                                [(h1, "draft")],
                                [],
                                [(0,)]])
