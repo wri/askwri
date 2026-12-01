@@ -1435,6 +1435,62 @@ class TestParseTitleAndAuthors:
         assert title_en == "Fresh English Title", "a stale llm title_en must be refreshed"
         assert prov == "llm"
 
+    def test_office_outside_the_tag_vocabulary_is_not_written(
+        self, tmp_path, stages_test_db, monkeypatch
+    ):
+        """The writer may not mint a new office. The editor dropdown is a
+        SELECT DISTINCT over this column, so an invented spelling becomes a
+        permanent option — that is exactly migration 1795105785000. Only the
+        office facet can admit a value."""
+        self._setup_pdf(tmp_path, monkeypatch)
+        self._fake_llm(monkeypatch, [], wri_primary_office="WRI Europe")
+
+        with psycopg.connect(stages_test_db) as conn:
+            doc_id = _insert_document(conn, s3_key="documents/sample.pdf")
+            conn.execute("DELETE FROM tags WHERE facet = 'office'")
+            conn.execute(
+                "INSERT INTO tags (facet, value_id) VALUES ('office', 'WRI India')"
+            )
+            conn.commit()
+
+        from worker.stages.parse import run
+        run(doc_id)
+
+        with psycopg.connect(stages_test_db) as conn:
+            office, prov = conn.execute(
+                """SELECT wri_primary_office, metadata_source->>'wri_primary_office'
+                   FROM documents WHERE id=%s""",
+                (doc_id,),
+            ).fetchone()
+        assert office is None, f"an office outside the vocabulary must not be written; got {office!r}"
+        assert prov is None
+
+    def test_office_variant_spelling_is_written_as_the_tag_spelling(
+        self, tmp_path, stages_test_db, monkeypatch
+    ):
+        """The drift the vocabulary exists to prevent: the model returning
+        'WRI méxico' must land as the tag's 'WRI Mexico', not as a second
+        office in the dropdown."""
+        self._setup_pdf(tmp_path, monkeypatch)
+        self._fake_llm(monkeypatch, [], wri_primary_office="WRI méxico")
+
+        with psycopg.connect(stages_test_db) as conn:
+            doc_id = _insert_document(conn, s3_key="documents/sample.pdf")
+            conn.execute("DELETE FROM tags WHERE facet = 'office'")
+            conn.execute(
+                "INSERT INTO tags (facet, value_id) VALUES ('office', 'WRI Mexico')"
+            )
+            conn.commit()
+
+        from worker.stages.parse import run
+        run(doc_id)
+
+        with psycopg.connect(stages_test_db) as conn:
+            office = conn.execute(
+                "SELECT wri_primary_office FROM documents WHERE id=%s", (doc_id,)
+            ).fetchone()[0]
+        assert office == "WRI Mexico"
+
 
 # ---------------------------------------------------------------------------
 # --- language stage ---
