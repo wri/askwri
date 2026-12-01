@@ -59,7 +59,11 @@ else:
 
 
 def parse_anthropic(page) -> tuple[str, dict]:
-    msg = client.messages.create(**policy.anthropic_params(settings.parse_model, page.pdf))
+    # Streaming only because the SDK rejects a non-streaming request that may run
+    # past 10 minutes at max_tokens=24000. Same params; the Batch API is async
+    # and non-streaming, so this changes nothing the batch sends.
+    with client.messages.stream(**policy.anthropic_params(settings.parse_model, page.pdf)) as s:
+        msg = s.get_final_message()
     finish = {"end_turn": "stop", "max_tokens": "length"}.get(msg.stop_reason, msg.stop_reason)
     text = policy.normalize("".join(c.text for c in msg.content if c.type == "text"))
     problem = policy.page_problem(text, finish, page.layer_chars)
