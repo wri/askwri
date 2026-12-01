@@ -608,7 +608,7 @@ truth, in order: `src/db/migrations/` (DDL), `src/db/entities/Document.entity.ts
 | `doi` | parse (DOI regex over the text wins over the LLM); CSV import; admin | yes | yes |
 | `year_published` | parse (LLM); CSV import; admin | yes | yes |
 | `article_type` | parse (LLM); CSV import; admin | yes | yes |
-| `wri_primary_office` | parse (LLM); CSV import; admin. Also seeds the `office` tag facet (§6) | yes | yes |
+| `wri_primary_office` | parse (LLM, confined to the `office` tag facet — see §13.7); CSV import; admin. The facet is also the editor's option list | yes | yes |
 | `publication_title` | CSV import; admin. **Never extracted from the PDF** | n/a (no LLM writer) | yes |
 | `url` | CSV import; admin. **Never extracted from the PDF** | n/a | yes |
 | `date_published` | CSV import; admin. **Never extracted from the PDF** | n/a | yes |
@@ -740,7 +740,16 @@ rows; accepting or rejecting a suggestion flips `source` to `human` (§11.6).
 
 The `office` and `program` facets duplicate `documents.wri_primary_office` (and
 `source_metadata.metadata.wri_programs`) as tag rows — that duplication is
-intentional history, not a second source of truth: the column is authoritative.
+intentional history, not a second source of truth: the column is authoritative
+for what a document's office IS. The `office` facet additionally IS the option
+vocabulary: the document editor's "WRI primary office" dropdown offers
+`SELECT DISTINCT wri_primary_office` UNION the office tags, so an admin adds an
+office at **/admin/tags → Office → New tag** and it is selectable before any
+document carries it. The parse stage is confined to that vocabulary
+(`_canonical_office` in `search-service/worker/stages/parse.py`): a variant
+spelling is folded onto the tag's spelling, and an office the facet does not
+contain is written as NULL rather than becoming a new dropdown option
+(migration `1795105785000` is the cost of not having had that guard).
 
 ### 13.8 Which surface to read
 

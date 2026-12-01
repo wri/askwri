@@ -208,12 +208,16 @@ export async function getAdminDocumentDetail(
  * (issue #304). Both are free text in the schema with no canonical vocabulary,
  * so the corpus itself is the vocabulary: offering the existing spellings is
  * what stops "WRI Brasil"/"WRI Brazil" variants accumulating. The map is the
- * ONLY source of column SQL below — never a bound param (no injection). */
-const DISTINCT_VALUE_COLUMNS = {
-  articleType: 'article_type',
-  wriPrimaryOffice: 'wri_primary_office',
+ * ONLY source of column/facet SQL below — never a bound param (no injection).
+ *
+ * `facet` adds the tag vocabulary as a second source, so an admin can offer an
+ * office before any document carries it (the office facet is the option list;
+ * the column stays authoritative for what a document's office IS). */
+const DISTINCT_VALUE_SOURCES = {
+  articleType: { column: 'article_type', facet: null },
+  wriPrimaryOffice: { column: 'wri_primary_office', facet: 'office' },
 } as const
-export type DistinctValueField = keyof typeof DISTINCT_VALUE_COLUMNS
+export type DistinctValueField = keyof typeof DISTINCT_VALUE_SOURCES
 
 export type DocumentFieldValues = Record<DistinctValueField, string[]>
 
@@ -223,12 +227,23 @@ export type DocumentFieldValues = Record<DistinctValueField, string[]>
 export async function listDocumentFieldValues(): Promise<DocumentFieldValues> {
   const entries = await Promise.all(
     (
-      Object.entries(DISTINCT_VALUE_COLUMNS) as [DistinctValueField, string][]
-    ).map(async ([field, column]) => {
+      Object.entries(DISTINCT_VALUE_SOURCES) as [
+        DistinctValueField,
+        { column: string; facet: string | null },
+      ][]
+    ).map(async ([field, { column, facet }]) => {
+      // UNION, not replace: a document value with no tag (or a tag with no
+      // document) must stay selectable, so neither source can hide the other.
+      const facetValues = facet
+        ? `UNION SELECT value_id AS value FROM tags
+            WHERE facet = '${facet}' AND taxonomy_version = 'v1'`
+        : ''
       const rows = await AppDataSource.query(
-        `SELECT DISTINCT ${column} AS value FROM documents
-         WHERE ${column} IS NOT NULL AND btrim(${column}) <> ''
-         ORDER BY value`,
+        `SELECT DISTINCT value FROM (
+           SELECT ${column} AS value FROM documents
+            WHERE ${column} IS NOT NULL AND btrim(${column}) <> ''
+           ${facetValues}
+         ) v ORDER BY value`,
       )
       return [field, rows.map((r: { value: string }) => r.value)] as const
     }),
