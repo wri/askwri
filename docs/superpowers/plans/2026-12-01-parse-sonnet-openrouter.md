@@ -25,7 +25,8 @@
 | Mistral removal | Same PR. Existing Mistral rows remain as data, with their `mistral` stamps intact. |
 | Key storage | `OPENROUTER_API_KEY` goes in the `INGESTION_WORKER_ENV` GitHub secret (qa repo-level, production env-scoped), per `docs/runbooks/secret-rotation.md`. The user does the secret write. Secrets Manager stays separate. |
 | Prompt | The evaluated prompt verbatim plus format rules, passed through the Part 2 quality gate before shipping. |
-| Routing | `provider: {only: ["anthropic"], allow_fallbacks: false, data_collection: "deny", zdr: true}`. **`zdr: true` is open for the user to confirm.** If WRI's account cannot route Sonnet to a zero-retention endpoint, the canary fails loudly. |
+| Routing | `provider: {only: ["anthropic"], allow_fallbacks: false, data_collection: "deny"}`. The consistency guarantee is unchanged: Anthropic's endpoint or nothing, and no host that trains on the data. **Zero data retention is not required** (user, 2026-12-01). Anthropic's own retention policy applies, and the corpus is published WRI material. |
+| Keys until WRI's exists | There is no WRI OpenRouter key yet. **Local tests use the user's personal key, small runs only**: the quality gate is staged (8 → 27 → 100 pages, about $3 total) and needs the user's go-ahead per stage. The personal key is read from the login Keychain item the parser evaluation already uses (account `askwri-parser-eval`, service `openrouter-api-key`), and is **never** put in `.env*`, a GitHub secret or a deployed environment. Deploying anywhere (Task 13 Steps 3–4) is blocked until the WRI key exists. |
 | Page failure | Fails the document, naming the page. Nothing partial is stored. |
 | Cost levers kept | Format rules (fewer output tokens); skip blank pages; retry a page rather than the document, and stop fast when an error cannot recover; a spend cap on the WRI OpenRouter key; the policy-version guard. |
 | Dropped from the earlier plan | The Anthropic Batch rebuild, its archive and load tooling, and the `anthropic` SDK. If Part 1 calls for a full rebuild, the default is the worker on OpenRouter (`--reparse` in batches). Batch is revisited only if its roughly $300 saving matters. |
@@ -441,7 +442,7 @@ def test_body_carries_prompt_budget_effort_and_no_sampling_or_thinking():
 def test_pinned_to_anthropic_with_native_pdf_and_document_first():
     o = policy.openrouter_body("anthropic/claude-sonnet-5.5", PDF)
     assert o["provider"] == {"only": ["anthropic"], "allow_fallbacks": False,
-                             "data_collection": "deny", "zdr": True}
+                             "data_collection": "deny"}
     assert o["plugins"] == [{"id": "file-parser", "pdf": {"engine": "native"}}]
     assert [p["type"] for p in o["messages"][0]["content"]] == ["file", "text"]
 
@@ -525,9 +526,10 @@ MAX_TOKENS = 24000   # the evaluation's output budget
 EFFORT = "high"      # Sonnet 5.5's default, stated explicitly
 
 # Served by Anthropic's first-party endpoint or not at all: no other host, no
-# fallback, no data collection, zero retention.
+# fallback, no provider that collects data. Zero data retention is deliberately
+# not required (decision 2026-12-01); adding "zdr": True is a policy bump.
 PROVIDER = {"only": ["anthropic"], "allow_fallbacks": False,
-            "data_collection": "deny", "zdr": True}
+            "data_collection": "deny"}
 
 # A page whose text layer holds at least this many characters must not come
 # back empty. Only EMPTY fails: a ratio rule would trip on invisible text layers
@@ -1375,26 +1377,45 @@ search-service/worker/parsing, so prompt, budget, effort, routing pin,
 normalization and validation are exactly what the worker sends. Outputs land
 where score_text_layer.py and score_v2_method.py read them.
 
-Usage (repo root, search-service venv; OPENROUTER_API_KEY from the environment
-or search-service/.env.local, never written to output):
-  search-service/venv/bin/python evaluation/parser-eval/run_adapter.py <set_dir>
+Usage (repo root, search-service venv):
+  search-service/venv/bin/python evaluation/parser-eval/run_adapter.py <set_dir> [--limit N]
+
+Key: OPENROUTER_API_KEY if set, else the login-Keychain item run_openrouter.py
+stores (account askwri-parser-eval, service openrouter-api-key). It is read
+with `security`, never printed or written to output. Prints the page count and
+an estimate before calling anything; --limit caps the pages sent.
 """
+import argparse
 import json
+import os
 import pathlib
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "search-service"))
+from pydantic import SecretStr  # noqa: E402
+
 from app.config import get_settings  # noqa: E402
 from worker.parsing import openrouter, policy  # noqa: E402
 from worker.parsing.pages import split_pages  # noqa: E402
 
-SET = pathlib.Path(sys.argv[1])
+ap = argparse.ArgumentParser()
+ap.add_argument("set_dir", type=pathlib.Path)
+ap.add_argument("--limit", type=int)
+a = ap.parse_args()
+SET = a.set_dir
 manifest = json.loads((SET / "manifest.json").read_text())
 out = SET / "adapter" / f"sonnet-{policy.POLICY_VERSION}"
 out.mkdir(parents=True, exist_ok=True)
-settings = get_settings()
+
+key = os.environ.get("OPENROUTER_API_KEY") or subprocess.run(
+    ["security", "find-generic-password", "-a", "askwri-parser-eval", "-s", "openrouter-api-key", "-w"],
+    capture_output=True, text=True).stdout.strip()
+if not key:
+    sys.exit("No OpenRouter key (OPENROUTER_API_KEY or the Keychain item); nothing sent.")
+settings = get_settings().model_copy(update={"openrouter_api_key": SecretStr(key)})
 
 
 def one(ident: str) -> dict:
@@ -1413,6 +1434,8 @@ def one(ident: str) -> dict:
 
 
 idents = [f"{d['id']}--p{p}" for d in manifest["documents"] for p in d["selected_pdf_pages"]]
+idents = idents[:a.limit] if a.limit else idents
+print(f"{len(idents)} pages, about ${len(idents) * 0.023:.2f} at the dense-page rate", flush=True)
 with ThreadPoolExecutor(4) as pool:
     rows = list(pool.map(one, idents))
 (out / "results.json").write_text(json.dumps(rows, indent=2))
@@ -1421,7 +1444,12 @@ print("DONE", out, "cost $%.2f" % sum(r.get("cost", 0) for r in rows))
 
 - [ ] **Step 2: Add the README row.** Add step `4c | run_adapter.py <set_dir> | The production policy (search-service/worker/parsing) over a page set; outputs under <set>/adapter/sonnet-<version>/, scored by steps 5 and 5b with that folder`.
 
-- [ ] **Step 3: Run the gate.** Use the WRI OpenRouter key; this is the first run on WRI's account, which research §7.4 says is still owed. Run it over the user's three local sets: the 8 reference pages, the 27 hard pages and the 100 ordinary pages. Then score:
+- [ ] **Step 3: Run the gate in stages on the user's personal key.** Ask for the user's go-ahead before each stage. The WRI-account run that research §7.4 says is still owed moves to Task 13 Step 3, once the WRI key exists.
+  1. The 8 reference pages (about $0.20). Stop here if any row errors, or if the provider and served-model checks reject the responses. The exact-match `model` and `provider` values OpenRouter returns are confirmed here: if Chat Completions echoes a dated route, widen the check to that exact string (Task 6 note).
+  2. The 27 hard pages (about $0.60).
+  3. The 100 ordinary pages (about $2).
+
+  Then score:
   - `score_text_layer.py SET SET/adapter/sonnet-p1` for the hard and ordinary sets;
   - `score_v2_method.py <recovery-v2> out.json p1=REFSET/adapter/sonnet-p1` for the reference set. Its control candidates must reproduce the published numbers first.
 
@@ -1432,7 +1460,7 @@ print("DONE", out, "cost $%.2f" % sum(r.get("cost", 0) for r in rows))
 | Ordinary-100 numbers kept | ≥ 99.8% |
 | Hard-27 numbers kept | ≥ 99.8% |
 | Outputs with HTML tables, wrapping fences or preamble | 0 |
-| `status == "error"` | 0. If every row is a FatalParseError naming `zdr` or the provider, stop and ask the user about ZDR |
+| `status == "error"` | 0. A FatalParseError naming the provider or the served model means the routing pin or the exact-match check needs attention; stop and report it, and do not loosen the pin |
 | $ per 1,000 ordinary pages | recorded (expect ≤ $18.52) |
 
 - [ ] **Step 4: Iterate if needed.** If a bar fails because of the format rules, edit `FORMAT_RULES`, bump to `p2`, re-pin the fingerprint, and repeat. Record the result in `docs/research/2026-12-0X-sonnet-policy-gate.md`.
@@ -1463,7 +1491,8 @@ print("DONE", out, "cost $%.2f" % sum(r.get("cost", 0) for r in rows))
 - [ ] **Step 2: Open the PR to `qa`** (never `main`). The body links this plan and the Task 11 gate result, and states:
   - merging deploys qa, whose worker is at 0;
   - **before qa's worker is ever scaled up**, the user rebuilds the qa `INGESTION_WORKER_ENV` secret by allowlist: `PARSE_BACKEND=sonnet`, plus `OPENROUTER_API_KEY`, minus `MISTRAL_API_KEY`. Otherwise the worker refuses to start.
-- [ ] **Step 3: Canary on qa after merge.** The user does the secret write. Then:
+- [ ] **Blocked until WRI's OpenRouter org key exists.** Steps 1–2 can proceed, and merging is safe because qa's worker is at 0. Steps 3–4 need the WRI key: the personal test key must never go into a GitHub secret.
+- [ ] **Step 3: Canary on qa after merge, with the WRI key.** This is also the first run on WRI's OpenRouter account. The user does the secret write. Then:
   - Scale the qa worker to 1: `aws ecs update-service --region us-east-2 --cluster askwri-app-qa-cluster --service askwri-app-qa-ingestion-worker --desired-count 1`.
   - Upload 4 short new PDFs (en, zh, es, pt) through qa's admin upload.
   - Confirm each reaches `done`, has `document_texts.parse_backend='sonnet'`, its log shows `sonnet parse: … billed $…`, and its citations land on the right page.
@@ -1500,6 +1529,7 @@ After any large batch: rebuild sparse keyword statistics, reindex, re-derive `ci
   - Quality and consistency: Task 4 (format rules, routing pin, validation), Task 6 (served-model check), Task 11 (gate).
   - Cost levers: Task 4 (format rules, version guard), Task 5 (blank skip), Task 6 (page retry, fast stop), Task 13 (spend cap).
 - **Judgement calls for review:**
-  - `zdr: true`.
+  - Zero data retention not required (user decision). Adding it later is a policy bump.
+  - Personal key for local stages only; deployment waits for the WRI key.
   - Re-using Mistral text for a document whose bytes never change, until someone re-parses it deliberately.
   - Re-using pypdf text under `sonnet` is refused (it would be a quality regression); text from any model parser is re-used.
