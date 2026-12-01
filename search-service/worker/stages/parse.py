@@ -47,6 +47,7 @@ If the LLM call fails, extraction is skipped (best-effort; the stage continues).
 import logging
 import re
 import tempfile
+import unicodedata
 from pathlib import Path
 
 from psycopg.types.json import Jsonb
@@ -66,6 +67,55 @@ _DOI_RE = re.compile(r'10\.\d{4,}/\S+')
 # FORCE_REPARSE=true. 'mistral' is data only: the backend was removed
 # 2026-12, and its rows are kept until someone chooses to re-parse them.
 REUSABLE_BACKENDS = frozenset({"mistral", "sonnet"})
+
+
+def _office_vocabulary(conn) -> set[str]:
+    """The office tag facet — the allowed values for wri_primary_office."""
+    rows = conn.execute(
+        "SELECT value_id FROM tags WHERE facet = 'office' AND taxonomy_version = 'v1'"
+    ).fetchall()
+    return {r[0] for r in rows}
+
+
+def _office_key(value: str) -> str:
+    """Case-, accent- and whitespace-insensitive comparison key."""
+    folded = unicodedata.normalize("NFKD", value.casefold())
+    return " ".join(
+        "".join(c for c in folded if not unicodedata.combining(c)).split()
+    )
+
+
+def _canonical_office(value: str | None, vocabulary: set[str]) -> str | None:
+    """Return `value` as the vocabulary spells it, or None if it is not there.
+
+    This is the write boundary that keeps the LLM from minting new offices: the
+    dropdown users pick from is SELECT DISTINCT over this column, so an invented
+    spelling becomes a permanent option (migration 1795105785000 exists because
+    'WRI México' and 'WRI Mexico' both became offices). An empty vocabulary
+    passes the value through — a fresh database has no office tags yet, and
+    dropping every office there would lose metadata, not enforce a vocabulary.
+    """
+    if not value or not value.strip():
+        return None
+    if not vocabulary:
+        return value
+    key = _office_key(value)
+    for candidate in sorted(vocabulary):
+        if _office_key(candidate) == key:
+            return candidate
+    return None
+
+
+def _office_prompt(vocabulary: set[str] | None) -> str:
+    """Enum clause for the extraction prompt, when a vocabulary exists."""
+    if not vocabulary:
+        return ""
+    return (
+        "wri_primary_office must be EXACTLY one of these values, same spelling, "
+        "or null if the text names no office: "
+        + "; ".join(sorted(vocabulary))
+        + ". "
+    )
 
 # The fields the LLM extracts, mapped to their DB column names.
 _EXTRACT_FIELDS = ["title", "title_en", "authors", "doi", "year_published",
@@ -137,7 +187,9 @@ def _format_authors(authors: object) -> str | None:
     return "; ".join(formatted) or None
 
 
-def _extract_metadata_llm(full_text: str, model: str) -> dict:
+def _extract_metadata_llm(
+    full_text: str, model: str, office_vocab: set[str] | None = None
+) -> dict:
     """Extract bibliographic metadata from PDF text via one LLM call.
     Returns a dict with keys from _EXTRACT_FIELDS; values are None if not determinable.
     Raises RuntimeError if the LLM call fails (caller should catch and continue)."""
@@ -161,7 +213,8 @@ def _extract_metadata_llm(full_text: str, model: str) -> dict:
             "as 'WRI Ross Center' or 'WRI Ross Center for Sustainable Cities'; "
             "for a publication by such a unit use the geographic office it was "
             "published from, or WRI Global if unclear. "
-            "If a field is not determinable from the text, return null.\n\n"
+            + _office_prompt(office_vocab)
+            + "If a field is not determinable from the text, return null.\n\n"
             "TITLES. Cover pages often print the title in two languages. Never "
             "merge them into one string. Put the title in the document's own "
             "primary language, and that language ONLY, in 'title'. Put the "
@@ -373,12 +426,27 @@ def run(document_id):
         if from_pdf and full_text.strip():
             try:
                 settings = get_settings()
-                meta = _extract_metadata_llm(full_text, settings.worker_llm_model)
+                office_vocab = _office_vocabulary(conn)
+                meta = _extract_metadata_llm(
+                    full_text, settings.worker_llm_model, office_vocab
+                )
 
                 # DOI: prefer the regex hit (more reliable when present) over the LLM.
                 regex_doi = _extract_doi(full_text[:12000])
                 if regex_doi:
                     meta["doi"] = regex_doi
+
+                # Office: confined to the tag facet. An office the vocabulary does
+                # not contain is dropped rather than becoming a new dropdown option.
+                raw_office = meta.get("wri_primary_office")
+                meta["wri_primary_office"] = _canonical_office(
+                    raw_office, office_vocab
+                )
+                if raw_office and not meta["wri_primary_office"]:
+                    logger.info(
+                        f"{doc['external_id']}: office {raw_office!r} is not in the "
+                        "office vocabulary -> null (add the tag to accept it)"
+                    )
 
                 # Capture current values BEFORE overwriting so the audit records a
                 # genuine before/after (advisory 2: filter no-op re-ingests).

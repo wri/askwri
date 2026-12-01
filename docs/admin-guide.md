@@ -46,6 +46,11 @@ Tags are the controlled vocabulary, partitioned into facets: `program`,
 embedded candidates; `program`, `office` and `doc_type` use the full-enum path
 (`search-service/worker/stages/classify.py`).
 
+The `office` facet doubles as the **option list** for the document editor's
+"WRI primary office" dropdown, so adding an office is one action: **Office →
+New tag** here. It is then selectable on any document before one carries it,
+and the parse stage will not write an office this facet does not contain.
+
 ### 2.1 Data model
 
 - **`tags`** — extended (migration `1787160000000`) with `parent_tag_id`

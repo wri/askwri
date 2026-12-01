@@ -669,6 +669,31 @@ d('listDocumentFieldValues (DB integration)', () => {
       }
     }
   })
+
+  // The office facet is the option vocabulary: an admin must be able to offer
+  // an office before any document carries it, otherwise "add an office" needs
+  // a document to exist first and the dropdown can only ever describe the past.
+  it('offers office tag values that no document carries yet', async () => {
+    const value = `Zzz Tag Only Office ${Date.now()}`
+    let tagId: string | undefined
+    try {
+      const [tag] = await AppDataSource.query(
+        `INSERT INTO tags (facet, value_id, taxonomy_version)
+         VALUES ('office', $1, 'v1') RETURNING id`,
+        [value],
+      )
+      tagId = tag.id
+
+      const values = await listDocumentFieldValues()
+
+      expect(values.wriPrimaryOffice).toContain(value)
+      // Scoped to the office facet: a doc_type tag must not leak in here.
+      expect(values.articleType).not.toContain(value)
+    } finally {
+      if (tagId)
+        await AppDataSource.query(`DELETE FROM tags WHERE id = $1`, [tagId])
+    }
+  })
 })
 
 // Separate suite for transactional audit — needs a doc that can be used to
