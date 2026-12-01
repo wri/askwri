@@ -114,6 +114,8 @@ def main() -> None:
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
     settings = get_settings()
+    from worker.parsing.document import check_parse_config
+    check_parse_config(settings)
     logger.info("Ingestion worker started")
     while True:
         worked = run_tick()

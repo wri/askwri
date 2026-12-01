@@ -1,0 +1,159 @@
+import pytest
+from pydantic import SecretStr
+
+from app.config import Settings
+from worker.parsing import document, openrouter, policy
+from worker.parsing.pages import SourcePage
+
+ROUTE = "anthropic/claude-sonnet-5.5"
+
+
+class Resp:
+    def __init__(self, status=200, body=None, headers=None):
+        self.status_code, self._body, self.headers = status, body or {}, headers or {}
+        self.text = str(body)
+
+    def json(self):
+        return self._body
+
+
+def ok(text, finish="end_turn", model=ROUTE, provider="Anthropic", cost=0.02):
+    return Resp(200, {"model": model, "provider": provider, "usage": {"cost": cost},
+                      "choices": [{"finish_reason": "stop", "native_finish_reason": finish,
+                                   "message": {"content": text}}]})
+
+
+class FakeAPI:
+    def __init__(self, *responses):
+        self.responses, self.bodies, self.headers = list(responses), [], []
+
+    def post(self, url, headers=None, json=None, timeout=None):
+        assert url == openrouter.API
+        self.bodies.append(json)
+        self.headers.append(headers)
+        return self.responses.pop(0)
+
+
+@pytest.fixture
+def settings():
+    return Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("sk-or-test"),
+                    parse_page_attempts=3)
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    monkeypatch.setattr(openrouter.time, "sleep", lambda s: None)
+
+
+PAGE = SourcePage(number=4, pdf=b"%PDF-page", layer_chars=900, blank=False)
+
+
+def install(monkeypatch, *responses):
+    api = FakeAPI(*responses)
+    monkeypatch.setattr(openrouter.requests, "post", api.post)
+    return api
+
+
+def test_sends_the_policy_body_with_the_real_key(monkeypatch, settings):
+    api = install(monkeypatch, ok("# Title"))
+    assert openrouter.parse_page(settings, PAGE) == ("# Title", 0.02)
+    assert api.bodies[0] == policy.openrouter_body(ROUTE, PAGE.pdf)
+    assert api.headers[0]["Authorization"] == "Bearer sk-or-test"
+
+
+def test_retries_429_then_succeeds(monkeypatch, settings):
+    install(monkeypatch, Resp(429, headers={"Retry-After": "1"}), ok("text"))
+    assert openrouter.parse_page(settings, PAGE)[0] == "text"
+
+
+@pytest.mark.parametrize("status", [400, 401, 402, 403, 404])
+def test_non_retryable_status_stops_at_once(monkeypatch, settings, status):
+    api = install(monkeypatch, Resp(status, {"error": {"message": "no"}}), ok("never"))
+    with pytest.raises(openrouter.FatalParseError):
+        openrouter.parse_page(settings, PAGE)
+    assert len(api.bodies) == 1
+
+
+def test_another_provider_or_model_is_fatal(monkeypatch, settings):
+    install(monkeypatch, ok("t", provider="SomeHost"))
+    with pytest.raises(openrouter.FatalParseError, match="provider"):
+        openrouter.parse_page(settings, PAGE)
+    install(monkeypatch, ok("t", model="anthropic/claude-sonnet-5"))
+    with pytest.raises(openrouter.FatalParseError, match="served"):
+        openrouter.parse_page(settings, PAGE)
+
+
+def test_truncation_retries_then_fails_the_page(monkeypatch, settings):
+    install(monkeypatch, *[ok("half", finish="max_tokens")] * 3)
+    with pytest.raises(openrouter.PageError, match="page 4"):
+        openrouter.parse_page(settings, PAGE)
+
+
+def test_refusal_is_a_page_failure_not_a_fallback(monkeypatch, settings):
+    install(monkeypatch, *[ok("", finish="refusal")] * 3)
+    with pytest.raises(openrouter.PageError, match="refusal"):
+        openrouter.parse_page(settings, PAGE)
+
+
+def test_empty_output_on_a_page_with_text_is_retried(monkeypatch, settings):
+    install(monkeypatch, ok(""), ok("recovered"))
+    assert openrouter.parse_page(settings, PAGE)[0] == "recovered"
+
+
+def test_html_table_is_retried_once_then_kept(monkeypatch, settings):
+    install(monkeypatch, ok("<table></table>"), ok("<table>2</table>"))
+    assert openrouter.parse_page(settings, PAGE)[0] == "<table>2</table>"
+    install(monkeypatch, ok("<table></table>"), ok("| a |\n|---|\n| 1 |"))
+    assert openrouter.parse_page(settings, PAGE)[0].startswith("| a |")
+
+
+def test_wrapping_fence_is_removed(monkeypatch, settings):
+    install(monkeypatch, ok("```markdown\n# T\n```"))
+    assert openrouter.parse_page(settings, PAGE)[0] == "# T"
+
+
+def _pages(n, blank=()):
+    return [SourcePage(i, b"%PDF-" + bytes([i]), 900, i in blank) for i in range(1, n + 1)]
+
+
+def test_document_stitches_by_page_number_and_skips_blanks(monkeypatch, settings):
+    monkeypatch.setattr(document, "get_settings", lambda: settings)
+    monkeypatch.setattr(document, "split_pages", lambda c: _pages(4, blank={2}))
+    sent = []
+
+    def fake(s, p):
+        sent.append(p.number)
+        return f"text {p.number}", 0.01
+    monkeypatch.setattr(document, "parse_page", fake)
+    full, bounds = document.parse_document(b"%PDF-")
+    assert sorted(sent) == [1, 3, 4]
+    assert full == "text 1\n\ntext 3\n\ntext 4"
+    assert [b["page"] for b in bounds] == [1, 3, 4]
+
+
+def test_one_failed_page_fails_the_document(monkeypatch, settings):
+    monkeypatch.setattr(document, "get_settings", lambda: settings)
+    monkeypatch.setattr(document, "split_pages", lambda c: _pages(3))
+
+    def fake(s, p):
+        if p.number == 2:
+            raise openrouter.PageError("page 2: refusal")
+        return "ok", 0.0
+    monkeypatch.setattr(document, "parse_page", fake)
+    with pytest.raises(openrouter.PageError, match="page 2"):
+        document.parse_document(b"%PDF-")
+
+
+def test_oversized_page_is_refused_before_any_call(monkeypatch, settings):
+    monkeypatch.setattr(document, "get_settings", lambda: settings)
+    big = SourcePage(1, b"x" * (policy.MAX_PAGE_PDF_BYTES + 1), 900, False)
+    monkeypatch.setattr(document, "split_pages", lambda c: [big])
+    monkeypatch.setattr(document, "parse_page", lambda s, p: pytest.fail("called"))
+    with pytest.raises(RuntimeError, match="page 1 is"):
+        document.parse_document(b"%PDF-")
+
+
+def test_missing_key_refuses_to_start():
+    with pytest.raises(SystemExit, match="OPENROUTER_API_KEY"):
+        document.check_parse_config(Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("")))
+    document.check_parse_config(Settings(parse_backend="pypdf"))  # no key needed
