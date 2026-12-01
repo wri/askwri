@@ -21,7 +21,7 @@ import re
 
 from worker.parsing import pages
 
-POLICY_VERSION = "p1"
+POLICY_VERSION = "p2"
 
 # The 24 November 2026 evaluation's prompt, verbatim
 # (evaluation/results/parser-comparison-2026-11-24/recovery-v2/run-settings.json).
@@ -47,6 +47,9 @@ FORMAT_RULES = (
     "cell it covers.\n"
     "- When a figure or list arranges items in labelled columns or groups, "
     "transcribe it as a table with those columns, not as a single list.\n"
+    "- Transcribe every chart's legend, axis titles, axis tick values and axis "
+    "labels as text, in reading order, even when the chart itself is drawn as "
+    "an image.\n"
     "- Write nothing before or after the transcription.\n"
     "- If the page has no visible text, return nothing."
 )

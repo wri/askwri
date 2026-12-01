@@ -11,6 +11,7 @@ from worker.parsing import policy
 # not re-parse stored text; re-parsing is deliberate (reingest_all --reparse).
 PINNED = {
     "p1": "348e28b12f4e5cac",
+    "p2": "3c6bf9359a57d298",
 }
 
 PDF = b"%PDF-1.4 tiny"
