@@ -949,6 +949,46 @@ class TestParseCache:
         assert parsed == [1], "FORCE_REPARSE=true must re-parse despite matching stamps"
         assert self._stamps(stages_test_db, doc_id)[0] == "abc123", "a forced re-parse still stamps"
 
+    def test_batch_parse_load_writes_reusable_sonnet_rows(self, tmp_path, stages_test_db,
+                                                           monkeypatch, capsys):
+        """scripts/batch_parse.py `load`: the one-time rebuild writes rows
+        exactly as the worker stamps them, so the parse stage re-uses the text
+        and a re-ingest makes no parser call. clean_db already points app.db at
+        the scratch DB (cmd_load imports get_pool from app.db at call time); the
+        enqueue stub leaves no open job, so the job-count wait returns at once."""
+        import json
+
+        from scripts import batch_parse as bp
+        from worker.parsing import policy
+
+        doc_id = self._seed(tmp_path, monkeypatch, stages_test_db,
+                            "mistral text", "mistral", "mistral-ocr-latest")
+
+        work = tmp_path / "work"
+        (work / "texts").mkdir(parents=True)
+        stamp = f"claude-sonnet-5-5+{POLICY_VERSION}"
+        (work / "texts" / "abc123.json").write_text(json.dumps(
+            {"full_text": "batch text", "page_boundaries": [{"page": 1, "end_pos": 10}]}))
+        (work / "manifest.json").write_text(json.dumps(
+            {"fingerprint": policy.fingerprint(), "stamp": stamp, "docs": {}, "skipped": []}))
+
+        enqueued = []
+        monkeypatch.setattr("worker.queue.enqueue",
+                            lambda conn, doc_id: enqueued.append(doc_id))
+
+        bp.cmd_load(work, apply=True, batch_size=5)
+        assert enqueued == [doc_id], "load must enqueue a re-ingest per document"
+        assert self._stamps(stages_test_db, doc_id) == ("abc123", "sonnet", stamp, "batch text")
+
+        bp.cmd_load(work, apply=True, batch_size=5)  # idempotent: nothing left to load
+        assert "0 to load" in capsys.readouterr().out
+
+        self._forbid_parse(monkeypatch)
+        from worker.stages.parse import run
+        run(doc_id)
+        assert self._stamps(stages_test_db, doc_id) == ("abc123", "sonnet", stamp, "batch text"), \
+            "the parse stage must re-use the loaded text and keep the sonnet stamp"
+
 
 class TestParseTitleAndAuthors:
     """Issue #303: parse extracts title and title_en as two separate fields, and
