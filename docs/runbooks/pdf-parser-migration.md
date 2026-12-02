@@ -384,9 +384,29 @@ Per-document cache-hit/miss and parser-stamp verification:
   qa: 612 documents re-ingested; CloudWatch shows 612 "parse cache hit (sonnet), re-using
   stored text" and zero "sonnet parse" lines. Stamps: document_texts.parse_backend='sonnet',
   parse_model='claude-sonnet-5-5+p2', parsed_content_hash = documents.content_hash.
+  Known defect found during the load (issue filed): queue.enqueue captures `prior_status` from
+  the document's *current* status, so a job that fails mid-pipeline leaves the document in
+  `processing`, and the retry then publishes it as `needs_review` — silent index loss on every
+  throttled retry. `batch_parse load`'s `_wait_for_open_jobs` also only waits on queued/
+  running, so errored jobs are invisible to it. Immediate repair: 5 documents that were
+  searchable pre-load were set back to `searchable` (confidence 1.0, sonnet text present);
+  the durable fix is the queue change.
 Protected metadata/tag/summary/collection reconciliation:
   document_tags with source in ('human','external'): 646 external + 21 human on production
-  and qa, identical before and after.
+  and qa, identical before and after. `llm` tags differ by 2 rows (5143 production vs 5141
+  qa) because each environment re-classified independently.
+  Production post-load: 279 searchable / 340 needs_review / 5 withdrawn (identical to the
+  pre-load split) and 612 rows at `claude-sonnet-5-5+p2`. Remaining Mistral rows are 8 and
+  reconcile with no post-plan upload: 3 incomplete + 4 skipped for oversized pages
+  (80A kampala, 141A TreeCover, 2026_50-anos-ciclovia, 2026_fortaleciendo-sinergias; the last
+  two are searchable, so production serves Mistral text for two searchable documents) + 1
+  withdrawn legacy row carrying `+gs300`.
+  `fingerprint-corpus.sh qa production`: **texts MATCH** (the batch text is identical on both
+  sides) and **document statuses identical** (0 differences). The remaining mismatches are
+  LLM-derived tables regenerated independently in each environment (summaries, llm tags,
+  doc_relations, corpus_stats) plus chunk counts differing by 1-2 chunks in 9 of 624
+  documents. Not explained, not blocking: both sides chunked identical text with the same
+  image, so this is recorded as an open observation for the chunker follow-up.
 Sparse rebuild log / counts / settings:
   build_sparse_keyword, 98,093 vectors, 49,509 searchable chunks, vocab 633,150, avgdl 184.4.
 Search reload and lane-health evidence:
