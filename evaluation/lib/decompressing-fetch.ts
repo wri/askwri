@@ -1,29 +1,35 @@
 /**
- * Node 24's fetch hands back gzip bodies still compressed, so a perfectly
- * valid JSON response fails with `Unexpected token '', "�..."` — the
- * qa gateway gzips /api/catalog and every eval that reads it dies on a bogus
- * parse error. Import this module for its side effect once per entry script
- * and every `res.json()` works without touching the call site.
+ * Node's fetch is inconsistent across 24.22.x patch versions about whether it
+ * decodes a compressed body: 24.22.2 hands back the raw gzip bytes, 24.22.1
+ * decodes them but leaves `content-encoding: gzip` on the headers. Either way
+ * `res.json()` throws on a valid response — `Unexpected token '\u001f'` in the
+ * first case, `incorrect header check` if you blindly gunzip in the second.
+ *
+ * Import this module for its side effect once per entry script: it decodes when
+ * the bytes really are compressed and passes them through when they are not.
  */
 
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib'
 
-type Fetch = typeof fetch
+const GZIP_MAGIC = [0x1f, 0x8b]
 
 function decode(raw: Buffer, encoding: string): Buffer {
-  if (encoding.includes('br')) return brotliDecompressSync(raw)
-  if (encoding.includes('gzip')) return gunzipSync(raw)
-  if (encoding.includes('deflate')) return inflateSync(raw)
+  const looksGzip = raw[0] === GZIP_MAGIC[0] && raw[1] === GZIP_MAGIC[1]
+  try {
+    if (encoding.includes('br')) return brotliDecompressSync(raw)
+    if (encoding.includes('gzip') && looksGzip) return gunzipSync(raw)
+    if (encoding.includes('deflate')) return inflateSync(raw)
+  } catch {
+    // Already decoded upstream; the header is stale. Fall through to raw.
+  }
   return raw
 }
 
-const realFetch: Fetch = globalThis.fetch
+const realFetch: typeof fetch = globalThis.fetch
 
 globalThis.fetch = (async (input: any, init?: any) => {
   const res = await realFetch(input, init)
   const encoding = (res.headers.get('content-encoding') || '').toLowerCase()
-  // Only responses that claim an encoding are touched; everything else keeps
-  // the untouched streaming body.
   if (!/gzip|deflate|br/.test(encoding)) return res
   const headers = new Headers(res.headers)
   headers.delete('content-encoding')
@@ -34,4 +40,4 @@ globalThis.fetch = (async (input: any, init?: any) => {
     statusText: res.statusText,
     headers,
   })
-}) as Fetch
+}) as typeof fetch
