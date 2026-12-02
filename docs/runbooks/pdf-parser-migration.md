@@ -424,12 +424,30 @@ Fixed queries / judgments / retrieval and citation results:
 Estimated versus billed costs / retries / unresolved items:
   ~$280 billed vs $352 estimate. Unresolved: 3 incomplete documents
   (173A worldresources1986_bw p263, 2017_en-performance-tracking-chinas-climate-actions_000
-  p6+p7, 59A tackling-plastic-pollution p43) and the 4 oversized-page documents stay on
-  Mistral text; all are deliberate re-parse candidates.
+  p6+p7, 59A tackling-plastic-pollution p43) and the 4 oversized-page documents. Decision
+  2026-12-02: **accept the existing Mistral text** for the 4 oversized-page documents (no
+  downscale step is being added); the 3 incomplete documents remain re-parse candidates but
+  cannot be retried until the OpenRouter routing issue below is resolved.
 Release owner / decision / production verification:
-  release PR #555, merge 0e98164; deploy workflow success; all three services asserted on the
-  release image tag; search-service and worker boot logs read; production load verified by
-  the same cache-hit proof as qa.
+  release PR #555, merge 0e98164 (then #561, f8cfd00); deploy workflow success; all three
+  services asserted on the release image tag; search-service and worker boot logs read;
+  production load verified by the same cache-hit proof as qa.
+Open item — WAITING ON AN ACCOUNT SETTING (blocks Sonnet parsing in production):
+  The WRI OpenRouter key's account refuses the Anthropic route:
+  `HTTP 404: 0 endpoints out of 1 requested are available matching your guardrail
+  restrictions and data policy ... ZDR violation`.
+  Found by the production canary (deliberate re-parse of
+  2021_future-mobility-calculator-an-electric-mobility_8375): three attempts, $0.00 billed,
+  document left searchable with its stored text intact.
+  Policy p3 (commit 7d256dd) removed our `data_collection: "deny"` pin on the theory that it
+  caused the exclusion; it did not — the restriction is the account/workspace data policy, so
+  the pin is now gone without effect. To fix: in the OpenRouter console, allow the endpoint
+  that the workspace's ZDR policy currently excludes (or relax the workspace's ZDR-only
+  setting). Then set `PARSE_BACKEND=sonnet` in the production Environment secret
+  (the key is already in it) and redeploy.
+  Until then production runs `PARSE_BACKEND=pypdf`: the new corpus is fully Sonnet-parsed
+  (612 documents, batch-written), but **new uploads parse with the PDF text layer** and are
+  part of the catch-up re-parse. qa likewise stays on pypdf.
 Rollback commands, baseline identity and result if used:
   data: restore snapshot pre-sonnet-load-2026-12-02 (whole database). Code: revert the release
   commit on the production branch and redeploy; note the code cannot go back to

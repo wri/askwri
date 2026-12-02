@@ -7,6 +7,64 @@ the worked example throughout.
 
 ---
 
+## If a new key landed in the wrong place (read this first, 2026-12-02)
+
+A key was installed on 2026-12-02 in two places that do **not** reach production, and one
+deploy later qa's ingestion worker was built pointing at the **production** database. That is
+the exact failure this section prevents.
+
+**The only places that matter:**
+
+| Where the env var is used | Where to set it |
+|---|---|
+| production ingestion worker | GitHub → Settings → **Environments → `production`** → Environment secrets → `INGESTION_WORKER_ENV` |
+| qa ingestion worker | GitHub → Settings → **Secrets and variables → Actions** (repo-level) → `INGESTION_WORKER_ENV` |
+
+Two rules, both learned the hard way:
+
+1. **A repo-level secret never reaches production.** The production deploy job runs inside the
+   `production` environment, and an environment secret with the same name wins. Setting the
+   repo-level one looks like success and changes only qa.
+2. **Never put production's value in the repo-level secret.** qa reads the repo-level one, so
+   a production `DATABASE_URL` there builds a qa worker that writes to the production
+   database. Check the database name in the value before saving (`.../qa` vs `.../production`).
+
+**The value must contain all 8 keys, not just the new one.** If the JSON is replaced with only
+`OPENROUTER_API_KEY` + `PARSE_BACKEND`, the worker loses `DATABASE_URL`, `OPENAI_API_KEY` and
+the Bedrock settings and stops working:
+
+```
+AWS_MAX_ATTEMPTS, AWS_RETRY_MODE, BEDROCK_EMBED_BATCH_SIZE, BEDROCK_EMBED_MODEL_ID,
+DATABASE_URL, OPENAI_API_KEY, OPENROUTER_API_KEY, PARSE_BACKEND
+```
+
+Do not add `ENVIRONMENT`, `DOCUMENTS_S3_BUCKET`, `DOCUMENTS_S3_PREFIX`, `INTAKE_S3_PREFIX`,
+`SEARCH_SERVICE_URL`, `PYTHONUNBUFFERED` or `SPARSE_EN_HANDLES` — Terraform already sets
+them, and duplicating a name puts it twice in one container definition.
+
+**An SSM Parameter Store entry does nothing by itself.** The worker does not read Parameter
+Store; nothing in Terraform or the workflows does. It is fine as a backup copy of the JSON,
+but the GitHub secret is what reaches ECS.
+
+**How to verify it worked** (the deploy re-renders the task definition from the secret, so the
+deploy *is* the check):
+
+```bash
+aws ecs describe-services --region us-east-2 \
+  --cluster askwri-app-production-cluster --services askwri-app-production-ingestion-worker \
+  --query 'services[0].taskDefinition' --output text
+# then, with that revision:
+aws ecs describe-task-definition --region us-east-2 \
+  --task-definition <that-revision> --query \
+  "taskDefinition.containerDefinitions[?starts_with(name,'askwri-app-production-ingestion-worker')].environment" \
+  --output json
+```
+
+Expect 15 names, `PARSE_BACKEND=sonnet`, an `OPENROUTER_API_KEY` present, and no
+`MISTRAL_API_KEY` / `WORKER_LLM_MODEL`. Print names, not values.
+
+---
+
 ## How a deployed env var actually gets there
 
 ```
