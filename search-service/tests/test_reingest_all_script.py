@@ -103,3 +103,25 @@ def test_parse_args_splits_comma_separated_ids():
 
 def test_parse_args_defaults_to_full_corpus():
     assert ra._parse_args([]).ids is None
+
+
+def test_reparse_requires_ids():
+    with pytest.raises(SystemExit):
+        ra.main(["--reparse"])
+
+
+def test_reparse_clears_the_stamp_of_only_the_selected_docs(stub_pool):
+    conn, enqueued = stub_pool([("doc-b",)])
+    assert ra.reingest_all(["doc-b"], reparse=True) == 1
+    clear = [(s, p) for s, p in conn.queries if s.startswith("UPDATE document_texts")]
+    assert len(clear) == 1
+    sql, params = clear[0]
+    assert "parsed_content_hash = NULL" in sql and "ANY(%s)" in sql
+    assert params == (["doc-b"],)          # the SELECTed ids, never the corpus
+    assert enqueued == ["doc-b"]
+
+
+def test_no_reparse_flag_touches_no_stamps(stub_pool):
+    conn, _ = stub_pool([("doc-b",)])
+    ra.reingest_all(["doc-b"])
+    assert not any(s.startswith("UPDATE") for s, _ in conn.queries)

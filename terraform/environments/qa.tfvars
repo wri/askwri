@@ -32,6 +32,14 @@ app_environment_variables = {
   "DB_HOST" = "askwri-db1.cty8g4ssygz9.us-east-2.rds.amazonaws.com"
   "DB_PORT" = "5432"
   "DB_NAME" = "qa"
+
+  # Gates the per-request `model` override on batch-why, batch-relates,
+  # alignment and translate — the knob `npm run eval:routes` sweeps with.
+  # production.tfvars must never set it: it bounds accidents only, and anyone
+  # who can read this task definition already holds the OpenAI key in it.
+  # THE VALUE IS IN GIT, SO TREAT IT AS PUBLIC. It stops a stray caller and
+  # nothing else; rotate it if a private value is ever wanted.
+  "EVAL_MODEL_OVERRIDE_TOKEN" = "qa-route-sweep"
 }
 
 # =============================================================================
@@ -70,6 +78,15 @@ search_service_environment_variables = {
   # QA ONLY. production.tfvars is unchanged. Revert = remove these vars +
   # redeploy.
   "QUERY_UNDERSTANDING_ENABLED"      = "true"
+  # 2026-11-27: the A1 arm (lanes + sidecar off) was measured per the
+  # pre-registered experiment in docs/research/2026-11-27-lane-ablation.md and
+  # FAILED the decision rule: cite_01 MAP 38.0 -> 40.8, but cite_02 77.2 ->
+  # 74.7 (-2.5 pp against a 1.0 pp tolerance) and the off-topic flag went from
+  # 2/3 to 0/3 on cite_02's negatives. Restored to the all-on config.
+  # 2026-11-27: A2 (lanes OFF, sidecar ON) repeated A1's MAP exactly on every
+  # positive case — cite_01 40.8/68.7, cite_02 74.7/86.9 — and failed the
+  # pre-registered rule (cite_02 < 76.2). The sidecar restored abstentions only
+  # (2/3) at a latency cost. The trade is lanes vs DOMAIN_EXPANSIONS; restored.
   "QUERY_EXPANSION_LANES_ENABLED"   = "true"
   "QUERY_UNDERSTANDING_LLM_ENABLED" = "true"
   # EXPANSION_FACETS: which tag facets get a semantic retrieval lane. Code
@@ -80,19 +97,36 @@ search_service_environment_variables = {
   # remove the var + redeploy.
   "EXPANSION_FACETS"                = "[\"topic\",\"geography\"]"
   # EXPANSION_LANE_WEIGHT removed 5a: it was a dead knob (not read by code).
-  # Now wired as per-mode: cite_expansion_lane_weight=1.0 (recall-first) /
-  # answer_expansion_lane_weight=0.25 (precision-first), via config defaults.
+  # Now wired as per-mode: cite_expansion_lane_weight / answer_expansion_lane_weight
+  # in search-service/app/config.py (which records the sweep that chose them).
   # The EXPANSION_LANE_WEIGHT env var remains as an override for both if set.
   "DEEP_RESCUE_MAX"                 = "10"
 }
 
-# Ingestion Worker LLM model: pin QA to the current small/fast classifier even
-# if the global default (variables.tf) is reverted. gpt-5.6-luna is the
-# cost tier of the newest (Feb 2026) GPT-5.6 line; supports structured
-# outputs via Chat Completions (required by worker/llm.py chat_json).
-worker_llm_model = "gpt-5.6-luna"
-
 # Ingestion Worker Environment Variables
+#
+# The worker's model comes from search-service/app/config.py (`worker_llm_model`)
+# — there is no WORKER_LLM_MODEL env var to pin here. The old pin named a GPT-5.6
+# id; one model source per the registry rule, the Python settings module.
+#
+# desired_count = 0: qa is a MIRROR, not an ingestion target. Both workers read
+# the shared askwri-data bucket, but each only lists its own intake_s3_prefix,
+# so a PDF dropped in intake/ reaches production alone and one dropped in
+# qa-intake/ reaches qa alone. With both workers running the two databases
+# diverged in both directions (2026-11-26: 326 documents only on production,
+# 69 only on qa, and 52 document_relations on production with no qa
+# counterpart). Staff curate in BOTH environments — Despina on production, Tori
+# on qa — so neither side was a superset and no one-way copy was ever safe.
+#
+# Off by default, and the variable is authoritative (ecs.tf's ingestion_worker
+# no longer ignores desired_count). To exercise the ingestion pipeline against
+# qa deliberately, scale it up for the run and scale it back:
+#   aws ecs update-service --cluster askwri-app-qa-cluster \
+#     --service askwri-app-qa-ingestion-worker --desired-count 1 --region us-east-2
+# Then pull the resulting documents into production rather than leaving them
+# stranded in qa — see docs/runbooks/ (qa-ingestion-drift).
+ingestion_worker_desired_count = 0
+
 # SPARSE_EN_HANDLES must match the sparse-backfill operator's setting
 # (docs/runbooks/qa-push-deploy.md Step 3) — qa's corpus was rebuilt flag-on
 # 2026-07-26; without this, the worker's next re-ingest of a non-EN document
@@ -111,3 +145,7 @@ rds_security_group_id = "sg-0575d778d3c2efb0c"
 documents_s3_bucket = "askwri-data"
 documents_s3_prefix = "documents/"
 cache_s3_prefix     = "cache/"
+# Intake is per environment: the bucket is shared with production, and whichever
+# worker lists a prefix takes the files under it. Must not start with, or be
+# the start of, any other environment's intake_s3_prefix.
+intake_s3_prefix = "qa-intake/"

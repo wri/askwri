@@ -19,15 +19,18 @@ Read these before anything else. Each one cost real time or real risk.
 
 2. **A green workflow does not mean a successful deploy.** The app service has
    `deployment_circuit_breaker { rollback = true }`. A completed rollback *is* a steady
-   state, so `aws ecs wait services-stable` returns success and `/api/health` looks fine —
-   and `/api/health` carries no build identity (it returns `npm_package_version`, not a SHA).
-   **Always assert the live image SHA** (§6 Gate 1). This is the single highest-value check
-   in the whole runbook.
+   state, so `/api/health` looks fine — and `/api/health` carries no build identity (it
+   returns `npm_package_version`, not a SHA). Since #503 the deploy wait
+   (`scripts/ecs-await-deploy.sh`) fails the run when a live revision is not tagged with
+   the commit being deployed, so a rolled-back or stale service now goes red by itself.
+   **Still assert the live image SHA by hand** (§6 Gate 1): it is the only check that
+   covers deploys made outside the workflow.
 
 3. **The ingestion worker does not reliably pick up new images.** It sat on task definition
    revision 1 / image `c1af292` from 2026-08-07 through two "successful" deploys.
    `--force-new-deployment` cannot fix this — it relaunches whatever the service already
-   points at. Only `--task-definition` moves it. See §8.
+   points at. Only `--task-definition` moves it. See §8. The image-tag assertion now fails
+   the deploy when this happens, but the fix is still the `--task-definition` step.
 
 4. **The search-service cannot report its own health.** It has no container health check
    (disabled deliberately in `ecs.tf`), it is not behind the ALB, and `/health` returns
@@ -98,7 +101,9 @@ actually being removed went unmentioned.
 **Terraform trap:** `git diff -- terraform/environments/` misses defaults changed in
 `terraform/infrastructure/variables.tf`. On 2026-09-19 that hid a change of
 `worker_llm_model` from `gpt-5-mini` to `gpt-5.6-luna`, which production inherits because
-`production.tfvars` never sets it. Diff all of `terraform/`.
+`production.tfvars` never sets it. Diff all of `terraform/`. (As of 2026-11-30 that variable no
+longer exists: the worker's model is `search-service/app/config.py`'s `worker_llm_model`, so a
+model change now shows up in the image diff, not in terraform at all.)
 
 ## 3. Freeze — BOTH environments
 
@@ -201,6 +206,12 @@ its own plan doc.
 ./scripts/mirror-qa-to-production.sh --apply           # commit
 ```
 
+Both release scripts (`mirror-qa-to-production.sh`, `fingerprint-corpus.sh`) compare
+themselves with `origin/qa` before running: a copy that differs is warned on a read-only
+run and refused under `--apply`. Pull before mirroring rather than working around it.
+The check covers those scripts and `with-remote-env.sh`; migrations and `src/` are not
+compared, so keep the checkout on `qa` anyway.
+
 The dry run executes the actual statements inside a transaction and rolls back, so its
 counts and guard results are exact rather than predictions. Read them before applying.
 
@@ -208,6 +219,10 @@ counts and guard results are exact rather than predictions. Read them before app
 guard expected 1 prod-only row and found 65 — 64 LLM classifications production had made
 that qa did not have. Nobody knew, because every previous comparison looked at source-bucket
 *counts* rather than the actual `(document_id, tag_id)` sets. Investigate before overriding.
+
+The taxonomy guard is narrow: it prunes only geography tags that qa's own export no longer
+contains, so an identical taxonomy deletes nothing and trips nothing. If it does trip, a
+production `document_tags` assignment genuinely has no qa counterpart.
 
 **Deleting an `external` row requires `--allow-external-deletes N`** and is a recorded
 exception to the CLAUDE.md write-ownership rule.
@@ -268,7 +283,8 @@ done
 ```
 
 All three must show the release merge SHA. Anything else means a circuit-breaker rollback
-that every other signal reported as success.
+that every other signal reported as success. The deploy workflow asserts this itself since
+#503; run it here for any deploy that bypassed the workflow.
 
 ### Gate 2 — search-service actually booted
 
@@ -431,15 +447,23 @@ tables back. Never restore over a live instance.
 | translation pairs | flag off everywhere | sweep → review queue → eval gate first |
 | `container_memory` 1024 (prod) vs 512 (qa) | tfvars | prod has *more*. The cutover runbook's "qa runs 2048" is stale |
 
-`worker_llm_model` is **not** in this table — it is a `variables.tf` default that production
-silently inherits. Pin it explicitly in `production.tfvars` if you want it to be a decision
-rather than a side effect.
+`worker_llm_model` used to be a `variables.tf` default that production silently inherited. As of
+2026-11-30 the variable and its `WORKER_LLM_MODEL` env injection are deleted: the id lives only in
+`search-service/app/config.py`, so it rides with the image like any other code change and is visible
+in the diff. See `docs/model-inventory-and-migration.md`.
 
 ## 12. Standing items not yet discharged
 
 - **Root-cause the worker's task-definition pinning.** Needs `terraform plan` /
   `terraform state show` against `production.backend.hcl`. Until it is understood, §8's
   manual repoint is load-bearing every release.
+- **Production carries 10 cherry-picked commits** (`0f27a3e` plus nine dependabot bumps)
+  that are patch-identical to `qa` commits but are not ancestors of `qa`. Since the
+  2026-11-04 merge made `qa` an ancestor of `production`, `git cherry` can no longer prove
+  the equivalence (nothing is left on qa's side to match against), so §1's plain
+  `--no-merges` check stays non-empty. Use the content diff instead: `git diff --stat
+  origin/production origin/qa` must list only paths the release intends to change. Anything
+  else is a real divergence, not cherry-pick noise.
 - **`main` is still a live downgrade trigger.** Either fast-forward it to the release commit
   (fires one more deploy, deliberately) or add a required reviewer to the `production` GitHub
   Environment. The Environment currently has `protection_rules: []` and the `production`
@@ -447,10 +471,17 @@ rather than a side effect.
   fix is the Environment reviewer.
 - **`/health` on the search-service should 503 while initializing or degraded.** Until then,
   ECS "stable" and the deployment circuit breaker are blind on the service that matters most.
-- **Secrets Manager migration.** `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `DB_PASSWORD`,
+- **Secrets Manager migration.** `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DB_PASSWORD`,
   `SESSION_SECRET` sit in task-definition `environment` entries rather than a `secrets` block.
-- **`worker_llm_model = gpt-5.6-luna`** has been live on production since 2026-09-19 and has
-  never been evaluated against production documents.
+- **`worker_llm_model` (`gpt-6-luna` as of 2026-11-30, `gpt-5.6-luna` before that)** has been live
+  on production since 2026-09-19 and has never been evaluated against production documents.
+  The 2026-11-30 swap got a **6-document spot-check on QA**, not an eval: 2 en, 2 zh, 2 es
+  re-classified through the deployed worker, 0 errors, every row written with
+  `model_version = gpt-6-luna`, 28 of 29 prior topic tags re-derived with the same meaning,
+  confidences 0.78–1.00 and shifts ≤ 0.07. One document (`Chengdu private vehicle strategies`)
+  came back less specific — `Public Transit`/`Urban Mobility` → `Transportation`/`Urban Planning`.
+  Treat that as a quality judgement to revisit, not a regression. Still owed: an eval against
+  production's own documents.
 - **Dead env vars** with no code reference: `HOTJAR_ID` and `LLAMA_CLOUD_API_KEY` on the
   search-service, `LLAMA_CLOUD_API_KEY` and `NEXT_PUBLIC_HOTJAR_ID` on the app. Removing them
   means editing GitHub Environment secrets and letting Terraform re-render, which triggers a

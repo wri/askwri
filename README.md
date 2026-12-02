@@ -1,5 +1,7 @@
 # AskWRI
 
+System administrators: [PDF parser migration and corpus rebuild runbook](docs/runbooks/pdf-parser-migration.md) covers onboarding, prerequisites, re-ingestion, chunking/embedding, validation, release and rollback. It distinguishes existing tools from engineering prerequisites.
+
 A production-ready Next.js + Python application deployed to AWS ECS Fargate with Terraform and GitHub Actions. The Next.js frontend provides cite-mode and answer-mode search interfaces, while the Python search service handles BM25 + vector retrieval with query expansion.
 
 ## 🏗️ Architecture
@@ -71,15 +73,24 @@ graph TB
 ├── src/
 │   ├── app/                        # Next.js App Router
 │   │   ├── api/                    # API routes
-│   │   │   ├── answer/             # Answer-mode endpoints
-│   │   │   ├── alignment/          # Alignment endpoints
-│   │   │   ├── catalog/            # Catalog endpoints
+│   │   │   ├── admin/              # Admin CRUD (documents, tags, collections)
+│   │   │   ├── alignment/          # Query-level overview / assessment
+│   │   │   ├── answer/             # Answer-mode synthesis
+│   │   │   ├── batch-why/          # "Why this source" (batched)
+│   │   │   ├── batch-relates/      # Related questions (batched)
+│   │   │   ├── catalog/            # Public catalog
 │   │   │   ├── cite-mode-*/        # Cite-mode feedback & query logs
 │   │   │   ├── answer-mode-*/      # Answer-mode feedback & query logs
+│   │   │   ├── experts-mode-*/     # Experts-mode query logs
+│   │   │   ├── documents/          # Document management + metadata export
 │   │   │   ├── eval/               # Evaluation endpoints
+│   │   │   ├── experts/            # Experts mode
 │   │   │   ├── health/             # Health check
-│   │   │   ├── relates/            # Related questions
-│   │   │   └── why/                # Why endpoints
+│   │   │   ├── import-documents/   # CSV import
+│   │   │   ├── llamaindex/         # Search-service gateway
+│   │   │   ├── mcp/                # Assistant-facing MCP endpoint
+│   │   │   ├── pdf/                # PDF streaming from S3
+│   │   │   └── translate/          # Translation
 │   │   ├── components/             # React components
 │   │   │   ├── AnswerMode/         # Answer-mode UI
 │   │   │   ├── results/            # Results display
@@ -182,14 +193,14 @@ The AWS credentials need permissions for:
 Push to the appropriate branch to trigger deployment:
 
 ```bash
-# Deploy to QA
-git checkout -b qa
+# Deploy to QA — all work lands here via PR; pushes to `qa` auto-deploy QA.
 git push origin qa
-
-# Deploy to Production
-git checkout main
-git push origin main
 ```
+
+**`main` and `production` deploy production immediately** — no promotion step, no
+approval gate. Never target `main` with a PR. Releases go to `production` per
+[`docs/runbooks/production-release.md`](docs/runbooks/production-release.md); read
+that runbook start to finish before releasing.
 
 ## 🔧 Local Development
 
@@ -241,7 +252,7 @@ docker run -p 3000:3000 askwri-app
 | Workflow | Trigger | Description |
 |----------|---------|-------------|
 | `deploy-qa.yml` | Push to `qa` branch | Deploy to QA environment |
-| `deploy-production.yml` | Push to `main`/`production` | Deploy to Production |
+| `deploy-production.yml` | Push to `main`/`production` | **Deploy to Production — no gate** |
 | `pr-check.yml` | Pull requests | Run tests and validate |
 | `destroy.yml` | Manual | Tear down infrastructure |
 
@@ -285,7 +296,7 @@ Notes:
   - `aws s3 sync /tmp/askWRI_docs s3://askwri-data/documents/`
   - `aws s3 rm --recursive s3://askwri-data/cache/`
   - `aws s3 sync /tmp/askWRI_cache s3://askwri-data/cache/`
-- Restart services (both search service and app) to pick up new files from AWS S3 (either by deploying or via AWS Console ECS service)
+- Restart the search service to pick up new files from AWS S3 (either by deploying or via AWS Console ECS service). The app no longer downloads the corpus at boot (#502) — public PDFs stream from S3 per request and the catalog comes from Postgres — so a new PDF needs no app restart; a `documents.csv` change needs the DB import, not a sync.
 
 ## 📊 Monitoring
 

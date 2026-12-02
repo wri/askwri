@@ -327,7 +327,7 @@ resource "aws_ecs_task_definition" "app" {
       # - linuxParameters drops all Linux capabilities; the Node process needs none.
       # - ulimits cap process count to slow fork-bomb / miner-spawn behaviour.
       # - mountPoints expose only the specific writable paths needed:
-      #   /tmp/askWRI_docs  S3-synced documents directory
+      #   /tmp/askWRI_docs  local documents dir (dev fallback; no boot sync since #502)
       #   /app/.next/cache  next/image optimized-image cache; without it the app
       #                     fails to boot or serves 500s for next/image requests
       #   /var/lib/amazon/ssm  writable scratch space for the SSM agent injected
@@ -420,6 +420,12 @@ resource "aws_ecs_task_definition" "app" {
           {
             name  = "CACHE_S3_PREFIX"
             value = var.cache_s3_prefix
+          },
+          {
+            # Same value as the worker's: the upload route writes where this
+            # environment's worker reads.
+            name  = "INTAKE_S3_PREFIX"
+            value = var.intake_s3_prefix
           }
         ],
         [
@@ -499,6 +505,13 @@ resource "aws_ecs_service" "app" {
   deployment_maximum_percent         = 200
   deployment_minimum_healthy_percent = 100
 
+
+  # The task no longer downloads the documents bucket at boot (#502: 3.12 GB
+  # took 2m00s, longer than the ALB's 75s unhealthy window, so tasks were
+  # SIGTERMed mid-sync and rollouts never converged). #501 raised this to 600s
+  # to paper over that; boot is now just `exec node server.js`, so start
+  # failing health checks promptly again.
+  health_check_grace_period_seconds = 60
   deployment_circuit_breaker {
     enable   = true
     rollback = true
@@ -1005,10 +1018,6 @@ resource "aws_ecs_task_definition" "ingestion_worker" {
             value = "http://search-service.${var.project_name}-${var.environment}.local:${var.search_service_container_port}"
           },
           {
-            name  = "WORKER_LLM_MODEL"
-            value = var.worker_llm_model
-          },
-          {
             # Python block-buffers stdout/stderr in a non-TTY container, so
             # log output (incl. caught exceptions from the embed/reclassify
             # sweeps) is stuck in a 4KB buffer and invisible in CloudWatch.
@@ -1080,9 +1089,13 @@ resource "aws_ecs_service" "ingestion_worker" {
     rollback = true
   }
 
-  lifecycle {
-    ignore_changes = [desired_count]
-  }
+  # No lifecycle block here on purpose. The app and search-service resources
+  # ignore desired_count because they have appautoscaling targets that own it;
+  # this worker has none, so the tfvars variable is the only authority. An
+  # inherited ignore_changes would make ingestion_worker_desired_count inert —
+  # qa sets it to 0 and a variable Terraform ignores would look stopped while
+  # the service kept running. If autoscaling is ever added here, put the block
+  # back at the same time.
 
   tags = {
     Name = "${var.project_name}-${var.environment}-ingestion-worker"

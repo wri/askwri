@@ -4,7 +4,8 @@
  *
  * For every eval case in every evalset, takes N samples of the sidecar's
  * core_topic extraction using the SAME model, prompt and temperature as the
- * service (gpt-5.4-mini, temperature 0 — search-service/app/understanding_llm.py).
+ * service (gpt-6-luna at reasoning_effort 'none', temperature 0 —
+ * search-service/app/understanding_llm.py).
  * N > 1 makes the per-case flakiness VISIBLE: the extraction is a per-deploy
  * lottery (issue #402 — d9 was observed as both 'vertical farming' and the
  * full clause 'urban vertical farming or rooftop agriculture in cities'),
@@ -20,9 +21,9 @@
 import * as fs from 'fs'
 import * as path from 'path'
 
-const MODEL = 'gpt-5.4-mini' // must match settings.query_understanding_llm_model (search-service/app/config.py)
+const MODEL = 'gpt-6-luna' // must match settings.query_understanding_llm_model (search-service/app/config.py)
 const OUT = path.join(__dirname, '..', 'extractions', 'core-topics.json')
-const EVALSET_DIR = path.join(__dirname, '..', 'eval-review', 'evalsets')
+const EVALSET_DIR = path.join(__dirname, '..', 'evalsets')
 
 // MUST stay identical to _SYSTEM in search-service/app/understanding_llm.py.
 const SYSTEM =
@@ -71,6 +72,9 @@ async function extractCoreTopic(
     },
     body: JSON.stringify({
       model: MODEL,
+      // Mirrors the service: the volume tier's reasoning is off, and
+      // temperature=0 is only accepted on a reasoning model with an effort.
+      reasoning_effort: 'none',
       temperature: 0,
       response_format: { type: 'json_object' },
       messages: [

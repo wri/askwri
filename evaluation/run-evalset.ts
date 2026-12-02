@@ -1,5 +1,5 @@
 /**
- * Runs a generation-2 evalset (askwri-eval-review/evalsets/*.json) against a
+ * Runs a generation-2 evalset (evaluation/evalsets/*.json) against a
  * deployed AskWRI instance via its public retrieval gateway.
  *
  * Scores retrieval at two grains, both keyed on ids the gateway returns
@@ -44,13 +44,23 @@ import {
   latencySummary,
 } from './lib/metrics'
 import { isAbstained, isFalseAbstention } from './lib/abstention'
+import { facetSignals, type FacetMode } from './lib/facet-signals'
+import {
+  expansionArm,
+  facetsForCase,
+  facetsManifest,
+  gatewayBody,
+  validateFacetCaseIds,
+  type FacetInput,
+} from './lib/gateway-body'
+import { checkGate, loadGateBaseline } from './lib/gate'
 
 const TARGET = process.env.EVAL_TARGET || 'https://qa.askwri-app.org'
 const QUERY_TIMEOUT_MS = 120_000
 
-// Fixtures live in the eval-review submodule, pinned by commit so a report can
-// always be traced back to the exact ground truth that produced it.
-const EVALSET_DIR = path.join(__dirname, 'eval-review', 'evalsets')
+// Fixtures are versioned with the harness so a report can be traced back to the
+// exact ground truth that produced it.
+const EVALSET_DIR = path.join(__dirname, 'evalsets')
 
 /**
  * One chunk of a source document, named by the `chunk_id` the fixture resolved
@@ -160,6 +170,28 @@ interface CaseResult {
    * null when the target predates usage metering, or the query failed.
    */
   cost_usd: number | null
+  /**
+   * Doc ids the target excluded via hard facets (its debug.excluded_doc_ids,
+   * populated only because gatewayBody sends return_intermediate_results
+   * when facets are in play). null when the run sent no facets, the target
+   * didn't report them, or the query failed. Task 8's leakage metric
+   * reads this against retrieved_ids.
+   */
+  excluded_doc_ids: string[] | null
+  /**
+   * The arm the target answered in (its debug.facet_mode, #522). null when the
+   * target predates the signal. The arm comes from service env, so this field —
+   * not the run's intention — is what makes a report attributable.
+   */
+  facet_mode: FacetMode | null
+  /**
+   * Doc ids the boost rewarded (its debug.boosted_doc_ids). null outside the
+   * boost arm. Empty with facet_mode "boost" means the weight never reached a
+   * document: an inconclusive arm, not a lost one.
+   */
+  boosted_doc_ids: string[] | null
+  /** The fixed facets this case was measured with ([] when the lever is off). */
+  facets: FacetInput[]
   error?: string
 }
 
@@ -225,16 +257,20 @@ interface RetrievedChunk {
 async function queryTarget(
   question: string,
   mode: 'cite' | 'answer',
+  facets: FacetInput[],
 ): Promise<{
   hits: RetrievedChunk[]
   serviceMs: number | null
   costUsd: number | null
+  excludedDocIds: string[] | null
+  boostedDocIds: string[] | null
+  facetMode: FacetMode | null
   likelyOffTopic: boolean
 }> {
   const response = await fetch(`${TARGET}/api/llamaindex`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query: question, mode }),
+    body: JSON.stringify(gatewayBody(question, mode, facets)),
     signal: AbortSignal.timeout(QUERY_TIMEOUT_MS),
   })
   if (!response.ok) {
@@ -253,10 +289,14 @@ async function queryTarget(
   // The search service's off-topic verdict (P3 slice 6) passes through the
   // gateway at the top level of the response. `=== true` keeps targets that
   // predate the signal scoring the old way: no docs, no abstention.
+  const signals = facetSignals(data.debug)
   return {
     hits,
     serviceMs: data.debug?.total_ms ?? null,
     costUsd: data.usage?.total_usd ?? null,
+    excludedDocIds: signals.excludedDocIds,
+    boostedDocIds: signals.boostedDocIds,
+    facetMode: signals.facetMode,
     likelyOffTopic: data.likely_off_topic === true,
   }
 }
@@ -305,6 +345,7 @@ async function runCase(
   const attainableChunks = expectedChunks.filter(
     (p) => !missingChunks.includes(p.chunk_id),
   )
+  const facets = facetsForCase(tc.id)
   const start = Date.now()
 
   const base = {
@@ -316,13 +357,19 @@ async function runCase(
     recall_ceiling: ceiling,
     expected_chunk_ids: expectedChunkIds,
     chunks_missing_from_corpus: missingChunks,
+    facets,
   }
 
   try {
-    const { hits, serviceMs, costUsd, likelyOffTopic } = await queryTarget(
-      tc.question,
-      mode,
-    )
+    const {
+      hits,
+      serviceMs,
+      costUsd,
+      excludedDocIds,
+      boostedDocIds,
+      facetMode,
+      likelyOffTopic,
+    } = await queryTarget(tc.question, mode, facets)
     const docs = bestPerDoc(hits)
     // URL sets score gateway urls with slug matching; id sets score doc_ids
     // exactly. expected_ids/retrieved_ids hold urls for URL sets.
@@ -358,6 +405,9 @@ async function runCase(
         execution_time_ms: Date.now() - start,
         service_time_ms: serviceMs,
         cost_usd: costUsd,
+        excluded_doc_ids: excludedDocIds,
+        facet_mode: facetMode,
+        boosted_doc_ids: boostedDocIds,
       }
     }
 
@@ -435,6 +485,9 @@ async function runCase(
       execution_time_ms: Date.now() - start,
       service_time_ms: serviceMs,
       cost_usd: costUsd,
+      excluded_doc_ids: excludedDocIds,
+      facet_mode: facetMode,
+      boosted_doc_ids: boostedDocIds,
       likely_off_topic: likelyOffTopic,
     }
   } catch (error: any) {
@@ -465,6 +518,9 @@ async function runCase(
       execution_time_ms: Date.now() - start,
       service_time_ms: null,
       cost_usd: null,
+      excluded_doc_ids: null,
+      facet_mode: null,
+      boosted_doc_ids: null,
       error: error.message,
     }
   }
@@ -535,6 +591,8 @@ async function runEvalset(
         ? 'answer'
         : 'cite'
 
+  const manifest = facetsManifest()
+
   console.log(
     `\n${path.basename(evalsetPath)} — ${cases.length} cases [mode: ${mode}]\n`,
   )
@@ -597,6 +655,13 @@ async function runEvalset(
     evalset_version: evalset.version,
     target: TARGET,
     mode,
+    // Which arm this run measured (#498): the default arm sends no retrieval
+    // params, the off arm sends expansion:false. Recorded so two reports can
+    // never be compared across arms by accident.
+    expansion_arm: expansionArm(),
+    // The fixed-facet manifest this run was measured under ({} when the lever
+    // is off), so two reports can never be compared across levers by accident.
+    facets_manifest: manifest,
     environment: service.environment ?? null,
     keyword_backend: service.keyword_backend ?? null,
     retrieval_backend: service.retrieval_backend ?? null,
@@ -735,29 +800,63 @@ async function runEvalset(
     for (const id of [...missing].sort()) console.log(`  - ${id}`)
   }
   console.log(`Report: ${path.relative(process.cwd(), reportPath)}`)
+  return report
 }
 
 async function main() {
+  // Before any request: a mistyped arm must not reach the target at all.
+  const arm = expansionArm()
+  const manifest = facetsManifest()
   const args = process.argv.slice(2)
-  const explicit = args.find((a) => !a.startsWith('--'))
-  const modeFlag = args[args.indexOf('--mode') + 1]
+  const consumed: number[] = []
+  const valueAfter = (flag: string): string | undefined => {
+    const i = args.indexOf(flag)
+    if (i < 0) return undefined
+    const value = args[i + 1]
+    if (!value || value.startsWith('--'))
+      throw new Error(`${flag} needs a value`)
+    consumed.push(i, i + 1)
+    return value
+  }
+  const modeFlag = valueAfter('--mode')
+  const gatePath = valueAfter('--gate')
+  const explicit = args.find(
+    (a, i) => !a.startsWith('--') && !consumed.includes(i),
+  )
+
+  const gateBaseline = gatePath ? loadGateBaseline(gatePath) : undefined
+  if (gateBaseline && arm !== 'off')
+    throw new Error(
+      '--gate measures the deterministic no-facet arm: set EVAL_EXPANSION=off',
+    )
+  if (gateBaseline && Object.keys(manifest).length > 0)
+    throw new Error('--gate measures the no-facet arm: unset EVAL_FACETS')
 
   const evalsetPaths = explicit
     ? [explicit]
     : fs
         .readdirSync(EVALSET_DIR)
-        // Superseded sets stay in the submodule for provenance, named
+        // Superseded sets may stay in this directory for provenance, named
         // `*_bkupNN.json`. They are still runnable by path, just not by default.
         .filter((f) => f.endsWith('.json') && !f.includes('_bkup'))
         .sort()
         .map((f) => path.join(EVALSET_DIR, f))
 
   if (evalsetPaths.length === 0) {
-    console.error(
-      `No evalsets in ${EVALSET_DIR} — run: git submodule update --init`,
-    )
+    console.error(`No evalsets in ${EVALSET_DIR}`)
     process.exit(1)
   }
+
+  // Before any request: a manifest key that matches no case id in the union of
+  // evalsets being run is a typo that would silently measure nothing — fail
+  // the run. Validated once here, against the union, so a partial manifest
+  // does not abort the first set that happens to lack its keys.
+  const knownCaseIds = new Set<string>()
+  for (const evalsetPath of evalsetPaths) {
+    const evalset = JSON.parse(fs.readFileSync(evalsetPath, 'utf-8'))
+    for (const tc of evalset.test_cases ?? []) knownCaseIds.add(tc.id)
+  }
+  validateFacetCaseIds(knownCaseIds)
 
   // The target's backend and corpus are the same for every set in a run, so
   // fetch them once and report them once.
@@ -770,10 +869,22 @@ async function main() {
     `Backend:  keyword=${service.keyword_backend} retrieval=${service.retrieval_backend} env=${service.environment}`,
   )
   console.log(`Corpus:   ${corpusIds.size} documents`)
+  console.log(`Expansion: ${arm}`)
+  const manifestKeys = Object.keys(manifest)
+  if (manifestKeys.length > 0)
+    console.log(`Facets:    ${manifestKeys.length} case(s) in EVAL_FACETS`)
+  if (gateBaseline) console.log(`Gate:      ${gatePath} (no-facet arm)`)
 
+  let gateFailed = false
   for (const evalsetPath of evalsetPaths) {
-    await runEvalset(evalsetPath, modeFlag, service, corpusIds)
+    const report = await runEvalset(evalsetPath, modeFlag, service, corpusIds)
+    if (gateBaseline) {
+      const gate = checkGate(report, gateBaseline)
+      console.log(gate.message)
+      if (!gate.ok) gateFailed = true
+    }
   }
+  if (gateFailed) process.exitCode = 1
 }
 
 main().catch((error) => {

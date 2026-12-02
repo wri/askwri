@@ -91,9 +91,14 @@ Thumbs.db
 .pi-subagents/
 .superpowers/
 .jspace/
+# bugfix-evidence red-green-revert artifacts (red.txt / green.txt / fix.patch)
+.bugfix/
 
 # Git worktrees for isolated feature/bugfix work
 .worktrees/
 
 # Microsoft Office lock/owner files (created while a .docx in docs/ is open)
 ~$*
+
+# tsc incremental cache (a tsc experiment once committed one)
+*.tsbuildinfo

@@ -6,6 +6,9 @@ import {
   chatCompletion,
   UnsupportedProviderBaseUrlError,
 } from '@/lib/llm/chat-completions'
+import { requestProfile, wireParams } from '@/lib/request-profile'
+import { resolveModel } from '@/config/models'
+import type { RouteProvenance } from '@/lib/route-model'
 import {
   MAX_PASSAGES_CAP,
   normalizeSentences,
@@ -18,7 +21,22 @@ export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
 
-const NANO_MODEL = (process.env.OPENAI_MODEL_NANO ?? 'gpt-5.4-nano').trim()
+// This route answers 200 with canned text on every failure, so `produced` is what
+// keeps a response no model wrote from reading as evidence, and `model` is what an
+// after-deploy check reads to see which model the job runs.
+function provenance(
+  model: string,
+  produced: boolean,
+  fallbackReason?: string,
+): RouteProvenance {
+  return {
+    model,
+    produced,
+    ...(fallbackReason ? { fallback_reason: fallbackReason } : {}),
+  }
+}
+
+const NANO_MODEL = resolveModel('prefilter')
 const USE_NANO_FILTER =
   (process.env.USE_NANO_FILTER ?? 'false').toLowerCase() === 'true'
 
@@ -177,19 +195,19 @@ async function runNanoFilter(
 
     const userPrompt = `Question: ${query}\n\nPassages (presented in random order):\n${passageText}`
 
-    const isNanoGPT5 = /^gpt-5/i.test(NANO_MODEL)
+    const profile = requestProfile({
+      task: 'prefilter',
+      model: NANO_MODEL,
+      attempt: 'primary',
+      input: {},
+    })
     const body: any = {
       model: NANO_MODEL,
       messages: [
         { role: 'system', content: NANO_SYSTEM_PROMPT },
         { role: 'user', content: userPrompt },
       ],
-    }
-    if (isNanoGPT5) {
-      body.max_completion_tokens = 500
-    } else {
-      body.max_tokens = 500
-      body.temperature = 0.1
+      ...wireParams(profile),
     }
 
     const r = await chatCompletion({
@@ -273,6 +291,7 @@ export async function POST(req: NextRequest) {
         ),
         passages_sent: [],
         debug: debugInfo,
+        provenance: provenance(cfg.model, false, 'no_api_key'),
       })
     }
 
@@ -360,6 +379,8 @@ export async function POST(req: NextRequest) {
             nanoFilter: 'all_weak',
             coverage: coverageRating,
           },
+          // No synthesis call was made: the sentence is the route's own.
+          provenance: provenance(cfg.model, false, 'no_relevant_sources'),
         })
       }
     } else {
@@ -414,21 +435,20 @@ Task: Evaluate each source's relevance, then write exactly 2-3 clear sentences s
       { role: 'user', content: userContent },
     ]
 
-    const used = cfg.isGpt5
-      ? 'chat.max_completion_tokens.no_temp'
-      : 'chat.max_tokens.with_temp'
+    const used =
+      cfg.maxCompletionTokens !== undefined
+        ? 'chat.max_completion_tokens.no_temp'
+        : 'chat.max_tokens.with_temp'
     const apiBody: any = {
       model: cfg.model,
       messages,
-      ...(cfg.isGpt5
-        ? { max_completion_tokens: cfg.maxTokens }
-        : { max_tokens: cfg.maxTokens, temperature: cfg.temperature }),
+      ...wireParams(cfg),
     }
 
     debugInfo.apiCall = {
       model: cfg.model,
-      maxTokens: cfg.maxTokens,
-      temperature: cfg.isGpt5 ? 'omitted' : cfg.temperature,
+      maxTokens: cfg.maxCompletionTokens ?? cfg.maxTokens,
+      temperature: cfg.temperature === undefined ? 'omitted' : cfg.temperature,
       messageCount: messages.length,
       userContentLength: userContent.length,
     }
@@ -471,6 +491,7 @@ Task: Evaluate each source's relevance, then write exactly 2-3 clear sentences s
         ),
         passages_sent: passagesSent,
         debug: { ...debugInfo, used, status: r.status, upstream: json },
+        provenance: provenance(cfg.model, false, `upstream_${r.status}`),
       })
     }
 
@@ -606,6 +627,10 @@ Task: Evaluate each source's relevance, then write exactly 2-3 clear sentences s
       synthesis,
       passages_sent: passagesSent,
       debug: debugInfo,
+      provenance:
+        debugInfo.fallbackReason === 'no_valid_sentences'
+          ? provenance(cfg.model, false, 'no_valid_sentences')
+          : provenance(cfg.model, true),
     })
   } catch (error: any) {
     if (error instanceof UnsupportedProviderBaseUrlError) {
@@ -630,6 +655,13 @@ Task: Evaluate each source's relevance, then write exactly 2-3 clear sentences s
       ),
       passages_sent: [],
       debug: debugInfo,
+      // `knobs` is set before anything that can throw past config resolution; a
+      // throw before it leaves no model to name.
+      provenance: provenance(
+        debugInfo.knobs?.model ?? 'unknown',
+        false,
+        'error',
+      ),
     })
   }
 }

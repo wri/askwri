@@ -1,12 +1,11 @@
 # AskWRI Evaluation System
 
-**Last Updated:** 2026-09
+**Last Updated:** 2026-11
 
 ## Quick Reference
 
 **Against a deployed instance — no services to run:**
 ```bash
-git submodule update --init                 # once per checkout, fetches the evalsets
 npm run eval:qa                             # every evalset vs QA (~1 min)
 ```
 No search service, no database, no AWS credentials. See
@@ -52,24 +51,26 @@ deployment through its public `/api/llamaindex` gateway. Nothing runs locally
 except the script, so there is no corpus to maintain and no credentials to hold.
 
 ```bash
-git submodule update --init                        # once per checkout
-npm run eval:qa                                    # every set in the submodule
+npm run eval:qa                                    # every active set in evaluation/evalsets
 EVAL_TARGET=https://other.example npm run eval:qa  # a different instance
 npx tsx evaluation/run-evalset.ts <path.json>      # one set
 ```
 
-Without the submodule checked out there are no fixtures to run, and `eval:qa`
-exits telling you to run the `--init` above. A fresh clone of this repo does not
-fetch submodule contents; `git clone --recurse-submodules` does it in one step.
-
-**Fixtures** come from the `evaluation/eval-review` submodule, pinned by commit
-so a report always traces back to the ground truth that produced it. To take new
-sets from upstream:
+**Fixtures** are versioned directly in `evaluation/evalsets/`. Add a uniquely
+named `.json` file to include a new set in the default `eval:qa` run, or replace
+an existing file when revising the same logical set. Files containing `_bkup`
+remain runnable by explicit path but are skipped by the default run. Git history
+preserves prior versions, so backup copies are normally unnecessary.
 
 ```bash
-git submodule update --remote evaluation/eval-review
-git commit evaluation/eval-review -m "chore(eval): bump evalset fixtures"
+npx tsx evaluation/run-evalset.ts evaluation/evalsets/evalset_cite_03.json
 ```
+
+**CI and local runs read the same files.** `.github/workflows/eval-qa.yml` hashes
+the vendored `evaluation/evalsets/*.json` bundle and records it as `FIXTURES_SHA`;
+the fixtures are committed here, not pinned through a submodule. A CI report and
+a local report are therefore comparable when the bundle hash matches — state the
+hash when comparing two runs, not just the evalset name.
 
 **Reading the output.** These sets key on `external_id`, which is exactly the
 `doc_id` the gateway returns, so every case is scored at document grain.
@@ -111,6 +112,94 @@ cover. Three things to hold when reading them:
 
 Retrieval params are deliberately not sent, so the target applies its own
 presets and the numbers reflect what users actually get.
+
+**The one exception** is the flag-on vs flag-off comparison (#498):
+`EVAL_EXPANSION=off` sends `expansion: false`, the search service's flag-off
+guard, so the same target can be measured with its query-understanding path
+disabled — no redeploy. The arm is printed in the run header and stored as
+`expansion_arm` in the report, so two reports can never be compared across arms
+by accident. Any other value of `EVAL_EXPANSION` fails before the first
+request. See `baselines/2026-11-24-flag-on-vs-off-qa.md`.
+
+**Recording a baseline.** Any eval run worth comparing later is saved as
+`evaluation/baselines/YYYY-MM-DD-<what>.md`, and it always carries: the target and
+its backend and corpus size, the fixtures commit (CI fetches upstream `main`, not
+the pin), the app commit live on the target, the CI run id, the headline numbers
+per set, and the model settings in force (`ASSIGNMENT`, `TASK_EFFORT`,
+`TASK_SERVICE_TIER`, evidence budget, any `MODEL_<TASK>` lever). Without those, two
+runs cannot be told apart. Example:
+`baselines/2026-11-18-cite-evalsets-qa-model-migration.md`.
+
+**The no-facet gate.** `baselines/no-facet-gate.json` pins the set-level MAP and
+attainable recall for the two cite sets on the deterministic no-facet arm
+(`EVAL_EXPANSION=off`). The `QA Evalset` workflow runs it after every successful
+QA deploy and fails when a score drops by more than `tolerance_pp` or the evalset
+version changes. Update the baseline in the PR whose change is expected to move
+the scores; never update it to turn a red run green. It is a post-deploy
+tripwire: it reports a regression after the rollout, not before it.
+
+### Route model sweep
+
+Compares two models on the four routes that have no scored evaluation —
+`batch-why`, `batch-relates`, `alignment`, `translate` — by running the same frozen
+retrieval through both and putting the outputs side by side.
+
+```bash
+export EVAL_MODEL_OVERRIDE_TOKEN=<token from the QA task definition>
+npm run eval:routes -- --label smoke --model-a gpt-5.4-nano --model-b gpt-5.6-luna --limit 2
+```
+
+Defaults: `--stage all`, `--limit 10`, `--concurrency 2`, `--timeout-ms 120000`,
+`--target https://qa.askwri-app.org`, `--evalset evalset_answer_02` (first N cases in
+file order — the pinned set has no reviewed tier, and the run says so); `--ids q1,q3`
+selects exactly those cases instead of the first N.
+`--label` and both models are required, and the two models must differ: the tool
+never compares a model with itself. `--timeout-ms` cannot exceed 300000, the ALB
+`idle_timeout` — a longer deadline only converts slow calls into client timeouts
+that look like dead models. The token comes from `--token` or
+`EVAL_MODEL_OVERRIDE_TOKEN`; without it every override is refused with a 400.
+
+**`--stage freeze` needs no token.** Freezing sends no model override — it is one
+cite retrieval per case and no route call at all — so the token is required for the
+sweep stage only. Flags are written `--flag value`: an unknown `--`-prefixed token
+is an error rather than a silent default, but anything without the double dash
+(`-stage sweep`) is not a flag to this parser and is ignored.
+
+Two stages, because the frozen retrieval is the reusable half:
+
+```bash
+npm run eval:routes -- --stage freeze --label smoke --model-a … --model-b …   # one cite retrieval per case
+npm run eval:routes -- --stage sweep  --label smoke --model-a … --model-b …   # replay a second model pair
+```
+
+`freeze` writes `evaluation/results/route-freeze-<label>.json` (gitignored — it is an
+input, not a published result). `--stage all` does both in one command; `sweep` alone
+reads an existing frozen set.
+
+**The two outputs** of a sweep, written beside the other baselines and named for the
+day and the label:
+
+- `evaluation/baselines/YYYY-MM-DD-route-sweep-<label>.json` — per case, per route, per
+  model: the payload sent, the raw response, its `provenance` block, latency, error.
+  Plus a header with the target, both models, `max_results`, the evalset SHA-256,
+  and the image digest of the QA task that answered (`unknown` when the AWS
+  lookup fails, in which case nothing in the artifact evidences a deployed change).
+- `evaluation/baselines/YYYY-MM-DD-route-sweep-<label>.md` — the same run for a person:
+  mechanical check results at the top, then per route, per case, the two outputs stacked.
+
+**A `produced: false` row is not evidence.** When a route's model call fails (no API
+key, provider 4xx, unparseable reply) the route answers `200` with substituted text.
+The `provenance` block says so, the check line marks it `✗`, and the output underneath
+is labelled `NOT EVIDENCE` with the `fallback_reason`. Two plausible strings side by
+side read as agreement unless one is labelled otherwise — never compare a row whose
+`provenance.produced` is not `true`. Rows also fail when `provenance.model` is not the
+model requested (a stale override), when a route drops or empties an output, and when
+the case's frozen retrieval returned no documents.
+
+**The tool reports, it does not judge.** There is no judge, no threshold and no score:
+the mechanical checks say whether each call is evidence, and the prose comparison is
+the reader's. Quality differences between two models are visible in the readout, not
+measured by it.
 
 ## Cite Mode Evaluation
 
@@ -167,7 +256,8 @@ npm run eval:answer-score   -- --capture evaluation/answer/artifacts/capture-<la
 npm run eval:answer-compare -- <reportA.json> <reportB.json>
 ```
 
-Every artifact carries a provenance block: fixture commit (submodule SHA),
+Every artifact carries a provenance block: fixture revision (the fixture file's
+SHA-256 for new captures; older captures retain their submodule commit),
 target URL or local config snapshot, every injected knob, synthesis and judge
 models with base URLs, prompt hashes, pass count, and timestamp. Judge verdicts
 are keyed `(case, pass, item)` and carry the prompt hash and judge model.
@@ -415,9 +505,8 @@ and the same reviewer's later file for the same case+pass wins (a corrected
 file supersedes their earlier one).
 
 Without `--labels` nothing changes: the report is byte-identical to a plain
-run. The fixture data enabling this (answer twins, negative cases,
-`review_status` fields) arrives with the eval-review submodule pin bump,
-separately.
+run. The fixture data enabling this (answer twins, negative cases, and
+`review_status` fields) is versioned in `evaluation/evalsets/`.
 
 ### Cost caveats
 
@@ -480,6 +569,8 @@ required. Publish it with `npm run eval:upload-cite` after `eval:cite`
 ```
 evaluation/
 ├── README.md                              # This file
+├── evalsets/                              # Versioned gen-2 retrieval/answer fixtures
+├── run-evalset.ts                         # Run gen-2 fixtures against a deployment
 │
 ├── # Shared infrastructure
 ├── lib/

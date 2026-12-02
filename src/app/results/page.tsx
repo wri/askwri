@@ -2,7 +2,7 @@
 
 'use client'
 
-import React, { useMemo, useState, useEffect, Suspense } from 'react'
+import React, { useMemo, useState, useEffect, useRef, Suspense } from 'react'
 import { Spinner } from '@chakra-ui/react'
 import { useSearchParams, useRouter } from 'next/navigation'
 import { DocMeta } from '@/lib/llamacloud'
@@ -44,6 +44,10 @@ const AskWriAppContent = () => {
   const [query, setQuery] = useState('')
   const [retrievalLoading, setRetrievalLoading] = useState(false)
   const [alignLoading, setAlignLoading] = useState(false)
+  // An assessment was attempted and none is available: the route answered
+  // `provenance.produced: false` (it answers 200 with a canned assessment on
+  // every failure, #498) or never answered at all.
+  const [alignFailed, setAlignFailed] = useState(false)
   const [ops, setOps] = useState<Ops | null>(null)
   const [supporting, setSupporting] = useState<DocMeta[]>([])
   const [alignment, setAlignment] = useState<Assessment | null>(null)
@@ -64,9 +68,17 @@ const AskWriAppContent = () => {
   // empty state so it never claims "no matches" before the first response
   // or after a failed request.
   const [searchCompleted, setSearchCompleted] = useState(false)
+  // Set only when a search failed with no results on screen to hold (#348).
+  // Without it a failed request falls through every render branch below and
+  // lands on the loader, which then spins forever.
+  const [retrievalError, setRetrievalError] = useState(false)
   // The cache key of the in-flight/most-recent search — alignment results
   // merge into the same entry the docs were written under.
   const [activeCacheKey, setActiveCacheKey] = useState<string | null>(null)
+  // Monotonic request identity. A cacheKey is NOT identity — two searches for
+  // the same query share one — so a rejection is judged against this counter
+  // instead, and the newest request always owns the screen.
+  const requestIdRef = useRef(0)
 
   const [docWhy, setDocWhy] = useState<Record<string, WhyMeta>>({})
   const [docWhyLoading, setDocWhyLoading] = useState<Record<string, boolean>>(
@@ -129,6 +141,7 @@ const AskWriAppContent = () => {
     opts: {
       facets: UserFacet[] | null
       cacheKey: string
+      requestId: number
       autoSwitched?: boolean
       expansion?: false
     },
@@ -184,7 +197,16 @@ const AskWriAppContent = () => {
       const embeddingCost = calculateEmbeddingCost(q, docs, usage, debug ?? {})
       setOps(embeddingCost)
     } catch (e: any) {
+      // The request that failed may have been superseded while it was in
+      // flight (a new ?q=, facet change or nearby-topic nav). Its rejection is
+      // about a search nobody is waiting on: leave the screen to the newer
+      // one, which is still loading.
+      if (opts.requestId !== requestIdRef.current) return
+      // The UI hides upstream copy, but the failure still needs a trace: a
+      // client-side processing error looks identical to an outage otherwise.
+      console.error('[results] search failed:', q, e)
       setRetrievalLoading(false)
+      setRetrievalError(true)
     }
   }
 
@@ -203,6 +225,10 @@ const AskWriAppContent = () => {
     // Facets are threaded explicitly: a caller that just called
     // setUserFacets passes the new value, so we never read a stale closure.
     const facets = opts?.facets !== undefined ? opts.facets : userFacets
+    // Claim the screen before anything else: every branch below either issues
+    // a request under this id or restores from cache, and both supersede any
+    // request still in flight.
+    const requestId = ++requestIdRef.current
     const cacheKey = cacheKeyFor(q, facets, opts?.asTyped)
     setActiveCacheKey(cacheKey)
     const cached = queryCache[cacheKey]
@@ -222,13 +248,19 @@ const AskWriAppContent = () => {
       setBatchRelatesRequested(false)
       setSupporting(cached.supporting)
       setAlignment(cached.alignment ?? null)
+      setAlignFailed(false)
       setUnderstanding(cached.understanding ?? null)
       setLikelyOffTopic(cached.likelyOffTopic ?? false)
       setSearchCompleted(true)
+      setRetrievalError(false)
+      // The cache hit owns the screen now; any request still in flight is
+      // superseded and its rejection returns early without clearing this.
+      setRetrievalLoading(false)
       return
     }
 
     setAlignment(null)
+    setAlignFailed(false)
 
     setDocWhy({})
     setDocSummary({})
@@ -238,10 +270,12 @@ const AskWriAppContent = () => {
 
     setSupporting([])
     setSearchCompleted(false)
+    setRetrievalError(false)
 
     doCite(q, {
       facets,
       cacheKey,
+      requestId,
       autoSwitched: opts?.autoSwitched,
       ...(opts?.asTyped ? { expansion: false as const } : {}),
     })
@@ -412,6 +446,7 @@ const AskWriAppContent = () => {
     try {
       if (!docs?.length) {
         setAlignment(null)
+        setAlignFailed(true)
         return
       }
       setAlignLoading(true)
@@ -428,7 +463,10 @@ const AskWriAppContent = () => {
       })
       const j = await r.json()
 
-      if (j?.ok && j?.assessment) {
+      // shortcut: sanitized responses still render as assessments — the flag
+      // conflates a coerced rating with a substituted bullet; split it when
+      // the substituted insights need their own copy (#498).
+      if (j?.ok && j?.assessment && j.provenance?.produced !== false) {
         const { insights, alignment } = j.assessment
 
         const finalAlignment = {
@@ -438,6 +476,7 @@ const AskWriAppContent = () => {
         }
 
         setAlignment(finalAlignment)
+        setAlignFailed(false)
 
         // Merge the alignment into the same cache entry the docs were
         // written under (facet-aware key — see cacheKeyFor).
@@ -458,6 +497,9 @@ const AskWriAppContent = () => {
             (total: any, tryInfo: any) => {
               if (tryInfo.usage) {
                 return {
+                  // The model the cost is priced at; without it estimateCostUSD
+                  // has nothing to look up and must not guess a rate.
+                  model: tryInfo.usage.model ?? total.model,
                   prompt_tokens:
                     (total.prompt_tokens || 0) +
                     (tryInfo.usage.prompt_tokens || 0),
@@ -479,24 +521,44 @@ const AskWriAppContent = () => {
             alignmentUsage.prompt_tokens ||
             alignmentUsage.completion_tokens
           ) {
-            // Add alignment usage to existing ops
-            setOps((prev) => {
-              if (!prev) return prev
-              const alignmentCost = estimateCostUSD(alignmentUsage)
-              const alignmentEnergy = estimateEnergyGCO2e(alignmentUsage)
-              return {
-                ...prev,
-                cost_usd: (prev.cost_usd || 0) + (alignmentCost || 0),
-                energy_gco2e: (prev.energy_gco2e || 0) + (alignmentEnergy || 0),
-              }
-            })
+            // Computed OUTSIDE the updater: an updater runs during render, so a
+            // throw from an unpriceable model would crash the page instead of
+            // leaving the cost figure short (jobs 943, 944).
+            // One try per figure: energy does not depend on the price, so an
+            // unpriced model must not take the energy contribution down with the
+            // cost (job 945).
+            let alignmentCost: number | null = null
+            let alignmentEnergy: number | null = null
+            try {
+              alignmentCost = estimateCostUSD(alignmentUsage)
+            } catch {
+              // An unpriced model degrades the cost figure, never the page.
+            }
+            try {
+              alignmentEnergy = estimateEnergyGCO2e(alignmentUsage)
+            } catch {
+              // Same for energy.
+            }
+            if (alignmentCost !== null || alignmentEnergy !== null) {
+              setOps((prev) => {
+                if (!prev) return prev
+                return {
+                  ...prev,
+                  cost_usd: (prev.cost_usd || 0) + (alignmentCost || 0),
+                  energy_gco2e:
+                    (prev.energy_gco2e || 0) + (alignmentEnergy || 0),
+                }
+              })
+            }
           }
         }
       } else {
         setAlignment(null)
+        setAlignFailed(true)
       }
     } catch (e: any) {
       setAlignment(null)
+      setAlignFailed(true)
     } finally {
       setAlignLoading(false)
     }
@@ -514,6 +576,9 @@ const AskWriAppContent = () => {
 
       if (cached && !isExpired && cached.alignment) {
         setAlignment(cached.alignment)
+        // Non-null alignment always implies no failure: a restored assessment
+        // must never inherit a stale flag from a failed query (#498 review).
+        setAlignFailed(false)
         return
       }
 
@@ -542,6 +607,11 @@ const AskWriAppContent = () => {
       !retrievalLoading &&
       supporting.length > 0 &&
       query.trim() &&
+      // One failure is one failure: the effect re-runs whenever alignLoading
+      // flips, so without this a failing route is re-called on every render
+      // and the unavailable line flickers against retries (#498). A new
+      // search clears the flag.
+      !alignFailed &&
       !alignLoading
     ) {
       const timer = setTimeout(() => {
@@ -552,6 +622,7 @@ const AskWriAppContent = () => {
   }, [
     retrievalLoading,
     alignLoading,
+    alignFailed,
     supporting.length,
     query,
     catalogSettled,
@@ -656,6 +727,7 @@ const AskWriAppContent = () => {
             docSummaryLoading={docSummaryLoading}
             ops={ops}
             alignment={alignment}
+            alignFailed={alignFailed}
             alignLoading={alignLoading}
             queryUnderstanding={understanding}
             onRemoveFacet={onRemoveFacet}
@@ -667,9 +739,10 @@ const AskWriAppContent = () => {
     }
 
     // Empty state (design §3): a search actually COMPLETED with no docs
-    // surviving the floor (searchCompleted gates out the pre-search render
-    // and failed requests — those fall through to the spinner, as before
-    // this feature). A dead end becomes a door — show nearby topics, and
+    // surviving the floor. Gated on searchCompleted so it never renders
+    // before the first response or after a failed request — failures render
+    // the #348 error branch below instead (an empty state would be a false
+    // claim). A dead end becomes a door — show nearby topics, and
     // keep any hard-facet chips removable: a facet that filtered everything
     // out is exactly the one the user needs to be able to remove
     // (facet_filter.py Invariant 1).
@@ -701,6 +774,32 @@ const AskWriAppContent = () => {
             }
           />
         </>
+      )
+    }
+
+    // Failed search with nothing on screen to hold (#348): say so and offer a
+    // retry. Placement matters — this sits after the results branch above, so
+    // a failure landing after a superseded search cannot replace fresh
+    // results with an error.
+    if (!retrievalLoading && retrievalError) {
+      return (
+        <div style={{ padding: '0 2rem', maxWidth: '800px' }}>
+          <InlineMessage
+            variant='error'
+            size='full-width'
+            label='We could not run this search.'
+            // Does not claim a cause: the catch also covers client-side
+            // processing failures, not just an unresponsive service.
+            caption='Something went wrong on our side. Your query is unchanged — try again.'
+            actionLabel='Retry'
+            isButtonRight
+            // shortcut: retry re-derives facets from state and does not carry
+            // asTyped/expansion:false from the failed request, so a failed
+            // "search as typed" retries with expansion on. Narrow enough to
+            // leave; store the failed opts here if it ever bites.
+            onActionClick={() => runQuery(query)}
+          />
+        </div>
       )
     }
 

@@ -67,7 +67,11 @@ function sentBody(): any {
 
 beforeEach(() => {
   jest.resetModules()
-  process.env = { ...ENV, OPENAI_API_KEY: 'sk-test', OPENAI_MODEL: 'gpt-5.4' }
+  process.env = {
+    ...ENV,
+    OPENAI_API_KEY: 'sk-test',
+    MODEL_ANSWER: 'gpt-5.4-mini',
+  }
   delete process.env.OPENAI_BASE_URL
   delete process.env.USE_NANO_FILTER
   // These tests assert the ROUTE's defaults; a developer's deploy-day .env
@@ -90,6 +94,29 @@ afterEach(() => {
 })
 
 describe('POST /api/answer — defaults reproduce current behaviour', () => {
+  it.each(['lever', 'override'])(
+    'sends the answer task effort for a reasoning candidate via %s',
+    async (source) => {
+      if (source === 'lever') process.env.MODEL_ANSWER = 'gpt-6.1-sol'
+      const out = await post({
+        query: 'q',
+        docs: docs(15),
+        ...(source === 'override' ? { model: 'gpt-6.1-sol' } : {}),
+      })
+      expect(out.ok).toBe(true)
+      expect(out.passages_sent).toHaveLength(15)
+      // `low` plus the fast tier (operator ruling 2026-11-18, latency first). The
+      // tier reaching the body proves SynthesisConfig carries it from the profile.
+      expect(sentBody()).toMatchObject({
+        model: 'gpt-6.1-sol',
+        reasoning_effort: 'low',
+        max_completion_tokens: 2000,
+        service_tier: 'fast',
+      })
+      expect(sentBody().temperature).toBeUndefined()
+    },
+  )
+
   it('gpt-5 default: 15 passages, 800 chars, max_completion_tokens, no temperature', async () => {
     const out = await post({ query: 'q', docs: docs(15) })
     expect(out.ok).toBe(true)
@@ -97,7 +124,7 @@ describe('POST /api/answer — defaults reproduce current behaviour', () => {
     for (const p of out.passages_sent)
       expect(p.text.length).toBeLessThanOrEqual(800)
     const body = sentBody()
-    expect(body.model).toBe('gpt-5.4')
+    expect(body.model).toBe('gpt-5.4-mini')
     expect(body.max_completion_tokens).toBe(2000)
     expect(body.temperature).toBeUndefined()
     expect(fetchMock.mock.calls[0][0]).toBe(
@@ -106,7 +133,7 @@ describe('POST /api/answer — defaults reproduce current behaviour', () => {
   })
 
   it('non-gpt-5 default: 6 passages, 350 chars, max_tokens + temperature', async () => {
-    process.env.OPENAI_MODEL = 'gpt-4o-mini'
+    process.env.MODEL_ANSWER = 'gpt-4o-mini'
     const out = await post({ query: 'q', docs: docs(15), prompt_version: 'v1' })
     expect(out.passages_sent).toHaveLength(6)
     for (const p of out.passages_sent)
@@ -141,7 +168,7 @@ describe('POST /api/answer — defaults reproduce current behaviour', () => {
       'content-type': 'application/json',
     })
     expect(body).toEqual({
-      model: 'gpt-5.4',
+      model: 'gpt-5.4-mini', // the deployed model; the lever in beforeEach pins it
       messages: [
         { role: 'system', content: expect.any(String) },
         {
@@ -362,5 +389,76 @@ describe('POST /api/answer — knobs', () => {
     expect(out.synthesis.sentences).toHaveLength(1)
     expect(out.synthesis.cites).toEqual([[]])
     expect(out.synthesis.warning).toBe('low_coverage')
+  })
+})
+
+// The route used to answer 200 with canned text on every failure and name no
+// model at all, so a sweep or an after-deploy check could not tell which model
+// wrote an answer, or whether any did. `provenance` closes that.
+describe('POST /api/answer — provenance', () => {
+  it('names the model that wrote a parsed answer', async () => {
+    const out = await post({ query: 'q', docs: docs(3) })
+    expect(out.provenance).toEqual({ model: 'gpt-5.4-mini', produced: true })
+  })
+
+  it('reports no_valid_sentences when the reply parses to nothing usable', async () => {
+    fetchMock.mockResolvedValue(modelReply('not json at all'))
+    const out = await post({ query: 'q', docs: docs(3) })
+    expect(out.debug.fallbackReason).toBe('no_valid_sentences')
+    expect(out.provenance).toEqual({
+      model: 'gpt-5.4-mini',
+      produced: false,
+      fallback_reason: 'no_valid_sentences',
+    })
+  })
+
+  it('reports the upstream status when the provider errors', async () => {
+    fetchMock.mockResolvedValue(modelReply('upstream error', 500))
+    const out = await post({ query: 'q', docs: docs(3) })
+    expect(out.provenance).toEqual({
+      model: 'gpt-5.4-mini',
+      produced: false,
+      fallback_reason: 'upstream_500',
+    })
+  })
+
+  it('reports no_api_key when none is configured', async () => {
+    delete process.env.OPENAI_API_KEY
+    const out = await post({ query: 'q', docs: docs(3) })
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(out.provenance).toEqual({
+      model: 'gpt-5.4-mini',
+      produced: false,
+      fallback_reason: 'no_api_key',
+    })
+  })
+
+  it('reports the exception path as not produced, still naming the model', async () => {
+    fetchMock.mockRejectedValue(new Error('boom'))
+    const out = await post({ query: 'q', docs: docs(3) })
+    expect(out.provenance).toEqual({
+      model: 'gpt-5.4-mini',
+      produced: false,
+      fallback_reason: 'error',
+    })
+  })
+
+  it('reports an all-weak pre-filter short circuit as not produced by the synthesis model', async () => {
+    process.env.USE_NANO_FILTER = 'true'
+    fetchMock.mockResolvedValueOnce(
+      modelReply(
+        JSON.stringify({
+          relevance: [1, 2, 3].map((id) => ({ id, tier: 'weak' })),
+          coverage: 'poor',
+        }),
+      ),
+    )
+    const out = await post({ query: 'q', docs: docs(3) })
+    expect(out.debug.nanoFilter).toBe('all_weak')
+    expect(out.provenance).toEqual({
+      model: 'gpt-5.4-mini',
+      produced: false,
+      fallback_reason: 'no_relevant_sources',
+    })
   })
 })

@@ -1,5 +1,6 @@
-import { DocMeta, LlamaCloudDebug } from '@/lib/llamacloud'
+import { DocMeta, LlamaCloudDebug, RelevanceTier } from '@/lib/llamacloud'
 import { estimateCostUSD } from '@/config/costs'
+import { EMBEDDERS } from '@/config/models'
 import { estimateEnergyGCO2e } from '@/config/energy'
 import { Usage } from '../components/AnswerMode/types'
 
@@ -328,10 +329,25 @@ export function buildAlignmentSummary(
   } | null,
 ) {
   const reviewedCount = docs.length
-  const highlyRelevant = docs.filter((d) => d.score >= 0.8).length
-  const moderatelyRelevant = docs.filter(
-    (d) => d.score >= 0.5 && d.score < 0.8,
-  ).length
+  // Count the tiers the results table shows, not bands of our own: the
+  // thresholds live in the search service (cite_strong_threshold 0.70 /
+  // cite_partial_threshold 0.30, search-service/app/config.py) and a second
+  // copy here drifted from them (#498). Docs with no tier had no rerank, so
+  // they are reported apart rather than folded into a band their score
+  // cannot support.
+  const tiers: Record<RelevanceTier, number> = {
+    strong: 0,
+    partial: 0,
+    weak: 0,
+  }
+  for (const d of docs) {
+    // Typed, not `any`: the narrowed literal is what makes tiers[tier] legal
+    // under noImplicitAny (CI typechecks via `npm run build`; jest does not).
+    const tier = d.relevance_tier as RelevanceTier | undefined
+    if (tier === 'strong' || tier === 'partial' || tier === 'weak')
+      tiers[tier]++
+  }
+  const untiered = reviewedCount - tiers.strong - tiers.partial - tiers.weak
 
   const topDocs = [...docs]
     .sort((a, b) => (b.score || 0) - (a.score || 0))
@@ -375,7 +391,7 @@ export function buildAlignmentSummary(
     })
     .join(' ')
 
-  const resultsSummaryForAlignment = `Query: ${query}. Results: ${reviewedCount}. Highly relevant: ${highlyRelevant}. Moderately: ${moderatelyRelevant}.${languageList.length ? ` Languages among the results: ${languageList.join(', ')}.` : ''} Sample passages: ${passages}`
+  const resultsSummaryForAlignment = `Query: ${query}. Results: ${reviewedCount}. Strong: ${tiers.strong}. Partial: ${tiers.partial}. Weak: ${tiers.weak}.${untiered ? ` Untiered: ${untiered}.` : ''}${languageList.length ? ` Languages among the results: ${languageList.join(', ')}.` : ''} Sample passages: ${passages}`
 
   return resultsSummaryForAlignment
 }
@@ -390,18 +406,33 @@ export const calculateEmbeddingCost = (
   // Retrieval is vector search + BM25 — no LLM tokens consumed.
   // Only count the small embedding cost; alignment LLM cost is added later.
   const citeEmbeddingTokens = debug?.estimated_embedding_tokens ?? 50
-  const citeEmbeddingCost =
-    estimateCostUSD({
-      model: 'openai/text-embedding-3-small',
-      prompt_tokens: citeEmbeddingTokens,
-      completion_tokens: 0,
-    }) ?? 0.001
-  const citeEmbeddingEnergy =
-    estimateEnergyGCO2e({
-      model: 'text-embedding-3-small',
-      prompt_tokens: citeEmbeddingTokens,
-      completion_tokens: 0,
-    }) ?? 0.01
+  // The embedder that actually writes rows, priced from the registry. Contained:
+  // a pricing failure must not abort the citation flow around this estimate.
+  let citeEmbeddingCost = 0
+  try {
+    citeEmbeddingCost =
+      estimateCostUSD({
+        model: EMBEDDERS.active,
+        prompt_tokens: citeEmbeddingTokens,
+        completion_tokens: 0,
+      }) ?? 0
+  } catch {
+    citeEmbeddingCost = 0
+  }
+  // Same embedder as the cost above: the id that writes rows. The old
+  // 'text-embedding-3-small' is not a model this app calls, so it now yields no
+  // estimate at all and must not be papered over with a constant (jobs 946, 947).
+  let citeEmbeddingEnergy = 0
+  try {
+    citeEmbeddingEnergy =
+      estimateEnergyGCO2e({
+        model: EMBEDDERS.active,
+        prompt_tokens: citeEmbeddingTokens,
+        completion_tokens: 0,
+      }) ?? 0
+  } catch {
+    citeEmbeddingEnergy = 0
+  }
 
   return {
     index_version: 'v1.0',

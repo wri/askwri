@@ -54,8 +54,9 @@ const STATUS_STYLES: Record<
 
 // Mirrors MAX_FILE_BYTES in /api/admin/intake — reject oversized files before
 // wasting an upload round-trip (and before the proxy body cap garbles them).
-// 100MB: above Mistral OCR's own 50MB limit, which the parse stage covers by
-// downsampling oversized PDFs with Ghostscript before submission (#310).
+// 100MB. The parser no longer limits document size: it sends one page per
+// request (search-service/worker/parsing/), refusing only a single page over
+// ~22MB. This cap exists because this route buffers the whole upload in memory.
 const MAX_FILE_BYTES = 100 * 1024 * 1024
 
 const POLL_INTERVAL_MS = 5000
@@ -325,21 +326,8 @@ const UploadPage = () => {
         </Tooltip>
       </Heading>
       <Text style={{ marginBottom: 16, color: '#555' }}>
-        Select one or more PDF files (max 100MB each). Files over 50MB are
-        handled automatically — the OCR service caps out at 50MB, so the worker
-        downsamples the imagery and, if that is not enough, splits the document
-        by pages. Very large image-heavy PDFs near the 100MB ceiling can still
-        exceed the limit after both; those fail with a message naming the sizes
-        in the{' '}
-        <Link href='/admin/review' style={{ textDecoration: 'underline' }}>
-          review queue
-        </Link>
-        , and the{' '}
-        <Link href='/admin/guide' style={{ textDecoration: 'underline' }}>
-          guide
-        </Link>{' '}
-        covers how to compress one. They will be placed in the intake queue and
-        registered by the ingestion worker automatically.{' '}
+        Select one or more PDF files (max 100MB each). They will be placed in
+        the intake queue and registered by the ingestion worker automatically.{' '}
         <strong>
           If a file is identical to a document already in the system, it is
           silently skipped as a duplicate

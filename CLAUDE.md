@@ -42,7 +42,8 @@ release gate — the latter compares counts and is blind to content divergence.
 This has bitten twice (PR #360 on 2026-08-25 and PR #395 on 2026-09-02 — both
 merged to `main` believing it was inert code-landing, both deployed production
 unintentionally). The README's "Deploy to Production: `git push origin main`"
-section is leftover template text and does not describe this repo's release flow.
+section was leftover template text and does not describe this repo's release
+flow; it was removed in #498 and README now points at the release runbook.
 
 ## Commands
 - `npm run dev` / `npm run build` — Next.js. Local prod builds: `npx next build --webpack`
@@ -59,8 +60,8 @@ section is leftover template text and does not describe this repo's release flow
   hand-edit `requirements.txt`.
 - `npm run eval:cite` — cite-mode retrieval eval (search-service must be running)
 - `npm run eval:qa` — gen-2 evalsets against deployed QA via its public gateway;
-  no local service, DB, or AWS creds. Fixtures come from the
-  `evaluation/eval-review` submodule (`git submodule update --init` on first checkout).
+  no local service, DB, or AWS creds. Versioned fixtures live in
+  `evaluation/evalsets/`.
 - `./scripts/local-bootstrap.sh` — one-command local stack (docker pgvector Postgres
   \+ MinIO via `docker-compose.local.yml`, migrations, corpus, sparse backfill, bucket
   seed, admin user `admin`/`admin-local-password`). Idempotent. Details:
@@ -77,6 +78,12 @@ section is leftover template text and does not describe this repo's release flow
   Direction is an argument: qa → production seeded the 2026-08-07 cutover;
   production → qa is the future refresh. See
   `docs/runbooks/prod-cutover-multilingual-v3.md`.
+- `./scripts/ecs-await-deploy.sh --cluster <c> --services "<svc> ..."
+  [--expected-image-tag <sha>] [--timeout 600]` — what both deploy workflows use
+  instead of `aws ecs wait services-stable` (which fails with an exit code and no
+  reason). Bounded poll; on failure prints each service's rollout state and every
+  stopped task's stop reason, then fails if a live revision is not tagged with the
+  image just built. Run it by hand to check any deploy. See #503.
 
 ## Conventions (follow, don't invent)
 - API routes: `src/app/api/<name>/route.ts` → call `initializeDatabase()` → call a function in
@@ -98,11 +105,17 @@ section is leftover template text and does not describe this repo's release flow
 
 ## Env vars
 See `.env.example`. DB: `DATABASE_URL` (or `DB_HOST/PORT/USER/PASSWORD/NAME`). Search:
-`SEARCH_SERVICE_URL`, `LLAMAINDEX_SERVICE_URL`. OpenAI: `OPENAI_API_KEY` (+ model overrides).
+`SEARCH_SERVICE_URL`, `LLAMAINDEX_SERVICE_URL`. OpenAI: `OPENAI_API_KEY`. Model ids are not env
+vars: the app tier's live mapping is `ASSIGNMENT` in `src/config/models.ts` (overridable by a
+validated `MODEL_<TASK>` lever), the search service's is `search-service/app/config.py`.
 Search-service: `RETRIEVAL_BACKEND` (`legacy`|`postgres`), `KEYWORD_BACKEND` (`sparse` default |
 `memory` legacy), `SPARSE_EN_HANDLES` (`false` default — English handles into sparse weights,
 must match across backfill shell + worker env), `DOCUMENTS_LOCAL_DIR`, `CACHE_DIR`,
 S3 sync vars (`DOCUMENTS_S3_BUCKET`, `DOCUMENTS_S3_PREFIX`, `CACHE_S3_PREFIX`).
+Worker parse: `PARSE_BACKEND` (`pypdf`|`sonnet`) and `OPENROUTER_API_KEY`
+(required for `sonnet` — the WRI org key); the parser model lives in
+`search-service/app/config.py`, and a deliberate re-parse is
+`reingest_all --ids … --reparse`.
 Admin auth: `SESSION_SECRET` (>= 32 chars, required for `/admin`), `ADMIN_API_TOKEN` (optional bearer).
 Assistant-facing search: `MCP_SHARED_KEY` — the shared key for `/api/mcp`. Empty means
 that endpoint refuses everything. See `docs/runbooks/askwri-mcp-connector.md`.

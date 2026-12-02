@@ -25,6 +25,10 @@ def chat_json(system: str, user: str, schema: dict, model: str, max_tokens: int 
         budget = max_tokens * attempt
         resp = client.chat.completions.create(
             model=model,
+            # Volume-tier batch work at no effort: summaries and tagging gain
+            # nothing from reasoning tokens, and the default effort only spends
+            # them (registry: TASK_EFFORT for every worker task is 'none').
+            reasoning_effort="none",
             max_completion_tokens=budget,
             messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
             response_format={"type": "json_schema",

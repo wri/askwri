@@ -158,7 +158,8 @@ class QueryRequest(BaseModel):
     sparse_weight: float = 0.5
     fusion_top_k: Optional[int] = None  # RRF fusion limit (None = mode default: 500 cite, 100 answer)
     # 5a sweep knob: override the per-mode expansion-lane weight for data-driven
-    # tuning without a redeploy. None -> per-mode config default (cite 1.0 / answer 0.25).
+    # tuning without a redeploy. None -> per-mode config default; the values live
+    # in config.py (cite_expansion_lane_weight / answer_expansion_lane_weight).
     expansion_lane_weight: Optional[float] = None
     # Metadata filtering
     min_year: Optional[int] = None  # Filter documents by minimum publication year
@@ -236,8 +237,9 @@ class HybridFusionRetriever(BaseRetriever):
         self.extra_lanes = list(extra_lanes) if extra_lanes else []
         # False = the gated DOMAIN_EXPANSIONS retirement (P2 flag-on).
         self.domain_expansion = domain_expansion
-        # 5a: per-mode expansion-lane RRF weight (cite 1.0 recall-first / answer
-        # 0.25 precision-first). None -> sparse_weight (pre-5a back-compat).
+        # 5a: per-mode expansion-lane RRF weight; the values live in config.py
+        # (cite_expansion_lane_weight / answer_expansion_lane_weight).
+        # None -> sparse_weight (pre-5a back-compat).
         self.expansion_lane_weight = expansion_lane_weight
 
         # Weights default to 0.5/0.5 if not specified by caller
@@ -359,8 +361,10 @@ class HybridFusionRetriever(BaseRetriever):
                 continue
             lane_weight = lane.get("weight")
             if lane_weight is None:
-                # 5a: per-mode expansion-lane weight (cite 1.0 / answer 0.25);
-                # fall back to sparse_weight when not set (pre-5a back-compat).
+                # 5a: per-mode expansion-lane weight (cite 0.5 / answer 1.0 —
+                # see cite_expansion_lane_weight in config.py for the sweep that
+                # chose them); fall back to sparse_weight when not set (pre-5a
+                # back-compat).
                 lane_weight = self.expansion_lane_weight if self.expansion_lane_weight is not None else self.sparse_weight
             lane_specs.append((
                 lane["name"], extra_results[lane["name"]],
@@ -410,71 +414,6 @@ class HybridFusionRetriever(BaseRetriever):
 
         logger.info(f"Hybrid fusion: {len(final_results)} final results")
         return final_results
-
-def apply_metadata_filters(
-    nodes: List[NodeWithScore],
-    min_year: Optional[int] = None,
-    max_year: Optional[int] = None,
-    excluded_keywords: Optional[List[str]] = None,
-    required_program: Optional[str] = None
-) -> List[NodeWithScore]:
-    """
-    Apply metadata-based filtering to retrieved nodes
-
-    Args:
-        nodes: List of nodes with scores from retrieval
-        min_year: Minimum publication year (inclusive)
-        max_year: Maximum publication year (inclusive)
-        excluded_keywords: Keywords to exclude (checks title, content, metadata)
-        required_program: Required program_series value
-
-    Returns:
-        Filtered list of nodes
-    """
-    filtered = []
-
-    for node_with_score in nodes:
-        metadata = node_with_score.node.metadata or {}
-
-        # Year filtering
-        if min_year is not None or max_year is not None:
-            doc_year = metadata.get('year')
-            if doc_year is not None:
-                try:
-                    year_int = int(doc_year)
-                    if min_year and year_int < min_year:
-                        continue
-                    if max_year and year_int > max_year:
-                        continue
-                except (ValueError, TypeError):
-                    # If year can't be parsed, exclude it if year filter is strict
-                    continue
-
-        # Program series filtering
-        if required_program is not None:
-            doc_program = metadata.get('program_series', '')
-            if doc_program != required_program:
-                continue
-
-        # Excluded keywords filtering
-        if excluded_keywords:
-            title = metadata.get('title', '').lower()
-            content = node_with_score.node.text.lower()
-
-            # Check if any excluded keyword appears in title or content
-            has_excluded = False
-            for keyword in excluded_keywords:
-                keyword_lower = keyword.lower()
-                if keyword_lower in title or keyword_lower in content:
-                    has_excluded = True
-                    break
-
-            if has_excluded:
-                continue
-
-        filtered.append(node_with_score)
-
-    return filtered
 
 def get_passage_with_context(chunk_text: str, full_document_text: str, context_chars: int = 200) -> str:
     """Get chunk text with surrounding context from the full document"""
@@ -1117,11 +1056,17 @@ def core_topic_in_corpus(core_topic: str) -> dict:
 
 
 def _expansion_lane_weight_for(settings, mode: str, request_override: Optional[float] = None) -> Optional[float]:
-    """5a: per-mode expansion-lane RRF weight (cite 1.0 recall-first / answer
-    0.25 precision-first). Request-level override wins (sweep knob — data-driven
-    tuning without a redeploy), then EXPANSION_LANE_WEIGHT env (back-compat with
-    qa.tfvars), then per-mode config default. Returns None when lanes are off
-    (no expansion lanes → weight is inert; keeps the fusion call simple)."""
+    """5a: per-mode expansion-lane RRF weight (cite 0.5 / answer 1.0). Request-
+    level override wins (sweep knob — data-driven tuning without a redeploy),
+    then EXPANSION_LANE_WEIGHT env (back-compat with qa.tfvars), then per-mode
+    config default. Returns None when lanes are off (no expansion lanes → weight
+    is inert; keeps the fusion call simple).
+
+    Answer carries the higher weight on purpose: answer mode wants the one right
+    source document, and the expansion lanes help find it, so a heavy weight
+    helps. Cite mode dilutes its direct-match goldens at 1.0 — 0.5 measured
+    better there. Both numbers come from the 2026-08-26 live-qa sweep, not from
+    a recall-vs-precision intuition."""
     if request_override is not None:
         return request_override
     import os
@@ -1686,26 +1631,61 @@ async def hybrid_query(request: QueryRequest):
 
         # Stage 1.6: THE facet application point — post-fusion, pre-rerank
         # (design §4.5). Legacy params flow through the same path so there
-        # is exactly one filter behavior when understanding is active.
+        # is exactly one filter behavior in both flag states.
         if understanding is not None:
-            from app.facet_filter import apply_facet_filters, legacy_request_facets
+            from app.facet_filter import apply_facet_filters, excluded_doc_ids, legacy_request_facets
             all_facets = understanding.facets + legacy_request_facets(request)
+        elif (request.facets or request.min_year or request.max_year
+              or request.excluded_keywords or request.required_program):
+            # Explicit chips and legacy params are user input, not inferred
+            # understanding: apply them with understanding off too (production
+            # runs that way), at the same point with the same semantics —
+            # year_int is the single year source for chips and legacy params.
+            from app.facet_filter import apply_facet_filters, excluded_doc_ids, legacy_request_facets
+            all_facets = user_facets(request.facets) + legacy_request_facets(request)
+        else:
+            all_facets = []
+        # Excluded doc ids for the whole request: computed once here so the
+        # cite assembly can skip excluded originals without recomputing.
+        excluded = set()
+        # #522: the boost arm keeps every candidate and rewards the matches.
+        # Empty in every other request, so the debug key is always defined.
+        boosted: Set[str] = set()
+        if all_facets:
+            docs_meta = service_state.get("documents_metadata") or {}
+            # Scan the translation seeds too: a pair's canonical original is
+            # excluded even when only the translation surfaced, and excluded
+            # seeds must not join the rerank candidates.
+            excluded = excluded_doc_ids(
+                stage1_results + translation_seed, all_facets, docs_meta,
+                translation_pairs)
             pre_facet = len(stage1_results)
-            stage1_results = apply_facet_filters(
-                stage1_results, all_facets, service_state.get("documents_metadata") or {}
-            )
-            logger.info(f"Stage 1.6 (Facet Filters): {pre_facet} → {len(stage1_results)} results")
-        elif request.facets:
-            # Explicit chips are user input, not inferred understanding: apply
-            # them with understanding off too (production runs that way), at the
-            # same point with the same semantics. Legacy params stay in Stage 2.5.
-            from app.facet_filter import apply_facet_filters
-            pre_facet = len(stage1_results)
-            stage1_results = apply_facet_filters(
-                stage1_results, user_facets(request.facets),
-                service_state.get("documents_metadata") or {}
-            )
-            logger.info(f"Stage 1.6 (Explicit Facets, flag off): {pre_facet} → {len(stage1_results)} results")
+            if settings.facet_mode == "boost":
+                from app.facet_filter import boost_facet_matches
+                # An exclusion is never a nudge: drop first, then boost the rest.
+                stage1_results = [n for n in stage1_results
+                                  if (n.node.metadata or {}).get("doc_id") not in excluded]
+                stage1_results, boosted = boost_facet_matches(
+                    stage1_results, all_facets, docs_meta, settings.facet_boost_weight)
+                logger.info(
+                    f"Stage 1.6 (Facet Boost): {pre_facet} → {len(stage1_results)} results, "
+                    f"{len(boosted)} boosted")
+            else:
+                stage1_results = apply_facet_filters(
+                    stage1_results, all_facets, docs_meta,
+                    translation_pairs=translation_pairs, excluded_ids=excluded)
+                # #525 (444 item 3): year bounds gate the seeds too — they join
+                # the rerank candidates below and nothing re-filters them
+                # (Stage 2.5 is gone). Only the filter arm gates: a boost
+                # removes nothing, so it gates nothing.
+                bounds = [f for f in all_facets
+                          if f.facet in ("year_min", "year_max", "date_min", "date_max")]
+                if bounds and translation_seed:
+                    translation_seed = apply_facet_filters(translation_seed, bounds, docs_meta)
+                logger.info(f"Stage 1.6 (Facet Filters): {pre_facet} → {len(stage1_results)} results")
+            if excluded and translation_seed:
+                translation_seed = [n for n in translation_seed
+                                    if n.node.metadata.get("doc_id") not in excluded]
 
         # Stage 2: Reranking (Bedrock Cohere Rerank — 0-1 relevance scores).
         # rerank_applied gates the cite floor/tiers downstream: they are
@@ -1775,20 +1755,8 @@ async def hybrid_query(request: QueryRequest):
             stage2_results.sort(key=lambda n: n.score, reverse=True)
             logger.info(f"Stage 2.1 (Page-1 Demotion): applied to answer mode")
 
-        # Stage 2.5: Apply metadata filters (year, program, excluded keywords)
-        # Skipped when understanding is active: the new Stage 1.6 facet point
-        # already applied these (design §4.5 — one application point).
-        if understanding is None and (request.min_year or request.max_year or
-            request.excluded_keywords or request.required_program):
-            pre_filter_count = len(stage2_results)
-            stage2_results = apply_metadata_filters(
-                stage2_results,
-                min_year=request.min_year,
-                max_year=request.max_year,
-                excluded_keywords=request.excluded_keywords,
-                required_program=request.required_program
-            )
-            logger.info(f"Stage 2.5 (Metadata Filters): {pre_filter_count} → {len(stage2_results)} results")
+        # Stage 2.5 is gone: every metadata filter (year included) is a facet
+        # applied at Stage 1.6 — one point, one implementation (design §4.5).
 
         # Apply final filtering and limits - be more inclusive for cite mode
         if request.mode == "cite":
@@ -1818,6 +1786,8 @@ async def hybrid_query(request: QueryRequest):
 
             originals_of = {p["original"]: p for p in translation_pairs.values()}
             for canon, tnode in translation_best.items():
+                if canon in excluded:
+                    continue  # facet exclusion wins over translation credit
                 pair = originals_of[canon]
                 if canon in doc_groups:
                     doc_groups[canon].node.metadata["has_english_translation"] = True
@@ -2026,6 +1996,13 @@ async def hybrid_query(request: QueryRequest):
                                 if request.return_intermediate_results else None),
                 "rerank_window_ids": (rerank_window_ids
                                       if request.return_intermediate_results else None),
+                "excluded_doc_ids": (sorted(excluded)
+                                     if request.return_intermediate_results else None),
+                # #522: which arm answered this request, and (boost arm only)
+                # the documents the boost actually rewarded.
+                "facet_mode": settings.facet_mode,
+                "boosted_doc_ids": (sorted(boosted)
+                                    if request.return_intermediate_results else None),
                 "total_ms": round((time.time() - request_start) * 1000, 1),
                 "mode_config": {
                     "dense_weight": request.dense_weight,

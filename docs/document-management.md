@@ -45,9 +45,9 @@ Per design §20 lean-core cut:
 
 ---
 
-## 3. Schema — the 11 tables
+## 3. Schema — Phase 0's 11 tables
 
-Migration history (all TypeORM raw-SQL under `src/db/migrations/`): `1781280000000` (initial 11 tables), `1781290000000` (`corpus_order` column + index), `1781300000000` (open-job unique index + FK cascade), `1781310000000` (keyword-lane tables), `1781320000000` (authors/url/date_published columns, title/summary data fixes, content-hash dedup index, drops dead `abstract`), `1781330000000` (`metadata_source` provenance), `1781340000000` (`metadata_source` key normalization).
+Phase 0 migration history (TypeORM raw-SQL under `src/db/migrations/`): `1781280000000` (initial 11 tables), `1781290000000` (`corpus_order` column + index), `1781300000000` (open-job unique index + FK cascade), `1781310000000` (keyword-lane tables), `1781320000000` (authors/url/date_published columns, title/summary data fixes, content-hash dedup index, drops dead `abstract`), `1781330000000` (`metadata_source` provenance), `1781340000000` (`metadata_source` key normalization). That is not the whole set — 27 migrations exist; run `ls src/db/migrations/` for the authoritative list. Tables added after Phase 0 are covered where they are used rather than here: keyword lane `keyword_vocab`/`keyword_corpus_stats` (§5), `document_relations` (§12), and the topic-taxonomy set `tag_aliases`/`tag_embeddings`/`reclassify_jobs` plus the `tags` extensions (`parent_tag_id`, `description`, `needs_reembed`, migration `1787160000000`) in [admin-guide.md](admin-guide.md) §2.1. `search_vocab` (migration `1787480000000`) is query-expansion support — Python-owned, retrieval workstream, not DMS metadata.
 
 ### Write ownership rule
 
@@ -59,10 +59,10 @@ Migration history (all TypeORM raw-SQL under `src/db/migrations/`): `17812800000
 
 | Table | Purpose | Key columns | Written by |
 |---|---|---|---|
-| `documents` | One row per document. System of record. | `id` (uuid PK), `external_id` (unique, legacy doc_id), `s3_key`, `title`, `language`, `languages[]`, `status`, `source_metadata` (jsonb) | App tier |
-| `document_texts` | Full extracted text per document (for query-time passage context). | `document_id` (PK, FK → documents), `full_text`, `page_boundaries` (jsonb), `char_count`, parse-cache stamps `parsed_content_hash` / `parse_backend` / `parse_model` (nullable; see the parse stage) | Python migration script |
-| `document_summaries` | Per-language summaries (long/short). | `(document_id, language, kind)` composite PK, `text`, `source` | Python migration script |
-| `document_chunks` | Retrieval units (text chunks + embeddings). One row per chunk or summary node. | `id` (uuid PK), `document_id` (FK), `legacy_chunk_id` (unique, e.g. `2021_doc_chunk_0`), `chunk_index`, `unit_type` (`text`\|`summary`), `text`, `node_metadata` (jsonb, full legacy metadata verbatim), `embedding` (vector), `embedding_model`, `dimension`, `sparse` (sparsevec — BM25 impact vectors, the live keyword lane; populated by `scripts/build_sparse_keyword.py` backfill and the worker embed stage), `corpus_order` | Python migration script |
+| `documents` | One row per document. System of record. | `id` (uuid PK), `external_id` (unique, legacy doc_id), `s3_key`, `title`, `language`, `languages[]`, `status`, `source_metadata` (jsonb) — full column-by-column inventory in §13 | App tier + ingestion worker (two writer) |
+| `document_texts` | Full extracted text per document (for query-time passage context). | `document_id` (PK, FK → documents), `full_text`, `page_boundaries` (jsonb), `char_count`, parse-cache stamps `parsed_content_hash` / `parse_backend` / `parse_model` (nullable; see the parse stage) | Worker (parse stage, `batch_parse.py`) |
+| `document_summaries` | Per-language summaries (long/short). | `(document_id, language, kind)` composite PK, `text`, `source`, `model_version` | Migration script (CSV seed) + worker (summarize stage) |
+| `document_chunks` | Retrieval units (text chunks + embeddings). One row per chunk or summary node. | `id` (uuid PK), `document_id` (FK), `legacy_chunk_id` (unique, e.g. `2021_doc_chunk_0`), `chunk_index`, `unit_type` (`text`\|`summary`), `text`, `node_metadata` (jsonb, full legacy metadata verbatim), `embedding` (vector), `embedding_model`, `dimension`, `sparse` (sparsevec — BM25 impact vectors, the live keyword lane; populated by `scripts/build_sparse_keyword.py` backfill and the worker embed stage), `corpus_order` | Worker (embed stage) + backfill scripts |
 | `tags` | Controlled vocabulary. Taxonomy v1. | `id` (uuid PK), `facet`, `value_id`, `taxonomy_version` | App tier / migration script |
 | `document_tags` | Many-to-many docs↔tags with provenance. | `(document_id, tag_id)` composite PK, `source`, `confidence`, `status` | App tier / migration script |
 | `collections` | Curatorial containers. | `id`, `name`, `slug` (unique), `language_policy` (jsonb), `embedding_model_version` | App tier / migration script |
@@ -76,6 +76,7 @@ Notable DDL details:
 - HNSW indexes on `document_chunks.embedding` — two partial indexes, one per model (`WHERE embedding_model = 'text-embedding-3-small'` and, since migration `1783454000000`, `WHERE embedding_model = 'cohere-embed-v4'`) so both models coexist through the embed cutover window; `ef_search` set to 1000 at query time for near-exact recall at this corpus size. Migration `1784815300000` retires the 3-small index, but **conditionally**: it drops only where the corpus holds zero `text-embedding-3-small` rows and otherwise no-ops with a `NOTICE`. qa completed the cohere cutover 2026-07-23 and drops it; production has NOT cut over and keeps it, since an unconditional drop there would strip the index serving its live dense lane. Re-running after the production cutover completes the retirement.
 - Index on `document_chunks.corpus_order` for efficient ordered boot load.
 - No entity maps `document_chunks` or `document_texts` — vector columns are not TypeORM-native; DDL lives in the migration only.
+- `document_chunks` declares `unit_number`, `section_path`, `caption` and `structured` (all nullable). Nothing writes them — they were speculative columns in the initial migration, always NULL. `page` and `node_metadata` carry the real per-chunk locality.
 
 ---
 
@@ -115,7 +116,7 @@ Both backends serve the same frozen `/query` contract (`QueryRequest`/`QueryResp
 
 `CATALOG_SOURCE=postgres` (app tier, the default) switches `/api/catalog` from reading the CSV to reading Postgres.
 
-**Catalog payload (issues #305/#306, 2026-07-29).** Each item keeps the legacy CSV envelope `{file_path, metadata: <json string>, summary}` for backward compatibility, and adds `meta.dms` — the first-class `documents` columns (`title`, `title_en`, `authors`, `year_published`, `date_published`, `publication_title`, `article_type`, `wri_primary_office`, `doi`, `url`, `language`, `languages`) plus the English `long`/`short` rows from `document_summaries`. **`meta.dms` is authoritative; `meta.metadata` is a frozen import artefact.** The research UI reads it through `normalizeCatalogRow` → `CatalogRow` in `src/app/utils/utils.tsx`, and `buildCatalogIndex` keys documents by `external_id` so `matchCatalogRow` matches `/query`'s `metadata.doc_id` exactly instead of guessing from filenames and titles.
+**Catalog payload (issues #305/#306, 2026-07-29).** Each item keeps the legacy CSV envelope `{file_path, metadata: <json string>, summary}` for backward compatibility, and adds `meta.dms` — 16 keys (`src/db/queries/getCatalogItems.ts`): `doc_id` (= `external_id`), the twelve first-class `documents` columns (`title`, `title_en`, `authors`, `year_published`, `date_published`, `publication_title`, `article_type`, `wri_primary_office`, `doi`, `url`, `language`, `languages`), and three summary fields — `summary_en`, `summary_native`, `short_summary_en` from `document_summaries`, with `meta.summary`/`short_summary` (CSV) as fallback. See §13.8 for which surface to read when. **`meta.dms` is authoritative; `meta.metadata` is a CSV-import artefact that ingest never maintains.** The research UI reads it through `normalizeCatalogRow` → `CatalogRow` in `src/app/utils/utils.tsx`, and `buildCatalogIndex` keys documents by `external_id` so `matchCatalogRow` matches `/query`'s `metadata.doc_id` exactly instead of guessing from filenames and titles.
 
 This matters because `document_chunks.node_metadata` — and therefore every field `/query` returns — is built from `source_metadata` at embed time (`worker/stages/embed.py`). For worker-ingested documents that jsonb is sparse or absent, which is why the UI rendered "Unknown author", blank years and blank summaries; and where it does exist it is stale (pre-#303 bilingual titles, and three English documents whose CSV `languages` says `Chinese`). Any new UI metadata field must come from `meta.dms`, never from `meta.metadata` and never from the `/query` chunk metadata. `meta.dms.url` is deliberately NOT wired into `urlFrom` — it is the publication's landing page, while the Open-document and preview-iframe consumers need the in-app `/api/pdf` route.
 
@@ -147,7 +148,7 @@ Seeded by `search-service/scripts/migrate_csv_to_postgres.py` from the legacy CS
 
 All seeded tags have `source='external'`, `status='accepted'`, `confidence=1.0`, `taxonomy_version='v1'`. Tag values are the raw CSV strings (not normalized). Deduplication is by `(facet, value_id, taxonomy_version)` unique constraint; one tag row per unique value, shared across documents.
 
-Phase 1 will add LLM-based classification and may normalize/re-seed tag values.
+**Two facets are not CSV-seeded** and are absent from the table above: `topic` is now a curated tree with aliases and descriptions (seeded from the WRI keyword file, managed in the admin UI — [admin-guide.md](admin-guide.md) §2), and `geography` (7 continents + 195 countries as a `parent_tag_id` tree, migration `1787251200000`) is classify-only. Canonical facet list and the `topic`/`geography` retrieve-then-classify split: `src/app/admin/tags/page.tsx:23` and `search-service/worker/stages/embed_tags.py` (`EMBEDDED_FACETS`). Phase 1 did ship LLM classification (`source='llm'`, §10.4); tag values are still not normalized.
 
 ---
 
@@ -155,7 +156,7 @@ Phase 1 will add LLM-based classification and may normalize/re-seed tag values.
 
 ### Language coverage
 
-The corpus contains 169 documents. Language distribution from the migration (as mapped by `LANGUAGE_MAP` in the migration script):
+At migration time (2026-06) the corpus was 169 documents — it has grown since (201 searchable on QA as of 2026-09-10, see the author-format section), so treat the counts below as a snapshot of the CSV import, not a live figure. Language distribution from the migration (as mapped by `LANGUAGE_MAP` in the migration script):
 
 | Language | Code | Count |
 |---|---|---|
@@ -246,9 +247,9 @@ queued → running → queued (next stage) → … → done | needs_review | err
 
 | Stage | What it does |
 |---|---|
-| **parse** | Dispatches on `PARSE_BACKEND` (multilingual-v3, 2026-07-22): `pypdf` (default — PDFReader/LlamaIndex text layer) or `mistral` (Mistral OCR markdown, per-page emission; parser page indices drive `page_boundaries`, fixing the zh page-attribution drift). Ratified parser for Phase C per the bake-off (`docs/plans/2026-07-22-parse-bakeoff-phase0-results.md`). Selected per-environment via worker env — qa runs `mistral` and its corpus is fully re-parsed (2026-07-23); the code default stays `pypdf` deliberately (see the parse-backend note above). Writes `document_texts` (`full_text`, `page_boundaries`). Sets document `status='processing'`. Falls back to title+summary text for CSV-imported docs with no associated file. If no text can be extracted at all, advances to `needs_review`. Also runs one structured-output LLM call that extracts `title`, `title_en`, `authors`, `doi`, `year_published`, `article_type`, `wri_primary_office`, each written under the `metadata_source` provenance guard (overwrite only when NULL/`llm`). Since issue #303 this stage owns the `title`/`title_en` pair: `title` is the native-language title **alone** and `title_en` the document's own English title when the cover carries one, else a translation — asking for a single "title" returned bilingual covers concatenated into both columns.<br><br>Author names are returned as structured family/given-name parts, transliterated to Latin script, and deterministically stored as `Family, Given` entries separated by semicolons; organization and single-name authors are preserved without an invented comma. `date_published` and `publication_title` are not parse-stage model fields. **Parse cache (issue #310 follow-up):** each write stamps `document_texts.parsed_content_hash` / `parse_backend` / `parse_model` (empty model for pypdf). On a later run, if all three match the document's current `content_hash` and the worker's current backend/model, the stage reuses the stored text and skips **both the S3 download and the OCR call**; metadata extraction and every downstream stage still run, so prompt-tuning re-ingests re-run the cheap stages only. Misses on NULL stamps (all pre-migration rows — that is what makes the migration behavior-neutral), NULL `content_hash` (CSV-era rows), changed bytes, a backend flip, or a change to the stamped `MISTRAL_OCR_MODEL` **string**. Two things the stamps deliberately do NOT track, both requiring `FORCE_REPARSE=true` (or a changed model string) to invalidate: a change to what the parse code *emits* under an unchanged backend (the 2026-07-22 per-page boundary fix is the precedent), and Mistral repointing the default `mistral-ocr-latest` alias — pin a dated model id per environment if you want that to invalidate on its own. `FORCE_REPARSE=true` bypasses the read path for a deliberate re-OCR. Making an existing corpus cache-eligible is a per-environment ops step (see `docs/runbooks/qa-push-deploy.md`), not a migration: the correct `parse_backend` value differs by environment. **Transport (2026-08-05):** the document is uploaded to Mistral file storage (`purpose='ocr'`) and referenced by a signed URL, then deleted after the call — it is NOT inlined as a base64 data URI. Base64 is 1.37x, so a 50MB PDF became a ~68MB request body, and it was never established whether the 50MB limit applies to the document or the body (i.e. whether the real raw ceiling was ~36MB). Uploading removes the question, verified against the live API, and drops peak per-parse memory by roughly two copies of the file. `scripts/batch_ocr.py` shares the same helper, so both transports submit documents identically. **Oversize shrink (issue #310 follow-up, mistral backend only):** Mistral OCR rejects files over 50MB (`MISTRAL_MAX_BYTES`). A PDF over that is passed through Ghostscript (raster images downsampled to 300 dpi — not the 150 dpi `/ebook` preset, which costs OCR legibility on small figure labels) and the **shrunk bytes are submitted to OCR only**; S3 and the app keep the original file. Ghostscript exit 0 is not trusted on its own — the output is re-read and rejected if it is empty, unreadable, or has fewer pages than the source (gs 10's repair path can silently drop pages, which would OCR clean and cache as complete). A shrunk parse stamps `parse_model` with a `+gs300` policy tag, so it is distinguishable from a full-resolution parse of the same bytes and **never hits the cache** — once the cap is raised, re-ingesting genuinely re-OCRs at full resolution rather than serving downsampled text forever. `WHERE parse_model LIKE '%+gs%'` finds every affected document. If `gs` is missing or fails outright, the stage raises with the sizes named and the job lands in the review queue. **If the shrink cannot get under the cap, the document is split on page ranges instead** (2..10 parts, each targeted at 90% of the limit), OCR'd part by part, and stitched back together with page indices rebased onto the whole document so citations keep pointing at the right page. This is lossless and exists because downsampling does nothing for a file whose size is page count rather than image resolution: the real 304-page `wri-india-nup-report.pdf` (59.2MB of already ~72dpi imagery) gave back 2.1MB at 300 dpi and 2.8MB at 150 dpi, while `/ebook` and `/screen` crashed outright; splitting it into 3 parts yields 37.2 / 19.3 / 2.7MB. Note the reachable lane: the admin upload route still rejects >50MB at the door (`MAX_FILE_BYTES`, deliberately unchanged), so today this path only fires for files dropped directly into the S3 intake prefix, which has no size cap. Raising the upload cap is a separate decision to make **after** the mechanism is proven on the 59MB `wri-india-nup-report.pdf`. |
+| **parse** | Dispatches on `PARSE_BACKEND` — `pypdf` (default — PDFReader/LlamaIndex text layer, the validation oracle) or `sonnet` (Claude Sonnet 5.5 via OpenRouter, one page per request under `worker/parsing/policy.py` policy `p2`). `PARSE_BACKEND` is a validated Literal: any other value fails at worker startup (before 2026-12 an unknown value silently fell through to pypdf). Mistral OCR — the ratified Phase C parser of 2026-07 — has been removed; its rows live on as data (see the re-use rule below). Selected per-environment via worker env. Deployment intent: production uses `sonnet` with the WRI org OpenRouter key; qa uses `pypdf` until that key exists. Writes `document_texts` (`full_text`, `page_boundaries`). Sets document `status='processing'`. Falls back to title+summary text for CSV-imported docs with no associated file. If no text can be extracted at all, advances to `needs_review`. Also runs one structured-output LLM call that extracts `title`, `title_en`, `authors`, `doi`, `year_published`, `article_type`, `wri_primary_office`, each written under the `metadata_source` provenance guard (overwrite only when NULL/`llm`). Since issue #303 this stage owns the `title`/`title_en` pair: `title` is the native-language title **alone** and `title_en` the document's own English title when the cover carries one, else a translation — asking for a single "title" returned bilingual covers concatenated into both columns.<br><br>Author names are returned as structured family/given-name parts, transliterated to Latin script, and deterministically stored as `Family, Given` entries separated by semicolons; organization and single-name authors are preserved without an invented comma. `date_published` and `publication_title` are not parse-stage model fields. **Parse cache:** each write stamps `document_texts.parsed_content_hash` / `parse_backend` / `parse_model` (pypdf leaves the model empty; sonnet stamps `parse_model='<model>+<policy>'`, e.g. `claude-sonnet-5-5+p2`). On a later run the stored text is RE-USED when `parsed_content_hash == content_hash` **and** the row came from a model parser (`mistral` or `sonnet`, whatever model/version/policy) or from the current backend — the hit KEEPS the row's original `parse_backend`/`parse_model`, so Mistral-era text stays labelled `mistral`. The hit skips the S3 download and the parse call; metadata extraction and every downstream stage still run, so prompt-tuning re-ingests re-run the cheap stages only. Misses on changed bytes, a NULL stamp (all pre-migration rows — that is what makes the migration behavior-neutral — and CSV-era rows with NULL `content_hash`), empty text, pypdf text under a model backend, or `FORCE_REPARSE=true`. Changing `parse_model`/policy in config does NOT invalidate stored text — re-parsing is deliberate: `reingest_all --ids <id>… --reparse` (clears those documents' `parsed_content_hash`) for one document or a set, `FORCE_REPARSE=true` for the worker as a whole.<br><br>**Sonnet page policy (`p2`, `worker/parsing/policy.py`):** the source PDF is split into pages and each is sent as its own one-page OpenRouter request, page-parallel with `PARSE_CONCURRENCY=8` (`parse_concurrency`). A page with no text, no XObject and a content stream ≤ 64 bytes is emitted blank rather than sent. A page that exceeds `MAX_PAGE_PDF_BYTES` (22 MB as a single-page PDF) fails the document — there is no document-size cap and no shrink/split path (the Mistral-era Ghostscript shrink and page-range split are gone; the admin upload route's `MAX_FILE_BYTES` still applies at the door). Any failed page fails the document and nothing partial is stored. HTML-table output gets one retry, then the page is kept with a warning. Every response's served model AND provider are checked exactly against config, and `check_parse_config` refuses to start the worker with a missing `OPENROUTER_API_KEY` or a `parse_model`/`parse_openrouter_model` mismatch. |
 | **language** | langdetect; supported set: `{en, es, zh, pt, id}` (Indonesian added in Phase 1). Unsupported languages fall back to `en`. Long docs vote across head/middle/late windows (2026-07-22): WRI zh/es/pt reports open with English cover pages, and a head-only sample flipped `documents.language` to `en` on re-ingest. |
-| **summarize** | Generates native-language + English long/short summaries via `WORKER_LLM_MODEL` (default `gpt-5-mini`), `source='generated'`. Skips rows that already exist (including CSV-seeded `source='external'` rows). Also a **fallback** writer of `title_en`, for documents the parse extraction never reached (CSV rows with no PDF; extraction-call failures) — it fires only when `title_en` is still blank: English docs get `= title`, non-English docs an LLM translation. Provenance-guarded via `metadata_source->>'title_en'` (overwrite only when NULL/`llm`; never `human`/`external`). Since issue #303 the parse stage owns the `title`/`title_en` pair and refreshes both together on re-ingest, so they never drift. |
+| **summarize** | Generates native-language + English long/short summaries via the worker's `worker_llm_model` (`gpt-6-luna`), `source='generated'`. Skips rows that already exist (including CSV-seeded `source='external'` rows). Also a **fallback** writer of `title_en`, for documents the parse extraction never reached (CSV rows with no PDF; extraction-call failures) — it fires only when `title_en` is still blank: English docs get `= title`, non-English docs an LLM translation. Provenance-guarded via `metadata_source->>'title_en'` (overwrite only when NULL/`llm`; never `human`/`external`). Since issue #303 the parse stage owns the `title`/`title_en` pair and refreshes both together on re-ingest, so they never drift. |
 | **classify** | LLM classification uses embedded topic candidates plus the complete v1 vocabularies for the other facets. Topic results are corrective: after a successful call the worker deduplicates at most five selections, deletes stale LLM-owned topic assignments, and refreshes selected LLM confidence/status/model fields. It never updates or deletes `source='human'` or `source='external'` rows. `status='accepted'` when confidence ≥ `TAG_CONFIDENCE_ACCEPT` (default 0.7), otherwise `suggested`. |
 | **embed** | Phase 0-identical chunking *parameters* (SimpleNodeParser 400/80 + summary node, legacy chunk id format). Dense model is model-aware since multilingual-v3 B1: `EMBEDDING_MODEL` selects `cohere-embed-v4` (Bedrock, the default and post-2026-07-22-cutover state) or `text-embedding-3-small` (OpenAI, rollback path); rows record `embedding_model`/`dimension`. Note: chunk *metadata* diverges from the Phase-0 migration in title source (worker uses `Publication Title` fallback, matching `indexing.build_nodes`; the migration used `Article Title`), authors (worker stores full, not truncated to 100), and `file_path` (worker stores the CSV `file_path`, not `s3_key`). `corpus_order` appended after the current global max (advisory lock for concurrency). Re-ingest deletes prior chunks first. Chinese text and summaries are OpenCC t2s-normalized in chunks only (`document_texts` retains original); page boundaries are recomputed on the Simplified text to avoid OpenCC length-change drift. Also writes sparse keyword vectors under the frozen corpus stats (new tokens get `df=1`); a token_id headroom guard **warns at 80% of `SPARSE_DIM`** and raises a clear error at the cap (run `build_sparse_keyword.py` or migrate the dimension). **After any BULK re-ingest, `scripts/build_sparse_keyword.py` must be re-run before any threshold derivation**: the stage assigns brand-new tokens `lucene_idf(1, n_chunks)` from the FROZEN `keyword_corpus_stats`, so a bulk run leaves both `n_chunks`/`avgdl` and the new tokens' IDF drifted from the real corpus. (Phase D 2026-07-23: stats were stale at 30,435 vs an actual 27,878 until rebuilt; vocab grew 190,070 -> 233,936.) If `keyword_corpus_stats` is missing (backfill never ran), it writes `NULL` sparse with a warning. When `SPARSE_EN_HANDLES=true`, English handle text (title_en per chunk; English long summary on the summary chunk) is appended to the sparse tokenization string only for non-EN docs — dense content and stored text are untouched (see §5). |
 | **publish** | Computes `extraction_confidence = 0.4·density + 0.3·(language supported) + 0.3·(chunks>0)` where density = `min(chars_per_page / QUALITY_MIN_CHARS_PER_PAGE, 1)` (`QUALITY_MIN_CHARS_PER_PAGE` default 200). Since issue #310 ingestion **never auto-publishes a new document**: it parks at `needs_review` regardless of score (the job additionally parks in the review state only when `< 0.7`, so extraction concerns stay distinguishable from routine pending review), and only the admin promote route flips it to `searchable`. Exception — **re-ingest of an already-promoted doc**: parse records the pre-ingest status on the job (`ingestion_jobs.prior_status`, first write per job wins), and publish restores `prior_status='searchable'` docs to `searchable` when the score passes 0.7 (so `reingest_all` doesn't unpublish the corpus); a restore fires the same best-effort `POST SEARCH_SERVICE_URL/reindex` (one retry on `409 already_running`) as the promote route, because the live doc's chunks changed. A degraded re-parse (`< 0.7`) refuses the restore and parks. Withdrawn docs are never touched. |
@@ -284,11 +285,11 @@ A review UI shipped in Phase 2; see §11 below.
 
 | Var | Default | Purpose |
 |---|---|---|
-| `WORKER_LLM_MODEL` | `gpt-5-mini` | LLM used for summarize and classify stages |
+| `WORKER_LLM_MODEL` | unset (config default `gpt-6-luna`) | LLM used for summarize and classify stages; the default lives in `search-service/app/config.py` |
 | `WORKER_POLL_SECONDS` | `10` | Seconds between intake sweeps when running in continuous mode |
 | `WORKER_MAX_ATTEMPTS` | `3` | Max stage attempts before job status → `error` |
 | `WORKER_REAP_MINUTES` | `15` | Stale-job reaper threshold: `running` jobs idle longer than this are requeued |
-| `INTAKE_S3_PREFIX` | `intake/` | S3 prefix the worker watches for new PDFs |
+| `INTAKE_S3_PREFIX` | `intake/` | S3 prefix the worker watches for new PDFs, and the upload route writes to. Deployed envs share one bucket, so each sets its own, non-overlapping value in its tfvars on both app and worker (production `intake/`, qa `qa-intake/`); a worker takes every file under its prefix |
 | `INTAKE_LOCAL_DIR` | — | Local directory for intake in dev mode (e.g. `./intake`) |
 | `DOCUMENTS_S3_BUCKET` | — | S3 bucket for both intake and document storage |
 | `DOCUMENTS_S3_PREFIX` | — | S3 prefix for stored documents |
@@ -303,7 +304,7 @@ A review UI shipped in Phase 2; see §11 below.
 | `SEARCH_SERVICE_URL` | — | Used by publish stage to trigger `/reindex` |
 | `OPENAI_API_KEY` | — | Required for summarize and embed stages |
 | `DATABASE_URL` | — | Postgres connection string |
-| `FORCE_REPARSE` | `false` | Bypass the parse cache and re-OCR every document (see the parse stage) |
+| `FORCE_REPARSE` | `false` | Bypass the parse cache and re-parse every document (see the parse stage; for one document or a set use `reingest_all --ids … --reparse`) |
 
 Every worker tick performs missing/stale topic-embedding maintenance before it
 claims reclassification jobs. With `RECLASSIFY_POLL_FIRST=true`, it then claims
@@ -312,58 +313,39 @@ embedding sweep is logged and isolated from ingestion, while a topic-only job
 with no usable candidate embeddings fails for retry instead of being marked
 done. `FOR UPDATE SKIP LOCKED` remains the arbiter across threads and replicas.
 
-### 10.6b Bulk OCR via the Batch API (`scripts/batch_ocr.py`)
+### 10.6b One-time batch re-parse (`scripts/batch_parse.py`)
 
-Gated ops script, 50% cheaper than per-document OCR ($2 vs $4 per 1k pages).
-**Not for prompt-tuning re-ingests** — with the parse cache those already make
-zero OCR calls. It pays off for a bulk NEW-corpus import, or a re-OCR campaign
-after an OCR-model upgrade.
+Gated ops script that rebuilds an environment's existing documents through the
+Anthropic Message Batches API (half the per-token price of the worker's
+OpenRouter path). **Not for prompt-tuning re-ingests** — with the parse cache
+those already make zero parser calls. It pays off for a one-time corpus
+re-parse after a parser change.
 
-It selects documents that would MISS the parse cache (the same predicate
-`_cached_parse` uses), uploads each PDF for a signed URL, submits one batch job
-against `endpoint=/v1/ocr`, polls it, then writes `document_texts` **with the
-cache stamps** and enqueues each document — so the follow-up pipeline pass runs
-language→summarize→classify→embed→publish against a guaranteed cache hit and
-never pays for OCR twice. Batch entries reference signed URLs rather than
-inlining base64 (verified against the live API 2026-08-05): a 50MB PDF inlined
-would be a ~67MB JSONL line, where the reference is ~500 bytes.
+It runs the same parse policy as the worker (`worker/parsing/policy.py`,
+`pages.py`): same model, prompt, budget, effort, page split, blank rule and
+validation. It writes `document_texts` stamped exactly as the worker stamps
+them — `parse_backend='sonnet'`, `parse_model='<model>+<p2>'`,
+`parsed_content_hash=<content_hash>` — and enqueues each document, so the
+follow-up pipeline pass runs language→summarize→classify→embed→publish against
+a guaranteed cache hit and never pays for a parser call twice.
 
-**Dry run is the default** — it prints the selected documents and the exact
-JSONL/job payload, performing no uploads, no job, and no writes. `--execute`
-opts in to spending money. Documents over the 50MB OCR limit are skipped and
-left to the worker's Ghostscript shrink path, since a shrunk row is stamped
-`+gs300` and would be re-OCR'd by the follow-up pass anyway.
+Steps (resumable; state lives in a work directory outside the repo):
+**plan** (select, download, split, estimate — read-only) → **submit** (send
+every pending page; spends money) → **fetch** (wait for batches, store raw
+results) → **retry** (resubmit errored/expired/failed pages) → **assemble**
+(per-document text; list incomplete docs) → **load** (write texts + enqueue
+re-ingest). `load` is a dry run unless `--apply`, and writes in groups of 20 by
+default, waiting for each group's jobs to finish before the next. Every
+DB-touching step refuses to run if the policy fingerprint changed since
+`plan` — a run never mixes two policies.
 
-**It refuses to run in two environments**, because in both the spend would be
-wasted and a dry run would not reveal it (it would just list the whole corpus,
-which reads like confirmation that they all need OCR):
-
-- `PARSE_BACKEND != mistral` — the script stamps rows `mistral`, so under pypdf
-  (the code default, and production's setting) every document looks like a cache
-  miss and the follow-up pypdf parse would overwrite the OCR text just paid for.
-- `FORCE_REPARSE=true` — the enqueued pass would bypass the cache and re-OCR
-  everything synchronously at full price. Unset it, run the script, re-set it.
-
-**Recovery.** The job id is logged at submission and the poll timeout repeats it.
-If a run is interrupted after submission the work is already paid for — collect
-it with `--resume-job <id> --execute`, which rebuilds the document map from the
-database (`custom_id` is `external_id`) and writes the results. Partial results
-from a `TIMEOUT_EXCEEDED` or `FAILED` job are collected too, rather than
-discarded. The write-back commits per document, so a late failure keeps
-everything already stored. Each write is guarded on the document's current
-`content_hash`: a version replaced at intake mid-job is left alone rather than
-overwritten with OCR of the superseded bytes. Uploaded copies are deleted from
-Mistral storage when the job finishes, on every path.
-
-```bash
-cd search-service && ./venv/bin/python -m scripts.batch_ocr            # dry run
-cd search-service && ./venv/bin/python -m scripts.batch_ocr --execute
-cd search-service && ./venv/bin/python -m scripts.batch_ocr --resume-job <id> --execute
-```
+The Anthropic SDK reads `ANTHROPIC_API_KEY` (or an `ant auth login` profile) —
+never the worker's `OPENROUTER_API_KEY`. Never put the key in a file, a command
+line, or this repository. See the script's docstring for the exact commands.
 
 ### 10.7 Taxonomy human-gate note
 
-Taxonomy v1 is the raw 18 CSV values seeded in Phase 0. A domain owner should curate facets and values before auto-tags are fully trusted in production. Until that curation happens, the `TAG_CONFIDENCE_ACCEPT=0.7` threshold governs which LLM tags are `accepted` vs `suggested`. `suggested` tags are stored but excluded from the default retrieval tag filter.
+Taxonomy v1 started as the raw 18 CSV values seeded in Phase 0 (the `topic` facet is now a managed tree — [admin-guide.md](admin-guide.md) §2, and `geography` sits alongside it). A domain owner should curate facets and values before auto-tags are fully trusted in production. Until that curation happens, the `TAG_CONFIDENCE_ACCEPT=0.7` threshold governs which LLM tags are `accepted` vs `suggested`. `suggested` tags are stored but excluded from the default retrieval tag filter.
 
 ### 10.8 Deploy
 
@@ -586,6 +568,205 @@ Worker (Python) inserts `source='system', status='suggested'` rows only. App tie
 (Node) owns confirm/reject/flip/unlink/manual-create and the review UI. Same
 two-writer precedence as `document_tags`; the worker never touches human-reviewed
 rows.
+
+## 13. Metadata inventory
+
+Every metadata field the DMS collects, where it comes from, and who may write it.
+The rest of this doc explains *behaviour*; this is the lookup table. Sources of
+truth, in order: `src/db/migrations/` (DDL), `src/db/entities/Document.entity.ts`
+(columns), `src/lib/metadataProvenance.ts` (provenance keys),
+`search-service/worker/stages/*` (what ingest writes).
+
+### 13.1 `documents` — the system of record
+
+**Bibliographic fields** (the twelve in catalog `meta.dms`, §13.8):
+
+| Column | Written by | Provenance guard | Admin-editable |
+|---|---|---|---|
+| `title` | parse (LLM); CSV import; admin. S3 intake seeds the filename stem until parse overwrites it | yes | yes |
+| `title_en` | parse (LLM, same call as `title`); summarize (fallback only, when still blank); CSV import; admin | yes | yes |
+| `authors` | parse (LLM, `Family, Given` semicolon-delimited, Latin-script); CSV import (tidied — see *Author name format* below); admin | yes | yes |
+| `doi` | parse (DOI regex over the text wins over the LLM); CSV import; admin | yes | yes |
+| `year_published` | parse (LLM); CSV import; admin | yes | yes |
+| `article_type` | parse (LLM); CSV import; admin | yes | yes |
+| `wri_primary_office` | parse (LLM, confined to the `office` tag facet — see §13.7); CSV import; admin. The facet is also the editor's option list | yes | yes |
+| `publication_title` | CSV import; admin. **Never extracted from the PDF** | n/a (no LLM writer) | yes |
+| `url` | CSV import; admin. **Never extracted from the PDF** | n/a | yes |
+| `date_published` | CSV import; admin. **Never extracted from the PDF** | n/a | yes |
+| `language` | language stage (langdetect, head/middle/late voting); CSV import; admin | **no** — the stage overwrites unconditionally (see §13.10) | yes |
+| `languages` (text[]) | language stage (merges detected into the existing set, never shrinks); CSV import | **no** | no |
+
+**Operational fields:**
+
+| Column | Written by | Notes |
+|---|---|---|
+| `id` | DB default (`uuid_generate_v4`) | uuid PK |
+| `external_id` | S3 intake (filename stem); CSV import (`external_id` column, else derived from `file_path`) | unique; this is the legacy `doc_id` and `/query`'s `metadata.doc_id` |
+| `s3_key` | S3 intake (`DOCUMENTS_S3_PREFIX` + filename); CSV import | not the CSV `file_path` — that lives in `source_metadata` |
+| `content_hash` | S3 intake only (SHA-256 of the bytes); CSV-imported rows keep it NULL | unique partial index; drives intake dedup and the parse cache (a NULL hash is always a cache miss) |
+| `status` | `draft` (intake) → `processing` (parse) → `needs_review` (publish) → `searchable` (admin promote, or publish restore for a re-ingested previously-searchable doc); `withdrawn` (admin only, never overwritten by the worker) | §10.5 |
+| `extraction_confidence` | publish stage only: `0.4·density + 0.3·(language supported) + 0.3·(chunks>0)` | numeric 0–1 |
+| `source_metadata` | CSV import only; never written by the worker | §13.3 |
+| `metadata_source` | import (`external`), admin (`human`), parse/summarize (`llm`) | §13.2 |
+| `created_at`, `updated_at` | DB | every worker stage that updates `documents` sets `updated_at = now()` explicitly |
+
+### 13.2 `documents.metadata_source` — provenance
+
+A jsonb map `{ <snake_case column>: 'human' | 'external' | 'llm' }`. A missing key
+means "no recorded provenance" and is treated as overwritable. Canonical key set
+(`src/lib/metadataProvenance.ts`, `PROVENANCE_KEY`):
+
+`title`, `title_en`, `doi`, `language`, `languages`, `year_published`,
+`publication_title`, `article_type`, `wri_primary_office`, `authors`, `url`,
+`date_published`.
+
+One key rides the same map without being a column: **`authors_format`** — set to
+`'unverified'` by CSV import when an author name had no comma, cleared by a human
+authors edit (see the author-format appendix). Node writers must key through
+`PROVENANCE_KEY`; the Python worker writes snake_case column names directly.
+
+| Value | Meaning | Overwritten by the worker? |
+|---|---|---|
+| absent | Nothing recorded — CSV-era rows, or a field never written | **yes** |
+| `external` | Imported from CSV | no; a later CSV import may change it |
+| `llm` | AI-extracted | **yes** — re-ingest is self-correcting |
+| `human` | Edited in the admin UI | never |
+
+The guard is implemented in exactly two places: the parse stage's
+`WHERE metadata_source->>'<field>' IS NULL OR = 'llm'` on each of its seven
+extracted fields (plus the pypdf-embedded-metadata fallback for `title`/
+`authors`), and the summarize stage's `title_en` fallback. Every overwrite that
+changes a value also writes an `audit_log` row with a real before/after.
+
+### 13.3 `documents.source_metadata` — the frozen import artefact
+
+Shape: `{ file_path, summary, metadata: { …raw CSV keys… } }`, written by
+`POST /api/import-documents` and never by the worker. The flat-CSV path rewrites
+it on every import (that format is overwrite-mode); the legacy JSON-blob path
+only fills it when it is still NULL. Either way it is never refreshed from the
+PDF.
+
+CSV key → column, for the legacy JSON-blob import (`mapRowToDocument`):
+
+| CSV key | Column |
+|---|---|
+| `Publication Title` | `title` (preferred) and `publication_title` |
+| `Article Title` | `title` (fallback when `Publication Title` is junk) |
+| `All authors` | `authors` |
+| `DOI` | `doi` |
+| `YEAR published` | `year_published` |
+| `article_type` | `article_type` |
+| `wri_primary_office` | `wri_primary_office` (and the `office` facet) |
+| `URL` | `url` |
+| `Date published` | `date_published` (`MM/DD/YYYY`) |
+| `languages` | `language` + `languages` via `LANGUAGE_MAP` |
+| `summary` / `short_summary` | `document_summaries` seed rows |
+| `wri_programs`, `Sub-tag` | `program` / `topic` tag facets (§6) |
+
+The flat-CSV path accepts the snake_case column names directly, with the five
+legacy human names above (`Article Title`, `Publication Title`, `All authors`,
+`YEAR published`, `Date published`) as aliases; it also round-trips a synthesized
+`metadata` map so `source_metadata` always has the same shape.
+
+**Treat it as read-only history.** It is stale wherever the worker has since
+extracted better values, and absent for every worker-ingested document (S3 intake
+writes no `source_metadata` at all). Its only live consumers are the catalog's
+back-compat `meta.metadata` string and `worker/stages/embed.py`, which reads it to
+build chunk metadata (§13.6) — which is why `/query` metadata stays stale for
+worker-ingested docs. New UI fields read `meta.dms`.
+
+### 13.4 `document_summaries` — summary metadata
+
+| Column | Values |
+|---|---|
+| `document_id`, `language`, `kind` | composite PK; `language` is a code (`en`, `zh`, `es`, `pt`, `id`), `kind` ∈ `long` \| `short` |
+| `text` | the summary |
+| `source` | `generated` (worker summarize), `external` (CSV seed), `human` (admin edit — protected from the worker) |
+| `model_version` | `worker_llm_model` at generation time (NULL for CSV-seeded rows) |
+
+No TypeORM entity — the app reads it in raw SQL (`getCatalogItems.ts`,
+`documentsAdmin.ts`); the worker is the only writer of `generated` rows.
+
+### 13.5 `document_texts` — parse artefacts
+
+| Column | Written by |
+|---|---|
+| `full_text`, `page_boundaries` (jsonb array), `char_count` | parse stage / `batch_parse.py` |
+| `parsed_content_hash`, `parse_backend`, `parse_model` | parse stage — the cache stamps; sonnet rows carry the policy suffix (`parse_model='<model>+<policy>'`, e.g. `claude-sonnet-5-5+p2`; see the parse row in §10.4) |
+
+### 13.6 `document_chunks.node_metadata` — what `/query` returns
+
+Built at embed time from `source_metadata`, not from the `documents` columns. Per
+text chunk: `doc_id`, `title`, `authors` (full), `year`, `subtag`,
+`program_series`, `url`, `file_path`, `chunk_id`, `chunk_index`, `total_chunks`,
+`page`, `chunk_start_pos`, `prev_chunk_id`, `next_chunk_id`. The summary node has
+the same keys plus `is_summary_node: true`, `chunk_index: -1`, `page: 1`.
+
+Consequences worth remembering: `title` prefers `Publication Title` over the
+`title` column, `url` falls back through `Source URL`/`URL`/`Attribution URL`, and
+for a worker-ingested document (no `source_metadata`) `authors`, `year`, `url` and
+`subtag` come back **empty**. Keep this strict column list when adding a field.
+
+### 13.7 Tags — facet metadata on a document
+
+`document_tags`: `(document_id, tag_id)` PK, `source` ∈ `human` \| `external` \|
+`llm`, `status` ∈ `accepted` \| `suggested` \| `rejected`, `confidence` (numeric,
+LLM rows), `model_version`, `created_at`. `tags`: `facet`, `value_id`,
+`taxonomy_version`, plus `parent_tag_id`/`description`/`needs_reembed` (topic
+taxonomy, admin-guide §2.1). Facets: `program`, `office`, `topic`, `doc_type`,
+`geography`.
+
+The worker writes `source='llm'` rows only and never touches `human`/`external`
+rows; accepting or rejecting a suggestion flips `source` to `human` (§11.6).
+
+The `office` and `program` facets duplicate `documents.wri_primary_office` (and
+`source_metadata.metadata.wri_programs`) as tag rows — that duplication is
+intentional history, not a second source of truth: the column is authoritative
+for what a document's office IS. The `office` facet additionally IS the option
+vocabulary: the document editor's "WRI primary office" dropdown offers
+`SELECT DISTINCT wri_primary_office` UNION the office tags, so an admin adds an
+office at **/admin/tags → Office → New tag** and it is selectable before any
+document carries it. The parse stage is confined to that vocabulary
+(`_canonical_office` in `search-service/worker/stages/parse.py`): a variant
+spelling is folded onto the tag's spelling, and an office the facet does not
+contain is written as NULL rather than becoming a new dropdown option
+(migration `1795105785000` is the cost of not having had that guard).
+
+### 13.8 Which surface to read
+
+| Surface | Contents | Use it when |
+|---|---|---|
+| catalog `meta.dms` | 16 keys, §5 | any research-UI field — this is the authoritative one |
+| `documents` (admin detail) | all 22 columns | admin/ops work, exports |
+| `/query` result `metadata` | `node_metadata`, §13.6 | citation rendering only — never for catalog fields |
+| catalog `meta.metadata` | raw `source_metadata.metadata` JSON string | back-compat only |
+
+### 13.9 Not collected
+
+Fields that look like they should be here and are not: `abstract` (dropped in
+migration `1781320000000`; live summaries are `document_summaries`), any
+page/section structure beyond `page` (`unit_number`, `section_path`, `caption`,
+`structured` are declared but never written), keywords/`wri_programs` beyond the
+`program` facet, and author affiliation or ORCID. `document_attributes` — the
+generic typed-attribute table that would hold them — stays deferred (design §20).
+
+### 13.10 Known gaps in the metadata pipeline
+
+Four asymmetries, stated so they don't read as bugs later:
+
+1. **`language` is not provenance-guarded.** The language stage overwrites it on
+every ingest; a `human` stamp on `language` is ignored there and is read only by
+`worker/relate.py` when choosing translation direction. An admin language fix does
+not survive a re-ingest.
+2. **No PDF extractor for `publication_title`, `date_published`, `url`.** A
+document ingested from a PDF alone (S3 intake) has all three NULL until a CSV
+import or a human fills them in.
+3. **`authors` is Latin-only by construction** — the extraction call transliterates
+and the native-script spelling is not retained.
+4. **`node_metadata` is built from `source_metadata`, not from the columns**, so
+`/query` metadata never benefits from a worker extraction (§13.6).
+
+---
 
 ## Author name format (issue #411)
 

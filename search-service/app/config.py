@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -88,13 +89,13 @@ class Settings(BaseSettings):
     # useless to the sparse lane (CJK tokenizes as whole clauses).
     query_translation_enabled: bool = False
     query_translation_languages: str = "es,pt,zh"   # corpus languages, comma-separated
-    # This default model+timeout PAIR is known-unusable: gpt-5-mini measured
-    # >3s for a one-line translation (findings §5 Operational), so at 3.0s
-    # every first-hit translation times out and degrades to the untranslated
-    # query. Kept as the failure-soft reference config; a real enablement
-    # needs a faster model or a precomputed dictionary.
+    # Measured 2026-11-27 (real _ANSWER_SYSTEM, es/pt/zh): gpt-5-mini spent
+    # 1664-1792 reasoning tokens and took 18.9s median, so every first-hit
+    # translation timed out at 3.0s; gpt-6-luna at reasoning_effort='none'
+    # took 1.98s median with zero reasoning tokens. The effort field is set at
+    # the call site (query_translate.py) — without it luna reasons by default.
     # Priced in app/usage_meter.py — update its table when changing this.
-    query_translation_model: str = "gpt-5-mini"
+    query_translation_model: str = "gpt-6-luna"
     query_translation_timeout_s: float = 3.0
 
     # Query understanding (design 2026-08-19). Dark by default: flag-off is
@@ -114,6 +115,14 @@ class Settings(BaseSettings):
     # misspellings of rare-but-real corpus terms stop getting suggestions.
     spell_suggest_min_df: int = 2
     topic_sense_top_k: int = 3
+    # 0.30 is a QUERY→tag floor, derived 2026-11-26 over qa's 756 topic tags
+    # with the lane's own search_query embed call: 22 of 24 off-topic /
+    # corpus-scoped-no-topic sentences clear ZERO tags, while 32 of 43 on-topic
+    # eval queries clear it (top-1 median 0.352, 9 clear zero). Do NOT re-derive
+    # this from tag→tag cosine: tag labels sit at mean 0.414 to each other
+    # against a ~0.12 query→tag ambient, which makes 0.30 look like dead code
+    # (#513). Lowering it admits off-topic ("weather" 0.294); raising it drops
+    # legitimate on-topic queries.
     topic_sense_min_cosine: float = 0.30
     # P2/P2.5 multi-lane fusion (design 2026-08-19 §4.3). Dark by default;
     # active only when query_understanding_enabled is ALSO on (lanes_active()).
@@ -137,15 +146,18 @@ class Settings(BaseSettings):
     # One strict json_schema OpenAI call per query, lru_cached, short
     # timeout, one attempt (no retry loop in the request path, design §5).
     # Model is a small fast current-gen model via the existing OpenAI path
-    # (design decision #5 — NOT Bedrock/Haiku). gpt-5.4-mini: OpenAI's fast
-    # mini (2x faster than gpt-5-mini), clean variants, valid structured JSON.
+    # (design decision #5 — NOT Bedrock/Haiku). gpt-6-luna is the volume tier
+    # of the GPT-6 class. Measured 2026-11-27 on this prompt: luna at
+    # reasoning_effort='none' medians 0.91-1.09s against gpt-5.4-mini's 1.27s,
+    # no reasoning tokens (one 6.9s tail sample in 6, which the 4.0s timeout
+    # degrades softly). Without the effort field luna reasons by default and
+    # takes 5.0-6.4s, and temperature=0 is rejected outright.
     # LLM facets are suggest-only (slice 1) so facet noise is invisible;
-    # variants (the retrieval win) are clean. Measured ~0.8-1.0s vs
-    # gpt-5.6-luna ~2-3s. Swap is an env/code change, not a contract change.
-    # Flag-off is byte-identical to the deterministic-only tier.
+    # variants (the retrieval win) are clean. Swap is an env/code change, not
+    # a contract change. Flag-off is byte-identical to the deterministic tier.
     query_understanding_llm_enabled: bool = False
     # Priced in app/usage_meter.py — update its table when changing this.
-    query_understanding_llm_model: str = "gpt-5.4-mini"
+    query_understanding_llm_model: str = "gpt-6-luna"
     query_understanding_llm_timeout_s: float = 4.0
 
     # Slice 5a (design §4.3 + user direction 2026-08-25): per-mode
@@ -166,11 +178,22 @@ class Settings(BaseSettings):
     cite_expansion_lane_weight: float = 0.5
     answer_expansion_lane_weight: float = 1.0
 
+    # #522: how a positive constraint facet applies — "filter" (drop the
+    # mismatches; every environment's behaviour) or "boost" (keep everything,
+    # add one RRF vote at rank 1 — `facet_boost_weight / (60 + 1)` — to the
+    # verified matches). Boost exists to measure shaping vs filtering; a value
+    # that is neither fails at startup rather than running the filter arm and
+    # being recorded as the boost arm.
+    facet_mode: Literal["filter", "boost"] = "filter"
+    facet_boost_weight: float = 1.0
+
     # Phase 1 ingestion worker
     worker_poll_seconds: int = 10
     worker_max_attempts: int = 3
     worker_reap_minutes: int = 15              # requeue 'running' jobs idle longer than this
-    worker_llm_model: str = "gpt-5.6-luna"   # summaries + tagging; override in env
+    # GPT-6 volume tier, at reasoning_effort='none' (worker/llm.py): summaries
+    # and tagging are batch work where reasoning tokens buy nothing.
+    worker_llm_model: str = "gpt-6-luna"
     intake_s3_prefix: str = "intake/"          # watched S3 prefix (bulk drop)
     intake_local_dir: str = ""                 # local-dev alternative to S3 intake
     documents_s3_bucket: str = ""              # reuse the existing env var name
@@ -190,21 +213,33 @@ class Settings(BaseSettings):
     # while the 3-small rows/index still exist.
     embedding_model: str = "cohere-embed-v4"
 
-    # PDF parse backend (bake-off 2026-07-22, spec §7 amendment):
-    # "pypdf" (legacy text-layer extraction, current default until the
-    # Phase 1 retrieval gate passes) | "mistral" (Mistral OCR markdown,
-    # per-page emission — parser page indices fix the R4 zh page-boundary
-    # bug). pypdf remains the validation oracle either way.
-    parse_backend: str = "pypdf"
-    # SecretStr (see OPENAI_API_KEY above). Unwrap via _mistral_auth_header()
-    # in worker/stages/parse.py — a bare f-string would interpolate the mask.
-    mistral_api_key: SecretStr = SecretStr("")
-    mistral_ocr_model: str = "mistral-ocr-latest"
-    # Parse cache escape hatch (issue #310 follow-up). The parse stage reuses a
-    # stored document_texts row when its cache stamps match the document's
-    # content_hash and the current backend/model, skipping the download + OCR
-    # call. FORCE_REPARSE=true bypasses the read path for a deliberate re-OCR
-    # (e.g. after an OCR quality regression on an unchanged model id).
+    # PDF parse backend. "pypdf" = the PDF's text layer (code default: needs
+    # no key; stays the validation oracle). "sonnet" = Claude Sonnet 5.5
+    # transcribing one page per request under worker/parsing/policy.py.
+    # Selected per environment through the worker's env. Any other value fails
+    # at startup: before 2026-12 an unknown value silently fell through to
+    # pypdf. Existing rows stamped 'mistral' stay valid as data (see
+    # worker/stages/parse.py REUSABLE_BACKENDS).
+    parse_backend: Literal["pypdf", "sonnet"] = "pypdf"
+    # The parser model's canonical (Anthropic API) id, stamped on new rows as
+    # "<parse_model>+<POLICY_VERSION>". Changing it does NOT re-parse stored
+    # text: re-parsing is deliberate (reingest_all --reparse, FORCE_REPARSE).
+    parse_model: str = "claude-sonnet-5-5"
+    # The same model's OpenRouter route. tests/test_model_pins.py asserts it
+    # names parse_model; the worker refuses a response served by anything else.
+    parse_openrouter_model: str = "anthropic/claude-sonnet-5.5"
+    # SecretStr (see OPENAI_API_KEY above). Unwrap only in
+    # worker/parsing/openrouter.py:_auth_header.
+    openrouter_api_key: SecretStr = SecretStr("")
+    # Pages in flight per document. Measured 7.2 s/page (research §7.2), so 8
+    # keeps a 300-page document near 5 minutes, inside WORKER_REAP_MINUTES (15).
+    parse_concurrency: int = 8
+    parse_page_timeout_s: float = 300.0
+    # Attempts per page before the document fails (retryable HTTP, truncation,
+    # empty output on a page with text). A non-retryable error stops at once.
+    parse_page_attempts: int = 3
+    # Worker-wide escape hatch: bypass the parse cache for every job. For one
+    # document, use `reingest_all --ids <id> --reparse` instead.
     force_reparse: bool = False
 
     # Bedrock placement for embed-v4 (spec v3 §5): infra is us-east-2 but
