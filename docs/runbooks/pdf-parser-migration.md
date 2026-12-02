@@ -372,6 +372,14 @@ Batch manifest -> job IDs -> outcomes / attempts / spend:
   45 batches, 32,426 requests including retries, every batch id recorded in
   ~/askwri-parse-rebuild-2026-12/batches.json; reconciled against the API (no untracked
   batches, so nothing was submitted twice). Billed ~$280 (estimate $352, cap $440).
+Text-fidelity outcome (276 searchable documents, old Mistral text vs new Sonnet text, each
+  scored against its own PDF text layer): mean numbers kept 88.0% -> 96.5%, median per-document
+  change +5.5 pt, 242 improved / 10 unchanged / 24 worse. The 24 regressions are not a
+  concern: 21 still keep >=95% of numbers and the worst is -3.0 pt (0.984 -> 0.954); only one
+  sits below 0.85 absolute (2020_dockless-bike-sharing_00124 at 0.175 vs Mistral 0.201, an
+  image-only PDF that both parsers fail). The other low-retention documents
+  (41 n4b_full_text_lowrez 0.306, impactar 0.429) are equally bad under Mistral, ie the
+  PDF's text layer, not the parser. Do not re-open these as parser regressions.
 Per-document cache-hit/miss and parser-stamp verification:
   qa: 612 documents re-ingested; CloudWatch shows 612 "parse cache hit (sonnet), re-using
   stored text" and zero "sonnet parse" lines. Stamps: document_texts.parse_backend='sonnet',
