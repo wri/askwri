@@ -346,13 +346,14 @@ Embedding model, chunking, lexical flag, fusion/reranking (frozen):
   cohere-embed-v4, unchanged chunking code, KEYWORD_BACKEND=sparse, SPARSE_EN_HANDLES=true,
   no fusion or reranking change.
 Original source manifest location / hash / docs / total pages:
-  ~/askwri-parse-rebuild-2026-12/manifest.json, policy fingerprint 3c6bf9359a57d298,
-  615 documents, 30,627 pages (30,606 sent after 21 blank pages), 4 documents skipped
-  (pages over the 22 MB request limit).
+  ~/askwri-parse-rebuild-2026-12/manifest.json, policy fingerprint 3c6bf9359a57d298.
+  619 live documents (non-withdrawn, with content_hash + s3_key) -> 4 skipped for pages over
+  the 22 MB request limit -> 615 documents in the manifest, 30,627 pages (30,606 sent after
+  21 blank-page skips) -> 3 incomplete -> **612 documents loaded**.
 Included statuses / exclusions and reasons:
-  all non-withdrawn documents with content_hash + s3_key; deduplicated by content_hash.
-  Excluded: 4 oversized-page documents (kept Mistral text), 3 documents that could not be
-  completed (page-level failure, below).
+  all non-withdrawn documents with content_hash + s3_key, deduplicated by content_hash.
+  Excluded by the plan: the 4 oversized-page documents (kept their Mistral text). Excluded
+  after the batch: the 3 incomplete documents named below (page-level failure).
 Canary PDFs / verified languages / pages / observations:
   4 documents (en/es/pt/zh), 16 pages, $0.18. All assembled, page boundaries correct, no
   HTML tables, no refusals. One zh chart page round-tripped its table but not its chart's
@@ -382,9 +383,11 @@ Search reload and lane-health evidence:
   search service redeployed onto the new corpus; /api/catalog served 278-279 documents; eval
   runs report keyword=sparse retrieval=postgres.
 Fixed queries / judgments / retrieval and citation results:
-  evalsets answer_02 / cite_01 / cite_02 / facet-office-probe; qa Mistral baseline kept at
-  evaluation/baselines/2026-12-02-qa-mistral-prod-clone. Document-grain retrieval flat within
-  run-to-run noise (two identical-corpus runs differed by ~1.2 pt MAP).
+  evalsets answer_02 / cite_01 / cite_02 / facet-office-probe; both arms committed
+  (evaluation/baselines/2026-12-02-qa-mistral-prod-clone, ...-qa-sonnet-corpus).
+  Document-grain retrieval is flat to slightly worse, and the cite_02 (-2.7 pt MAP) and
+  facet-office-probe (-20 pt, n=2) deltas are unexplained rather than noise: no per-evalset
+  reproducibility estimate exists for those two sets. No ranking gain is claimed.
 Estimated versus billed costs / retries / unresolved items:
   ~$280 billed vs $352 estimate. Unresolved: 3 incomplete documents
   (173A worldresources1986_bw p263, 2017_en-performance-tracking-chinas-climate-actions_000
