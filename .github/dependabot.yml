@@ -14,6 +14,7 @@ updates:
     versioning-strategy: 'increase-if-necessary'
     groups:
       minor-and-patch:
+        patterns: ['*']
         update-types: ['minor', 'patch']
     ignore:
       - dependency-name: '*'
