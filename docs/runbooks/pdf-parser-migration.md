@@ -322,3 +322,80 @@ Rollback commands, baseline identity and result if used:
 - [Scoped enqueue tool](../../search-service/scripts/reingest_all.py), [sparse rebuild](../../search-service/scripts/build_sparse_keyword.py), [Docker image contents](../../search-service/Dockerfile).
 - [Database access helper](../../scripts/with-remote-env.sh), [production release](production-release.md), [document management](../document-management.md).
 - [Private parser evaluation](https://wri-parser-evaluation-lab.bouncychess17.chatgpt.site): measured extraction evidence, not an implemented migration or retrieval benchmark.
+
+## 15. Migration record — Sonnet 5.5, 2026-12-01/02
+
+Filled from the template in §12. Spend figures are measured, not estimated.
+
+```text
+Migration ID / operator / UTC start and finish:
+  sonnet-5-5-2026-12; operator = repo owner; 2026-12-01 ~09:00Z -> 2026-12-02 (load on qa
+  07:00-12:00Z, production release 12:55Z, production load from 13:10Z).
+Environment and database identity:
+  askwri-db1 (single instance, both DBs). qa first, then production. Config comes from each
+  environment's INGESTION_WORKER_ENV GitHub secret (repo-level = qa, env-scoped = production).
+Source commit / running image digests / task definitions:
+  code: #544 merge bec4e5e (qa), release merge 0e98164 (production).
+  images: qa worker task def:170 / production worker :10, search-service :23, app :23, all
+  tagged 0e98164 after the release.
+Old parser backend/model/policy -> new backend/model/policy:
+  mistral (mistral-ocr-latest, plus 5 rows at +gs300) -> sonnet (claude-sonnet-5-5, policy p2).
+  Interim: PARSE_BACKEND=pypdf on both environments until a WRI OpenRouter org key exists
+  (no new parser spend; the load is all cache hits).
+Embedding model, chunking, lexical flag, fusion/reranking (frozen):
+  cohere-embed-v4, unchanged chunking code, KEYWORD_BACKEND=sparse, SPARSE_EN_HANDLES=true,
+  no fusion or reranking change.
+Original source manifest location / hash / docs / total pages:
+  ~/askwri-parse-rebuild-2026-12/manifest.json, policy fingerprint 3c6bf9359a57d298,
+  615 documents, 30,627 pages (30,606 sent after 21 blank pages), 4 documents skipped
+  (pages over the 22 MB request limit).
+Included statuses / exclusions and reasons:
+  all non-withdrawn documents with content_hash + s3_key; deduplicated by content_hash.
+  Excluded: 4 oversized-page documents (kept Mistral text), 3 documents that could not be
+  completed (page-level failure, below).
+Canary PDFs / verified languages / pages / observations:
+  4 documents (en/es/pt/zh), 16 pages, $0.18. All assembled, page boundaries correct, no
+  HTML tables, no refusals. One zh chart page round-tripped its table but not its chart's
+  rounded tick labels; Mistral's text had neither.
+Reference annotations / reviewer / measured versus unavailable metrics:
+  policy gate (docs/research/2026-12-01-sonnet-policy-gate.md): reference 8 pages 96/96
+  cells and 0/5600 prose edits on both transports, hard-27 99.8% numbers kept, ordinary-98
+  99.9%; transport parity all four bars. Chunk-grain retrieval is unavailable across a
+  re-parse (fixture chunk ids are positional) - see qa acceptance note.
+Backup/restore point / rehearsal / recovery owner and time:
+  RDS snapshot pre-sonnet-load-2026-12-02 (available before the production release) plus the
+  7-day PITR window. Rehearsed end-to-end on qa first, which is the copy source.
+Batch manifest -> job IDs -> outcomes / attempts / spend:
+  45 batches, 32,426 requests including retries, every batch id recorded in
+  ~/askwri-parse-rebuild-2026-12/batches.json; reconciled against the API (no untracked
+  batches, so nothing was submitted twice). Billed ~$280 (estimate $352, cap $440).
+Per-document cache-hit/miss and parser-stamp verification:
+  qa: 612 documents re-ingested; CloudWatch shows 612 "parse cache hit (sonnet), re-using
+  stored text" and zero "sonnet parse" lines. Stamps: document_texts.parse_backend='sonnet',
+  parse_model='claude-sonnet-5-5+p2', parsed_content_hash = documents.content_hash.
+Protected metadata/tag/summary/collection reconciliation:
+  document_tags with source in ('human','external'): 646 external + 21 human on production
+  and qa, identical before and after.
+Sparse rebuild log / counts / settings:
+  build_sparse_keyword, 98,093 vectors, 49,509 searchable chunks, vocab 633,150, avgdl 184.4.
+Search reload and lane-health evidence:
+  search service redeployed onto the new corpus; /api/catalog served 278-279 documents; eval
+  runs report keyword=sparse retrieval=postgres.
+Fixed queries / judgments / retrieval and citation results:
+  evalsets answer_02 / cite_01 / cite_02 / facet-office-probe; qa Mistral baseline kept at
+  evaluation/baselines/2026-12-02-qa-mistral-prod-clone. Document-grain retrieval flat within
+  run-to-run noise (two identical-corpus runs differed by ~1.2 pt MAP).
+Estimated versus billed costs / retries / unresolved items:
+  ~$280 billed vs $352 estimate. Unresolved: 3 incomplete documents
+  (173A worldresources1986_bw p263, 2017_en-performance-tracking-chinas-climate-actions_000
+  p6+p7, 59A tackling-plastic-pollution p43) and the 4 oversized-page documents stay on
+  Mistral text; all are deliberate re-parse candidates.
+Release owner / decision / production verification:
+  release PR #555, merge 0e98164; deploy workflow success; all three services asserted on the
+  release image tag; search-service and worker boot logs read; production load verified by
+  the same cache-hit proof as qa.
+Rollback commands, baseline identity and result if used:
+  data: restore snapshot pre-sonnet-load-2026-12-02 (whole database). Code: revert the release
+  commit on the production branch and redeploy; note the code cannot go back to
+  PARSE_BACKEND=mistral, so an emergency reversion also re-points production at pypdf.
+```
