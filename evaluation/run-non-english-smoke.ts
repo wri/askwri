@@ -17,6 +17,7 @@
  * compare rerankers/floors before/after a model swap (Phase B, multilingual
  * spec 2026-07-07).
  */
+import './lib/decompressing-fetch'
 import * as fs from 'fs'
 import * as path from 'path'
 import { PYTHON_SERVICE_URL } from './lib/service-client'

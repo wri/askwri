@@ -1,18 +1,18 @@
 {
-  "tolerance_pp": 1.0,
-  "note": "No-facet control arm (EVAL_EXPANSION=off) on QA. Update deliberately, in the PR whose change is expected to move the scores.",
+  "tolerance_pp": 1,
+  "note": "No-facet control arm (EVAL_EXPANSION=off) on QA. Update deliberately, in the PR whose change is expected to move the scores. Refreshed 2026-12-02 after QA's corpus was replaced with production clone (219 -> 279 docs) and text rebuilt Mistral -> Sonnet 5.5; these are that day's gate-run numbers. cite_02 MAP 73.7 -> 67.4 is only partly explained: the controlled same-corpus acceptance run measured 77.0 -> 74.3, so the parser accounts for ~2.7pt and the corpus change for the rest. Do not read a further cite_02 decline as noise until that gap is closed (tracked in the qa-eval issue).",
   "sets": {
     "evalset_cite_01.json": {
       "evalset_version": "3.2",
-      "map": 39.6,
-      "attainable_recall": 67.8,
-      "corpus_size": 219
+      "map": 43.1,
+      "attainable_recall": 69.9,
+      "corpus_size": 279
     },
     "evalset_cite_02.json": {
       "evalset_version": "4.3",
-      "map": 73.7,
-      "attainable_recall": 86.9,
-      "corpus_size": 219
+      "map": 67.4,
+      "attainable_recall": 84.4,
+      "corpus_size": 279
     }
   }
 }

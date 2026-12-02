@@ -15,6 +15,9 @@ Terraform); S3 for PDFs and derived artifacts.
 
 The default branch is **`qa`**: all work lands there via PR, and pushes to `qa`
 auto-deploy the QA environment (tests gate the deploy; docs-only pushes deploy nothing).
+**Verified 2026-12-02: that is false for `qa`.** Two docs-only pushes there
+(`307d930`, `76a9ae9`) both ran `Deploy to QA` to a green deploy; the `paths-ignore`
+that skips docs pushes exists on the production workflows only.
 
 **Pushing to `main` or `production` deploys PRODUCTION immediately — no promotion
 step, no approval gate.** Merging a PR whose base is `main` *is* a production

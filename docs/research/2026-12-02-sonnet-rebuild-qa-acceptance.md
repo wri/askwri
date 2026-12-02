@@ -60,19 +60,37 @@ measured (`docs/research/2026-12-01-mistral-corpus-loss.md`).
 ## Retrieval: comparing the Mistral baseline with the Sonnet corpus
 
 Both arms measured with `npm run eval:qa` against deployed QA, using the same fixtures and
-the same four evalsets. Baseline: `evaluation/baselines/2026-12-02-qa-mistral-prod-clone/`.
+the same four evalsets. Raw results: `evaluation/baselines/2026-12-02-qa-mistral-prod-clone/`
+(before) and `evaluation/baselines/2026-12-02-qa-sonnet-corpus/` (after). Each column is the
+same metric on both sides — **MAP** and **attained recall** (documents retrieved over
+documents expected in the corpus), not attainable recall.
 
-| Evalset | Mistral MAP / attainable recall | Sonnet MAP / attained recall |
-|---|---|---|
-| answer_02 | 80.2% / 87.5% | 78.1% / 81.3% |
-| cite_01 | 40.4% / 69.2% | 39.0% / 68.8% |
-| cite_02 | 77.0% / 87.0% | 74.3% / 87.2% |
-| facet-office-probe (n=2) | 63.3% / 100% | 43.4% / 100% |
+| Evalset | Mistral MAP | Sonnet MAP | Δ MAP | Mistral attained recall | Sonnet attained recall | Δ recall | docs (of expected) |
+|---|---|---|---|---|---|---|---|
+| answer_02 | 80.2% | 78.1% | −2.1 | 87.5% | 81.2% | −6.3 | 20→19 of 24 |
+| cite_01 | 40.4% | 39.0% | −1.4 | 69.2% | 68.8% | −0.4 | 58→55 of 85 |
+| cite_02 | 77.0% | 74.3% | −2.7 | 87.0% | 87.2% | +0.2 | 86→86 of 104 |
+| facet-office-probe | 63.3% | 43.4% | −20.0 | 100% | 100% | 0.0 | 7→7 of 7 |
 
-**These deltas are not parser signal.** Two runs of the Sonnet corpus differed by 1.2 pt MAP
-on cite_02 and by one document on cite_01/cite_02, so run-to-run variance is of the same
-order as the differences above. Document-grain retrieval is therefore **flat within noise**:
-the migration deliberately buys text fidelity, not retrieval rank.
+**What this shows, honestly: every document-grain metric is flat or slightly worse, and two
+deltas are not explained by measurement noise.**
+
+- `facet-office-probe` (−20.0 pt MAP) is two cases only: the whole drop is one case moving
+  down the ranking while both return all 7 expected documents. At n=2 a single rank change
+  moves the mean by ~20 pt, so it is uninformative either way, but it is not "noise" on
+  evidence — it is simply too small a sample to resolve.
+- `cite_02` (−2.7 pt) and `answer_02` (−2.1 pt MAP, −6.3 pt recall = one document) are larger
+  than the only reproducibility estimate available. Two runs of the *same* Sonnet corpus
+differed by 1.2 pt MAP on cite_02 and by one document on cite_01/cite_02, so the observed
+deltas sit just outside that single-set estimate and cannot be dismissed.
+- No per-evalset variance exists for `facet-office-probe` or `answer_02` (each was run once
+  per arm), so the correct statement is **"flat to slightly worse, unexplained"**, not
+  "flat within noise".
+
+The migration buys text fidelity, not ranking; nothing here shows a ranking *gain*. Whether
+the cite floor explains part of the cite_02 delta is unresolved — re-deriving it on the
+Sonnet corpus is the next measurement queued, and it is the one lever known to move cite MAP
+directly.
 
 **Chunk-grain numbers are not usable on this corpus.** The answer set's
 `expected_passages[].chunk_id` was resolved against the Mistral chunking; re-parsing changes
@@ -104,8 +122,11 @@ removed.
 
 ## Verdict
 
-QA acceptance passes: the corpus was parsed once through the batch, re-ingested with zero
-parser calls, text fidelity improved materially (mean numbers kept 88.0% → 96.5%, 242 of 276
-documents better), retrieval is flat within noise, and human-owned data is untouched.
+QA acceptance passes on what it was built to prove: the corpus was parsed once through the
+batch, re-ingested with zero parser calls, text fidelity improved materially (mean numbers
+kept 88.0% → 96.5%, 242 of 276 documents better), and human-owned data is untouched. It does
+**not** show a retrieval gain: document-grain metrics are flat to slightly worse, and the
+cite_02/answer_02/facet deltas are unexplained rather than dismissed. Re-deriving the cite
+floor on the Sonnet corpus and re-running those sets is the queued follow-up.
 Remaining before production: the WRI OpenRouter key, then the release and load per
 `docs/runbooks/production-release.md`.

@@ -1,0 +1,58 @@
+{
+  "evalset_answer_02.json": {
+    "corpus_size": 278,
+    "cost": {
+      "cases_reported": 19,
+      "mean_usd": 0.00207,
+      "total_usd": 0.039334
+    },
+    "expected_chunks_in_corpus": 100,
+    "expected_chunks_retrieved": 10,
+    "expected_docs_in_corpus": 24,
+    "expected_docs_retrieved": 19,
+    "overall_attainable_recall": 0.8125,
+    "overall_map": 0.78125
+  },
+  "evalset_cite_01.json": {
+    "corpus_size": 278,
+    "cost": {
+      "cases_reported": 11,
+      "mean_usd": 0.00206,
+      "total_usd": 0.022664
+    },
+    "expected_chunks_in_corpus": 0,
+    "expected_chunks_retrieved": 0,
+    "expected_docs_in_corpus": 85,
+    "expected_docs_retrieved": 55,
+    "overall_attainable_recall": 0.6879361799816345,
+    "overall_map": 0.38997195616182795
+  },
+  "evalset_cite_02.json": {
+    "corpus_size": 278,
+    "cost": {
+      "cases_reported": 16,
+      "mean_usd": 0.002064,
+      "total_usd": 0.033032
+    },
+    "expected_chunks_in_corpus": 0,
+    "expected_chunks_retrieved": 0,
+    "expected_docs_in_corpus": 104,
+    "expected_docs_retrieved": 86,
+    "overall_attainable_recall": 0.872344897762958,
+    "overall_map": 0.7430095268302678
+  },
+  "facet-office-probe.json": {
+    "corpus_size": 278,
+    "cost": {
+      "cases_reported": 2,
+      "mean_usd": 0.002073,
+      "total_usd": 0.004147
+    },
+    "expected_chunks_in_corpus": 0,
+    "expected_chunks_retrieved": 0,
+    "expected_docs_in_corpus": 7,
+    "expected_docs_retrieved": 7,
+    "overall_attainable_recall": 1,
+    "overall_map": 0.43363095238095234
+  }
+}
