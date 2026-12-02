@@ -351,7 +351,8 @@ Original source manifest location / hash / docs / total pages:
   the 22 MB request limit -> 615 documents in the manifest, 30,627 pages (30,606 sent after
   21 blank-page skips) -> 3 incomplete -> **612 documents loaded**.
 Included statuses / exclusions and reasons:
-  all non-withdrawn documents with content_hash + s3_key, deduplicated by content_hash.
+  all non-withdrawn documents with content_hash + s3_key, deduplicated by content_hash
+  (identical bytes collapse to one parse; 619 live rows, 615 distinct content hashes).
   Excluded by the plan: the 4 oversized-page documents (kept their Mistral text). Excluded
   after the batch: the 3 incomplete documents named below (page-level failure).
 Canary PDFs / verified languages / pages / observations:
@@ -385,9 +386,12 @@ Search reload and lane-health evidence:
 Fixed queries / judgments / retrieval and citation results:
   evalsets answer_02 / cite_01 / cite_02 / facet-office-probe; both arms committed
   (evaluation/baselines/2026-12-02-qa-mistral-prod-clone, ...-qa-sonnet-corpus).
-  Document-grain retrieval is flat to slightly worse, and the cite_02 (-2.7 pt MAP) and
-  facet-office-probe (-20 pt, n=2) deltas are unexplained rather than noise: no per-evalset
-  reproducibility estimate exists for those two sets. No ranking gain is claimed.
+  Document-grain retrieval per evalset (MAP, Mistral -> Sonnet): answer_02 80.16 -> 78.12
+  (-2.0 pt), cite_01 40.37 -> 39.00 (-1.4 pt), cite_02 76.99 -> 74.30 (-2.7 pt),
+  facet-office-probe 63.29 -> 43.36 (-19.9 pt, n=2 cases where one case alone moves the
+  mean). All four are drops; cite_02 and facet-office-probe are unexplained regressions with
+  no per-evalset reproducibility estimate (the only estimate available is 1.2 pt on cite_02
+  from two identical-corpus runs). No ranking gain is claimed.
 Estimated versus billed costs / retries / unresolved items:
   ~$280 billed vs $352 estimate. Unresolved: 3 incomplete documents
   (173A worldresources1986_bw p263, 2017_en-performance-tracking-chinas-climate-actions_000
