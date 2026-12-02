@@ -205,6 +205,7 @@ jobs:
           TF_VAR_search_service_secret_env: ${{ secrets.SEARCH_SERVICE_ENV }}
           TF_VAR_askwri_app_secret_env: ${{ secrets.ASKWRI_APP_ENV }}
           TF_VAR_ingestion_worker_secret_env: ${{ secrets.INGESTION_WORKER_ENV }}
+          TF_VAR_openrouter_api_key: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
           terraform plan \
             -var-file="../environments/${{ env.ENVIRONMENT }}.tfvars" \
@@ -217,6 +218,7 @@ jobs:
           TF_VAR_search_service_secret_env: ${{ secrets.SEARCH_SERVICE_ENV }}
           TF_VAR_askwri_app_secret_env: ${{ secrets.ASKWRI_APP_ENV }}
           TF_VAR_ingestion_worker_secret_env: ${{ secrets.INGESTION_WORKER_ENV }}
+          TF_VAR_openrouter_api_key: ${{ secrets.OPENROUTER_API_KEY }}
         run: terraform apply -auto-approve tfplan
 
   # ==========================================================================

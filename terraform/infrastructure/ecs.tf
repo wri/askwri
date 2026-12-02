@@ -1038,6 +1038,15 @@ resource "aws_ecs_task_definition" "ingestion_worker" {
             name  = key
             value = value
           }
+        ],
+        # Its own variable rather than one more entry in the blob above: the
+        # blob also carries the database password and the OpenAI key, and a
+        # secret nobody can read back cannot be edited in place.
+        var.openrouter_api_key == "" ? [] : [
+          {
+            name  = "OPENROUTER_API_KEY"
+            value = var.openrouter_api_key
+          }
         ]
       )
 

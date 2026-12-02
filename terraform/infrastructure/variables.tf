@@ -282,6 +282,13 @@ variable "ingestion_worker_secret_env" {
   default     = "{}"
 }
 
+variable "openrouter_api_key" {
+  description = "OpenRouter API key for the worker's sonnet parse backend (from GitHub Secrets). Empty means the variable is not set on the task, so the blob can still carry it if needed."
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
 variable "intake_s3_prefix" {
   description = "S3 prefix for intake documents. No default: the bucket is shared across environments, so each one sets its own, and no two may overlap"
   type        = string
