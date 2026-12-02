@@ -18,6 +18,7 @@
  * cwd's tsconfig, so from any other directory the route import silently
  * loads a different tree (or nothing).
  */
+import '../lib/decompressing-fetch'
 import * as path from 'path'
 import { FORWARDABLE_FIELDS } from '@/lib/llamaindex-client'
 

@@ -16,6 +16,7 @@
  *   npx tsx evaluation/diagnostics/snapshot-match-surface.ts
  *   EVAL_TARGET=https://... npx tsx evaluation/diagnostics/snapshot-match-surface.ts
  */
+import '../lib/decompressing-fetch'
 import * as fs from 'fs'
 import * as path from 'path'
 

@@ -30,6 +30,7 @@
  *   EVAL_TARGET=https://... npm run eval:qa            a different instance
  */
 
+import './lib/decompressing-fetch'
 import * as fs from 'fs'
 import * as path from 'path'
 import {
