@@ -349,12 +349,13 @@ Original source manifest location / hash / docs / total pages:
   ~/askwri-parse-rebuild-2026-12/manifest.json, policy fingerprint 3c6bf9359a57d298.
   619 live documents (non-withdrawn, with content_hash + s3_key) -> 4 skipped for pages over
   the 22 MB request limit -> 615 documents in the manifest, 30,627 pages (30,606 sent after
-  21 blank-page skips) -> 3 incomplete -> **612 documents loaded**.
+  21 blank-page skips) -> 3 incomplete -> **612 documents loaded**. The 619 are all distinct by
+  content_hash (checked: 619 rows, 619 distinct hashes).
 Included statuses / exclusions and reasons:
-  all non-withdrawn documents with content_hash + s3_key, deduplicated by content_hash
-  (identical bytes collapse to one parse; 619 live rows, 615 distinct content hashes).
-  Excluded by the plan: the 4 oversized-page documents (kept their Mistral text). Excluded
-  after the batch: the 3 incomplete documents named below (page-level failure).
+  all 619 non-withdrawn rows with content_hash + s3_key; all 619 content hashes are distinct,
+  so the dedupe collapses nothing. Excluded by the plan: 4 documents with pages over the
+  22 MB request limit (kept their Mistral text), leaving 615 in the manifest. Excluded after
+  the batch: the 3 incomplete documents named below (page-level failure), leaving 612 loaded.
 Canary PDFs / verified languages / pages / observations:
   4 documents (en/es/pt/zh), 16 pages, $0.18. All assembled, page boundaries correct, no
   HTML tables, no refusals. One zh chart page round-tripped its table but not its chart's
