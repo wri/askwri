@@ -21,7 +21,7 @@ import re
 
 from worker.parsing import pages
 
-POLICY_VERSION = "p2"
+POLICY_VERSION = "p3"
 
 # The 24 November 2026 evaluation's prompt, verbatim
 # (evaluation/results/parser-comparison-2026-11-24/recovery-v2/run-settings.json).
@@ -60,10 +60,15 @@ MAX_TOKENS = 24000   # the evaluation's output budget
 EFFORT = "high"      # Sonnet 5.5's default, stated explicitly
 
 # Served by Anthropic's first-party endpoint or not at all: no other host, no
-# fallback, no provider that collects data. Zero data retention is deliberately
-# not required (decision 2026-12-01); adding "zdr": True is a policy bump.
-PROVIDER = {"only": ["anthropic"], "allow_fallbacks": False,
-            "data_collection": "deny"}
+# fallback. `data_collection: "deny"` is deliberately ABSENT (p3, 2026-12-02):
+# on the WRI OpenRouter account it excludes Anthropic outright, because deny
+# requires a zero-retention route and Anthropic retains prompts by default. The
+# request came back 404 "0 endpoints out of 1 requested are available ... ZDR
+# violation". Zero data retention was never a requirement for this corpus
+# (decision 2026-12-01: the material is published WRI work, Anthropic's own
+# retention policy applies). Re-adding "deny" or "zdr": True is a policy bump
+# and needs an account that supports it.
+PROVIDER = {"only": ["anthropic"], "allow_fallbacks": False}
 
 # A page whose text layer holds at least this many characters must not come
 # back empty. Only EMPTY fails: a ratio rule would trip on invisible text layers

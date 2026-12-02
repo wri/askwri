@@ -12,6 +12,8 @@ from worker.parsing import policy
 PINNED = {
     "p1": "348e28b12f4e5cac",
     "p2": "3c6bf9359a57d298",
+    # p3: dropped data_collection="deny" (it excluded Anthropic on the WRI account)
+    "p3": "d16edc7b878f6f51",
 }
 
 PDF = b"%PDF-1.4 tiny"
@@ -49,8 +51,7 @@ def test_both_transports_send_the_same_prompt_budget_and_effort():
 
 def test_pinned_to_anthropic_with_native_pdf_and_document_first():
     o = policy.openrouter_body("anthropic/claude-sonnet-5.5", PDF)
-    assert o["provider"] == {"only": ["anthropic"], "allow_fallbacks": False,
-                             "data_collection": "deny"}
+    assert o["provider"] == {"only": ["anthropic"], "allow_fallbacks": False}
     assert o["plugins"] == [{"id": "file-parser", "pdf": {"engine": "native"}}]
     assert [p["type"] for p in o["messages"][0]["content"]] == ["file", "text"]
 
