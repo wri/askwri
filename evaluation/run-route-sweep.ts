@@ -16,6 +16,7 @@
  *   npm run eval:routes -- --stage freeze --label smoke --model-a … --model-b …
  *   npm run eval:routes -- --stage sweep  --label smoke --model-a … --model-b …
  */
+import './lib/decompressing-fetch'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { checkCall, inputCount } from './route-sweep/checks'
