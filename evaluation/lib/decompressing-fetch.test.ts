@@ -10,34 +10,45 @@ describe('decompressing fetch', () => {
     jest.resetModules()
   })
 
-  it('parses a gzip body the way the qa gateway sends /api/catalog', async () => {
-    const payload = { items: [{ id: 'doc-1', title: 'Water' }] }
-    const gzipped = gzipSync(Buffer.from(JSON.stringify(payload)))
+  async function withBody(
+    body: Buffer | string,
+    headers: Record<string, string>,
+  ) {
     globalThis.fetch = (async () =>
-      new Response(gzipped, {
+      new Response(body as any, {
         status: 200,
-        headers: {
-          'content-encoding': 'gzip',
-          'content-type': 'application/json',
-        },
+        headers,
       })) as unknown as typeof fetch
-
     await import('./decompressing-fetch')
-    const res = await fetch('https://qa.askwri-app.org/api/catalog')
+    return fetch('https://qa.askwri-app.org/api/catalog')
+  }
+
+  it('decodes a gzip body that is really gzipped (Node 24.22.2)', async () => {
+    const payload = { items: [{ id: 'doc-1', title: 'Water' }] }
+    const res = await withBody(gzipSync(Buffer.from(JSON.stringify(payload))), {
+      'content-encoding': 'gzip',
+      'content-type': 'application/json',
+    })
 
     expect(res.headers.get('content-encoding')).toBeNull()
     await expect(res.json()).resolves.toEqual(payload)
   })
 
+  it('passes through a body the runtime already decoded (Node 24.22.1)', async () => {
+    const payload = { items: [{ id: 'doc-1' }] }
+    const res = await withBody(JSON.stringify(payload), {
+      'content-encoding': 'gzip',
+      'content-type': 'application/json',
+    })
+
+    await expect(res.json()).resolves.toEqual(payload)
+  })
+
   it('leaves an uncompressed response alone', async () => {
     const payload = { ok: true }
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify(payload), {
-        headers: { 'content-type': 'application/json' },
-      })) as unknown as typeof fetch
-
-    await import('./decompressing-fetch')
-    const res = await fetch('https://qa.askwri-app.org/api/llamaindex')
+    const res = await withBody(JSON.stringify(payload), {
+      'content-type': 'application/json',
+    })
 
     await expect(res.json()).resolves.toEqual(payload)
   })
