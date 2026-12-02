@@ -10,9 +10,15 @@ describe('decompressing fetch', () => {
     jest.resetModules()
   })
 
-  async function withBody(body: Buffer | string, headers: Record<string, string>) {
+  async function withBody(
+    body: Buffer | string,
+    headers: Record<string, string>,
+  ) {
     globalThis.fetch = (async () =>
-      new Response(body as any, { status: 200, headers })) as unknown as typeof fetch
+      new Response(body as any, {
+        status: 200,
+        headers,
+      })) as unknown as typeof fetch
     await import('./decompressing-fetch')
     return fetch('https://qa.askwri-app.org/api/catalog')
   }
