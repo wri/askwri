@@ -423,31 +423,47 @@ Fixed queries / judgments / retrieval and citation results:
   from two identical-corpus runs). No ranking gain is claimed.
 Estimated versus billed costs / retries / unresolved items:
   ~$280 billed vs $352 estimate. Unresolved: 3 incomplete documents
-  (173A worldresources1986_bw p263, 2017_en-performance-tracking-chinas-climate-actions_000
+  (173A worldresources1986_bw p263, 2017_en-performance-tracking-chinas-climate-actions_00071
   p6+p7, 59A tackling-plastic-pollution p43) and the 4 oversized-page documents. Decision
   2026-12-02: **accept the existing Mistral text** for the 4 oversized-page documents (no
-  downscale step is being added); the 3 incomplete documents remain re-parse candidates but
-  cannot be retried until the OpenRouter routing issue below is resolved.
+  downscale step is being added).
+  The 3 incomplete documents were re-parsed deliberately on 2026-12-03 once the routing
+  worked (task def :14, sonnet): all three failed the same way, so they keep their Mistral
+  text and production still serves it for them.
+    - 59A tackling-plastic-pollution p43 — `finish=refusal` again, 3 attempts.
+    - 173A worldresources1986_bw p263 — `finish=length` again (page exceeds the 24k output
+      cap).
+    - 2017_en-performance-tracking-chinas-climate-actions_00071 p6/p7 — `finish=length` again.
+  These are not parser defects: the page simply produces more than 24k tokens of
+  transcription, and a safety refusal is not retryable. Fixing them needs a chunked-output
+  policy (split one page's transcription across several requests) or a larger budget plus a
+  re-run of the quality gate — deliberately out of scope for this migration. Filed for
+  follow-up.
 Release owner / decision / production verification:
   release PR #555, merge 0e98164 (then #561, f8cfd00); deploy workflow success; all three
   services asserted on the release image tag; search-service and worker boot logs read;
   production load verified by the same cache-hit proof as qa.
-Open item — WAITING ON AN ACCOUNT SETTING (blocks Sonnet parsing in production):
-  The WRI OpenRouter key's account refuses the Anthropic route:
+Open item — RESOLVED, with a lesson (was blocking Sonnet parsing in production):
+  A re-parse through OpenRouter returned
   `HTTP 404: 0 endpoints out of 1 requested are available matching your guardrail
   restrictions and data policy ... ZDR violation`.
-  Found by the production canary (deliberate re-parse of
-  2021_future-mobility-calculator-an-electric-mobility_8375): three attempts, $0.00 billed,
-  document left searchable with its stored text intact.
-  Policy p3 (commit 7d256dd) removed our `data_collection: "deny"` pin on the theory that it
-  caused the exclusion; it did not — the restriction is the account/workspace data policy, so
-  the pin is now gone without effect. To fix: in the OpenRouter console, allow the endpoint
-  that the workspace's ZDR policy currently excludes (or relax the workspace's ZDR-only
-  setting). Then set `PARSE_BACKEND=sonnet` in the production Environment secret
-  (the key is already in it) and redeploy.
-  Until then production runs `PARSE_BACKEND=pypdf`: the new corpus is fully Sonnet-parsed
-  (612 documents, batch-written), but **new uploads parse with the PDF text layer** and are
-  part of the catch-up re-parse. qa likewise stays on pypdf.
+  It was reproduced twice, including once on the new image, so it was first attributed to the
+  WRI account's data policy. **That attribution was wrong.** Direct probes with the same key
+  and the exact production request shape (base64 page + `file-parser` native plugin +
+  `only:["anthropic"]`) returned 200 from `provider=Anthropic`, before and after policy p3.
+  The failure was time-dependent, not request-dependent — most likely the workspace's data
+  policy or OpenRouter's endpoint metadata changing under us (that workspace's spend moved
+  between attempts, so other users are active on it).
+  What did come out of it and stays: policy `p3` (commit 7d256dd) removes our
+  `data_collection: "deny"` pin. That pin requires a zero-retention endpoint and would
+  exclude Anthropic on any account that enforces retention policy; removing it matches the
+  standing decision that ZDR is not required for this corpus.
+  Verified afterwards: production canary re-parse logged
+  `sonnet parse: 3 pages, 3 sent, billed $0.0315`, and production now runs
+  `PARSE_BACKEND=sonnet` (task definition :14, key present, production database).
+  Lesson for next time: when routing fails, probe the request shape directly before blaming
+  the account — a 404 that later disappears is a settings/rolling-metadata problem, and
+  "fixing" it in our code costs a release for nothing.
 Rollback commands, baseline identity and result if used:
   data: restore snapshot pre-sonnet-load-2026-12-02 (whole database). Code: revert the release
   commit on the production branch and redeploy; note the code cannot go back to
