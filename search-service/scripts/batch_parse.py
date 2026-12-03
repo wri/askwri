@@ -364,6 +364,7 @@ def cmd_load(work: Path, apply: bool, batch_size: int) -> None:
         # job, so a job that read the OLD text could finish with no new job
         # enqueued, leaving stale chunks and no error.
         _wait_for_open_jobs(ids, f"group {i // batch_size + 1} before load")
+        loaded = []
         with get_pool().connection() as conn:
             with conn.transaction():
                 for doc_id, h in group:
@@ -392,11 +393,15 @@ def cmd_load(work: Path, apply: bool, batch_size: int) -> None:
                         (doc_id, t["full_text"], Jsonb(t["page_boundaries"]),
                          len(t["full_text"]), h, stamp))
                     enqueue(conn, doc_id)
+                    loaded.append(doc_id)
         # Wait for the group before loading the next. Between this write and the
         # document's embed stage, its chunks still come from the old text, so
         # keep that window to one group's worth of documents.
         _wait_for_open_jobs(ids, f"group {i // batch_size + 1}")
-        _stop_on_failed_jobs(ids, f"group {i // batch_size + 1}")
+        # Only documents this group enqueued: a skipped one's latest job may be
+        # an old failure this run did not cause.
+        if loaded:
+            _stop_on_failed_jobs(loaded, f"group {i // batch_size + 1}")
         print(f"loaded {min(i + batch_size, len(todo))}/{len(todo)}", flush=True)
 
 

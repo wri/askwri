@@ -319,3 +319,21 @@ def test_load_continues_when_no_job_failed(tmp_path, stub_pool):
                                [(0,)], [(h2, "searchable")], [], [(0,)], []])
     bp.cmd_load(tmp_path, apply=True, batch_size=1)
     assert enqueued == [d1, d2]
+
+
+def test_load_ignores_old_failures_of_documents_it_did_not_load(tmp_path, stub_pool):
+    """A document skipped by the in-transaction re-check gets no new job, so its
+    latest job may be an old failure this run did not cause: not a stop."""
+    h1 = "aa" * 32
+    d1 = "11111111-1111-1111-1111-111111111111"
+    _load_work(tmp_path, docs=[h1], texts=[h1])
+    # outer SELECT, pre-write poll, re-SELECT (hash changed -> skipped),
+    # post-write poll, then an old failure the check must never ask about
+    conn, enqueued = stub_pool([[(d1, h1, None, None, None)],
+                               [(0,)],
+                               [("dd" * 32, "searchable")],
+                               [(0,)],
+                               [("ext-0", "an old failure")]])
+    bp.cmd_load(tmp_path, apply=True, batch_size=1)
+    assert enqueued == []
+    assert not any("status = 'error'" in s for s, _ in conn.queries)
