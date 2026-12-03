@@ -1,13 +1,16 @@
 /**
  * @jest-environment node
  *
- * Unit tests for /api/catalog response headers (issue #302): gzip
- * compression, ETag/304 conditional requests, and Cache-Control. The DB
- * layer is mocked; source-selection logic is covered by
- * catalog-route.db.test.ts.
+ * Unit tests for /api/catalog response headers (issue #302): compression,
+ * ETag/304 conditional requests, and Cache-Control. The DB layer is mocked;
+ * source-selection logic is covered by catalog-route.db.test.ts.
+ *
+ * Compression is the platform's job: the route used to gzip the payload
+ * itself, and once the server also compressed route-handler responses the
+ * body went out compressed TWICE behind one `content-encoding` header, which
+ * silently broke every browser's catalog fetch (2026-12-03).
  */
 
-import { gunzipSync } from 'node:zlib'
 import { NextRequest } from 'next/server'
 
 jest.mock('@/db/data-source', () => ({
@@ -45,14 +48,12 @@ beforeEach(() => {
 })
 
 describe('/api/catalog headers (issue #302)', () => {
-  it('serves gzip when the client accepts it', async () => {
+  it('leaves compression to the platform when the client accepts gzip', async () => {
     const res = await get({ 'accept-encoding': 'gzip, deflate, br' })
     expect(res.status).toBe(200)
-    expect(res.headers.get('content-encoding')).toBe('gzip')
+    expect(res.headers.get('content-encoding')).toBeNull()
     expect(res.headers.get('vary')).toContain('Accept-Encoding')
-    const body = JSON.parse(
-      gunzipSync(Buffer.from(await res.arrayBuffer())).toString('utf8'),
-    )
+    const body = await res.json()
     expect(body.ok).toBe(true)
     expect(body.count).toBe(2)
     expect(body.items).toHaveLength(2)
