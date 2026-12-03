@@ -61,6 +61,11 @@ describe('results date filter navigation', () => {
     )
     fireEvent.click(screen.getByRole('button', { name: 'Open filter panel' }))
     await waitFor(() =>
+      expect(
+        screen.getByRole('checkbox', { name: 'India' }),
+      ).toBeInTheDocument(),
+    )
+    await waitFor(() =>
       expect(screen.getByRole('checkbox', { name: 'India' })).toBeChecked(),
     )
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
@@ -86,6 +91,11 @@ describe('results date filter navigation', () => {
       </ChakraProvider>,
     )
     fireEvent.click(screen.getByRole('button', { name: 'Open filter panel' }))
+    await waitFor(() =>
+      expect(
+        screen.getByRole('checkbox', { name: 'India' }),
+      ).toBeInTheDocument(),
+    )
     await waitFor(() =>
       expect(screen.getByRole('checkbox', { name: 'India' })).toBeChecked(),
     )
