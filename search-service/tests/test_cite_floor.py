@@ -77,3 +77,14 @@ def test_band_precision_ignores_null_scores():
             {"raw_score": 0.03, "relevant": False}]
     got = {r["lo"]: r for r in band_precision(rows)}
     assert got[0.0]["n"] == 1
+
+
+def test_case_table_counts_duplicate_doc_ids_as_separate_list_rows():
+    # n_docs is a list length, not a set size: the service can return a doc
+    # twice (translation merge), and the per-case table must not undercount it.
+    case = {"id": "c", "expected": ["a"], "missing_from_corpus": [],
+            "docs": [{"doc_id": "a", "raw_score": 0.9, "relevant": True},
+                     {"doc_id": "a", "raw_score": 0.8, "relevant": True},
+                     {"doc_id": "x", "raw_score": 0.1, "relevant": False}]}
+    row = case_table([case], 0.05, 25)[0]
+    assert row["n_docs"] == 3

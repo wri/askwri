@@ -76,8 +76,9 @@ def case_table(cases: list[dict], floor: float, k: int = 25) -> list[dict]:
     for c in cases:
         attainable = set(_attainable(c))
         unfloored = set(_retrieved(c, 0.0, k))
-        kept = set(_retrieved(c, floor, k))
-        rows.append({"id": c.get("id"), "n_docs": len(kept),
+        kept_list = _retrieved(c, floor, k)
+        kept = set(kept_list)
+        rows.append({"id": c.get("id"), "n_docs": len(kept_list),
                      "relevant_retrieved": len(kept & attainable),
                      "relevant_attainable": len(attainable),
                      "relevant_cut": len((unfloored & attainable) - kept)})

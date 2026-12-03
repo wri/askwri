@@ -19,6 +19,13 @@ question it asks is whether the floor explains any of it. This change answers
 that with a measurement, then sets the floor the measurement supports — or
 leaves it and says so.
 
+**Which drop, on which arm.** The −2.7 is the controlled acceptance run on QA's
+expansion-**on** arm (77.0 → 74.3). The flags-off gate moved 73.7 → 67.4
+(−6.3), and that number also carries the corpus change (219 → 279 documents), so
+it is not the parser's drop. This change derives the floor on the flags-off arm
+— production's arm, the only gated one — and reports the expansion-on arm as
+informational; the two drops are never subtracted from each other.
+
 ## What is already established (measured, 2026-12-03)
 
 | Fact | Evidence |
@@ -250,7 +257,9 @@ pre-registration, not a description of what shipped.
 - The captured artifact reproduces the committed numbers: the same capture fed
   to the analysis twice gives the same table.
 - **Fidelity first** (before any decision): the capture at floor 0.09 must hit
-  the decision-arm anchor (67.4 / 43.1).
+  the decision-arm anchor (67.4 / 43.1). Recorded outcome: it reproduced all four
+  numbers to the decimal, so the 1 pp tolerance never had to be used; the 1.2 pt
+  run-to-run estimate on cite_02 remains the noise floor for the drop itself.
 - **End-to-end (the gated arm)**: after the change lands on qa (auto-deploy),
   the automatic gate run is the proof — it measures the flag-off arm against
   the refreshed baseline and must pass within 1pp.

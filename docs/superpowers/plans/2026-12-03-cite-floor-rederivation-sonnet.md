@@ -10,6 +10,12 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-03-cite-floor-rederivation-sonnet-design.md`
 
+**Outcome (2026-12-03):** the pre-registered rule kept 0.09 (rule 1's precondition
+lapsed; every candidate below 0.07 failed the precision guard); the product owner
+then elected 0.05 as a recall-first decision. The measured evidence, the
+override, the rollback and the follow-up are in
+`docs/research/2026-12-03-cite-floor-rederivation-sonnet.md`.
+
 ## Global Constraints
 
 - **Decision arm is `expansion: false`** (production's arm, deterministic, the only gated arm). The expansion-on arm is captured and reported as informational only; it is never a pass/fail check.
@@ -156,7 +162,7 @@ def average_precision(expected, retrieved):
     return total / len(expected)
 ```
 
-`_retrieved(case, floor, k)`: `[d["doc_id"] for d in case["docs"] if (d["raw_score"] or 0.0) >= floor][:k]`.
+`_retrieved(case, floor, k)`: `[d["doc_id"] for d in case["docs"] if d.get("raw_score") is not None and d["raw_score"] >= floor][:k]` — a null score is below every floor, including 0.0.
 `_attainable(case)`: `[e for e in case["expected"] if e not in set(case["missing_from_corpus"])]`.
 `map_at_floor` / `recall_at_floor`: mean over cases whose `_attainable(case)` is non-empty; `0.0` for an empty mean.
 `relevant_cut` in `case_table`: attainable docs present in `_retrieved(case, 0.0, k)` but absent from `_retrieved(case, floor, k)`.
@@ -330,7 +336,7 @@ cd search-service && ./venv/bin/python -m scripts.capture_cite_scores \
   --evalset ../evaluation/evalsets/evalset_cite_02.json \
   --out ../evaluation/results/cite-floor-sonnet-2026-12-03.json
 ```
-Expected: one line per case per arm; about 43 decision-arm queries (11 golden + 16 smoke + 16 cite_02 + ~12 cite_01) and 28 informational-arm queries. Rerank spend well under $2.
+Expected: one line per case per arm; 11 + 16 + 11 + 16 = 54 decision-arm queries and 27 informational-arm queries. Rerank spend well under $2.
 
 - [ ] **Step 3: Check the fidelity anchor (the gate on this task)**
 

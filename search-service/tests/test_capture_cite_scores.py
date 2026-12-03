@@ -76,3 +76,12 @@ def test_empty_top_level_expected_ids_wins_over_nested_ground_truth(monkeypatch)
           "retrieval_ground_truth": {"expected_external_ids": ["hit"]}}
     case = cap.capture_case(tc, expansion=False, corpus={"hit"})
     assert case["expected"] == []
+
+
+def test_null_top_level_expected_ids_falls_through_like_double_question(monkeypatch):
+    # run-evalset.ts uses ?? : null means "missing", [] means "negative".
+    _install(monkeypatch, docs=[])
+    tc = {"id": "n3", "question": "q", "expected_external_ids": None,
+          "retrieval_ground_truth": {"expected_external_ids": ["hit"]}}
+    case = cap.capture_case(tc, expansion=False, corpus={"hit"})
+    assert case["expected"] == ["hit"]

@@ -193,7 +193,7 @@ constant controls.
 The capture also shows where the rest lives. For each cite_02 positive case on
 the decision arm at floor 0 — the full captured list, before any cap:
 
-| case | expected | in top 25 | in list | **absent from the pool** |
+| case | expected | in top 25 | in list | **absent from the list** |
 |---|---|---|---|---|
 | d7_electric-buses | 14 | 7 | 7 | **7** |
 | d12_heat-resilience | 13 | 7 | 7 | **6** |
@@ -203,25 +203,28 @@ the decision arm at floor 0 — the full captured list, before any cap:
 | d11_coalition-urban-transitions | 23 | 19 | 22 | 1 |
 | d2,d3,d6,d13,d14,d15,d16 | — | all | all | 0 |
 
-**The loss is dominated by expected documents that never enter the candidate
-pool at all** — 20 of the 104 expected-document slots across the 13 positive
-cases (81 unique ids; a few documents appear in more than one case) — not by
-rank position and not by the floor: only 4 are
-in the list but below the k=25 cap (d4: 1, d11: 3). The pool is the reranker's
-`rerank_candidates=100` chunks with `cite_rerank_per_doc_cap=2`, so this points
-at chunk boundaries / per-document chunk representation after the re-parse —
-exactly the next step issue #559 names.
+**Most of the loss is expected documents that are absent from the captured
+list altogether** — 20 of the 104 expected-document slots across the 13 positive
+cases (81 unique ids; a few documents appear in more than one case) — while only
+4 are in the list but below the k=25 cap (d4: 1, d11: 3). *Absent from the list*
+is as far as this capture can speak: it records the returned documents, not the
+stage-1 candidate set, so a document can be missing because fusion dropped it,
+because the `cite_rerank_per_doc_cap=2` selection passed over it, because the
+`rerank_candidates=100` window is narrower than the fused list, **or** because
+retrieval never surfaced it. The capture does not distinguish those stages.
 
 **Best hypothesis for the residual ≥2.1 pt**, in order: (1) the re-parse changed
-which chunks carry a document's expected content — a document whose matching
-passage is now split across chunks, or pushed out of the 100-chunk candidate
-window by longer/shorter neighbours, cannot be retrieved at any floor;
-(2) the rerank window composition shifted because the per-doc cap of 2 now
-selects different chunks; (3) query understanding's contribution changed with
-the new text. The discriminating evidence is the per-case `retrieved_ids` in the
-two committed baseline reports (`...qa-mistral-prod-clone` vs
-`...qa-sonnet-corpus`): which expected documents moved out, and whether the same
-documents are absent from the pool on both arms.
+which chunks carry a document's expected content, so its matching chunk falls
+outside the 100-chunk rerank window or is out-selected by the per-document cap;
+(2) chunk boundaries split a passage that used to be one retrievable chunk;
+(3) query understanding's contribution changed with the new text. The
+discriminating evidence is (a) the per-case `retrieved_ids` in the two committed
+baseline reports (`...qa-mistral-prod-clone` vs `...qa-sonnet-corpus`) — which
+expected documents moved, and whether the same documents are absent on both
+arms — and (b) one instrumented re-run that records the stage-1 fused candidate
+ids and the rerank window (`return_intermediate_results` already exposes
+`debug.fused_nodes` and `debug.rerank_window_ids`) for the cases that lost
+documents. Until (b) runs, this note does not claim which stage drops them.
 
 **A fresh Mistral-vs-Sonnet capture is not available**: both environments now
 serve Sonnet text (only 8-9 `mistral` rows remain of 624), so re-running the A/B
@@ -279,10 +282,18 @@ references #559 so the state stays connected.
 ## Reproduce
 
 ```bash
-# service -> qa RDS, floor zeroed, QA's retrieval flags
-CITE_LOGIT_FLOOR=0 ./scripts/with-remote-env.sh qa bash -c 'cd search-service &&
-  ./venv/bin/python -m app.main'   # see the plan's Task 3 for the detached form
-cd search-service && ./venv/bin/python -m scripts.capture_cite_scores \
+# 1. the service: qa RDS, floor zeroed, QA's retrieval flags. Run it detached
+#    (a backgrounded child keeps the launching shell's pipes open, so launch it
+#    from a setsid/double-fork wrapper or another terminal).
+CITE_LOGIT_FLOOR=0 QUERY_UNDERSTANDING_ENABLED=true QUERY_EXPANSION_LANES_ENABLED=true \
+QUERY_UNDERSTANDING_LLM_ENABLED=true DEEP_RESCUE_MAX=10 \
+EXPANSION_FACETS='["topic","geography"]' \
+./scripts/with-remote-env.sh qa bash -c 'cd search-service && ./venv/bin/python -m app.main'
+# wait for GET /health -> {"status":"healthy"} before continuing
+
+# 2. capture and analyze (DATABASE_URL comes from with-remote-env.sh)
+./scripts/with-remote-env.sh qa bash -c 'cd search-service &&
+  ./venv/bin/python -m scripts.capture_cite_scores \
   --evalset ../evaluation/evalsets/evalset_cite_01.json \
   --evalset ../evaluation/evalsets/evalset_cite_02.json \
   --out ../evaluation/results/cite-floor-sonnet-2026-12-03.json

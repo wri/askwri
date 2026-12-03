@@ -318,7 +318,8 @@ class Settings(BaseSettings):
     # 0.05 as a recall-first product decision, overriding that guard: cite mode
     # exists to widen an annotated bibliography, and 0.05 buys cite_01 +1.7 MAP
     # / +9.1 recall (6 recovered relevant documents across 5 queries) for -4.9pt
-    # precision, while cite_02 MAP and recall are unchanged. At k=25 on this
+    # golden EN macro precision at k=25, while cite_02 MAP and recall are
+    # unchanged. At k=25 on this
     # arm: cite_01 44.8/79.0, cite_02 67.4/84.4 (0.09 was 43.1/69.9 and
     # 67.4/84.4). The [0.05,0.09) band is 8.1% precise on cite_01 and 0% on
     # cite_02; lists are capped at maxResults=25 either way (median cite_01 list

@@ -117,10 +117,11 @@ def load_corpus() -> set[str]:
 def capture_case(tc: dict, *, expansion: bool, corpus: set[str] | None = None) -> dict:
     """One evalset case -> the cite_floor case dict."""
     corpus = load_corpus() if corpus is None else corpus
-    if "expected_external_ids" in tc:
-        # Present-and-empty means a negative case; `??` semantics, as the
-        # harness reads it. Do not fall through to the nested list.
-        expected = list(tc["expected_external_ids"] or [])
+    top = tc.get("expected_external_ids")
+    if top is not None:
+        # Present (even empty) wins; null means missing, as the harness's `??`
+        # reads it — an empty list is a negative case, a null is not.
+        expected = list(top)
     else:
         expected = list((tc.get("retrieval_ground_truth") or {})
                         .get("expected_external_ids") or [])
