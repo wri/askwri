@@ -13,8 +13,6 @@ import { NextRequest, NextResponse } from 'next/server'
 import path from 'node:path'
 import fs from 'node:fs/promises'
 import { createHash } from 'node:crypto'
-import { promisify } from 'node:util'
-import { gzip } from 'node:zlib'
 import { initializeDatabase } from '../../../db/data-source'
 import { getCatalogItems } from '../../../db/queries/getCatalogItems'
 
@@ -22,18 +20,21 @@ export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
 
-const gzipAsync = promisify(gzip)
-
 // The catalog only changes on ingest, so short-lived shared caching is safe;
 // the ETag turns repeat sessions into 304s (issue #302).
 const CACHE_CONTROL = 'public, max-age=300, stale-while-revalidate=3600'
 
 /**
- * Serialize the catalog payload with caching + compression headers.
- * Next's built-in `compress` never gzips App Router route-handler responses
- * (vercel/next.js#73693), so gzip is applied here to hold end to end
- * through the ALB. The ETag hashes the content-bearing fields only —
- * `updatedAt` changes per request and must not break 304 revalidation.
+ * Serialize the catalog payload with caching headers.
+ *
+ * Compression is deliberately NOT applied here. Next's server compresses
+ * App Router route-handler responses, so the manual gzip this used to do
+ * produced a body compressed twice behind a single `Content-Encoding: gzip`
+ * header: browsers decode one layer, `res.json()` throws on the second, and
+ * `getCatalog()` silently falls back to an empty catalog — which is how the
+ * cite results lost their database short summaries (2026-12-03). The ETag
+ * hashes the content-bearing fields only — `updatedAt` changes per request
+ * and must not break 304 revalidation.
  */
 async function catalogResponse(
   req: NextRequest,
@@ -64,15 +65,7 @@ async function catalogResponse(
     source: payload.source,
   })
   headers['Content-Type'] = 'application/json'
-  const acceptsGzip = /(^|,)\s*gzip\s*(;|,|$)/i.test(
-    req.headers.get('accept-encoding') ?? '',
-  )
-  if (!acceptsGzip) {
-    return new NextResponse(body, { headers })
-  }
-  const compressed = await gzipAsync(Buffer.from(body))
-  headers['Content-Encoding'] = 'gzip'
-  return new NextResponse(new Uint8Array(compressed), { headers })
+  return new NextResponse(body, { headers })
 }
 
 function norm(s: string) {
