@@ -243,7 +243,7 @@ class _TwoChunkRetriever:
 
 class _KeepCleanReranker:
     # Scores must be rerank-scale (0-1): the real Bedrock reranker assigns
-    # fresh relevance scores, and cite mode's relevance floor (0.05) drops
+    # fresh relevance scores, and cite mode's relevance floor (0.09) drops
     # the raw RRF-scale fusion scores (~0.008) — without this the response
     # would be empty and the pre/post-rerank distinction unobservable.
     def postprocess_nodes(self, nodes, query_bundle=None, top_n=None):

@@ -103,7 +103,7 @@ floor. (The harness's own smoke run drops `nq-pt-02` entirely and one
 insensitive to that — the weakest target is 0.809 against a candidate floor of
 at most 0.20 — so the capture counts the fixture as written.)
 
-## The decision: the pre-registered rule kept 0.09; the owner confirmed 0.05
+## The decision: the rule kept 0.09; 0.05 was tried and reverted the same day
 
 Applied to the decision arm, the pre-registered rule:
 
@@ -117,18 +117,17 @@ Applied to the decision arm, the pre-registered rule:
    evalset → the rule **kept 0.09**.
 
 **Then the owner confirmed 0.05 on recall grounds, as an explicit override of
-that guard — not its output, and not a ruling that 0.09 was wrong.** Cite mode
-exists to widen an annotated bibliography, and recall at the tail is worth more
-to it than list precision. The precision cost below is accepted and owed a
-follow-up: see "The 0.05 experiment" at the end. The rule's own
-premise had already lapsed (its junk band no longer exists), so the guard it
-used to protect a cliff was protecting a flat line. 0.05 is the boundary at the
-top of the worst remaining band ([0.00,0.05), 14.0% precise), and the table
-below is exactly what it buys and costs. Rollback is one constant.
+that guard — not its output, and not a ruling that 0.09 was wrong.** It shipped
+in #571 (merged `14f52a5`) and was **reverted the same day** once the
+expansion-on arm was measured: on the arm QA actually serves, 0.05 cost cite_02
+**−1.4 MAP / −2.5 recall** (73.7/88.2 → 72.3/85.7) while cite_01 gained only
++0.2 MAP / +4.0 recall. The recall purchase visible on the flags-off arm did not
+transfer; at 0.05 the extra weak documents displace relevant ones inside the
+`maxResults=25` window, which is AP's non-monotonicity in the floor showing up
+on a different arm. See "The live-arm result of 0.05" below and the revert PR.
 
-Read the numbers, not the label: *the rule said keep 0.09 and was overridden for
-recall; 0.05 is a monitored product experiment, not a finding that the bands
-support it.*
+The numbers below are still the right evidence for the follow-up: they say
+exactly what the floor buys on each arm, per case and per band.
 
 ## What 0.05 buys and costs
 
@@ -234,36 +233,90 @@ serve Sonnet text (only 8-9 `mistral` rows remain of 624), so re-running the A/B
 would need a paid re-parse. The committed per-case reports are the evidence to
 start from.
 
-## The 0.05 experiment: what to watch, and rollback
+## The live-arm result of 0.05 (why it was reverted)
 
-0.05 is a monitored experiment, not a settled optimum. Watch for:
+The sweep above is the flags-off arm. QA serves the **expansion-on** arm, and its
+ungated eval run (workflow `QA Evalset`, "Run evalsets" step) gives a clean
+before/after because nothing else between those two commits changes retrieval
+behaviour:
 
-- **List noise in real use.** The user-visible cost is the weak-tier tail: on
-  cite_01 a query typically gains ~7 rows, about half a relevant source among
-  them. If cite lists read as padded, revert the constant to 0.09 — the gate
-  baseline in this PR goes back with it.
-- **Per-mode or query-shape floors.** The gain is concentrated in 5 of 11
-  cite_01 queries and zero of 13 cite_02 positives. A single global constant
-  cannot express that; a per-mode or per-query-shape floor could, and the
-  per-case tables above are the starting evidence.
-- **Which documents the extra band is.** If the added band is junk-band
-  retrieval (short-doc chunks, multilingual chunking, or a whole short document
-  scoring above a long one's chunk), the fix belongs upstream of the floor.
+| commit | floor | cite_01 MAP / recall | cite_02 MAP / recall |
+|---|---|---|---|
+| `3e2abc9` (before) | 0.09 | 39.5 / 69.8 | **73.7 / 88.2** |
+| `14f52a5` (#571) | 0.05 | 39.7 / **73.8** | **72.3 / 85.7** |
+| delta | | +0.2 / **+4.0** | **−1.4 / −2.5** |
 
-Before any further floor work, re-derive the tiers (0.30 / 0.70) on the same
-corpus: the band table says [0.30,0.40) and [0.60,0.70) are weak (27.8%,
-28.6%) with small n, and tier boundaries and floor boundaries should be decided
-together.
+The gated flags-off arm behaved exactly as the capture predicted — cite_01
+44.8/79.0 and cite_02 67.4/84.4, both GATE PASS at ±1pp — so the capture is
+sound; what it could not predict is the *other* arm's response. On the arm users
+get, the recall gain is cite_01-only and cite_02 pays for it. Owner decision:
+revert to 0.09.
+
+**Method note for the follow-up:** this is the second time a flags-off
+measurement has not transferred to the expansion-on arm (the −2.7 itself is the
+first). Any future floor change must be measured on **both** arms before it
+ships, and the ungated arm's numbers are in the workflow log, not in a committed
+baseline — capture them by hand from `QA Evalset` run logs for the commit before
+and after.
+
+## Trail for the follow-up investigation
+
+Everything the next piece of work needs, so it does not have to re-derive any of
+this:
+
+**The floor question is answered on the flags-off arm, open on the other.**
+- Flags-off: floor leverage on cite_02 is ≤0.6 pt (68.0 at ≤0.04 vs 67.4 at
+  0.09–0.12); on cite_01 lowering to 0.05 buys +1.7 MAP / +9.1 recall for
+  −4.9 pt golden macro precision.
+- Expansion-on: 0.09 → 0.05 costs cite_02 1.4 MAP / 2.5 recall. So the
+  expansion-on arm's floor optimum is at or above 0.09, not below it. Do not
+  lower this constant again without measuring that arm.
+
+**The residual ≥2.1 pt (issue #559's actual question).** 20 of the 104 expected
+cite_02 slots are absent from the returned list at floor 0 (d7 7/14, d12 6/13,
+d1 3/11, d4 2/9, d5 1/5, d11 1/23); only 4 are present but below the k=25 cap.
+The capture records no stage-1 candidate set, so *which stage* drops them is
+still open. Next step, in order:
+1. One instrumented run with `return_intermediate_results: true` for d7, d12,
+   d1, d4, recording `debug.fused_nodes` and `debug.rerank_window_ids` — this
+   separates fusion, the `cite_rerank_per_doc_cap=2` selection, and the
+   `rerank_candidates=100` window from plain retrieval.
+2. Per-case diff of `retrieved_ids` between
+   `evaluation/baselines/2026-12-02-qa-mistral-prod-clone/` and
+   `...-qa-sonnet-corpus/`: which expected documents moved, and whether the same
+   ones are absent on both sides (a fresh Mistral-vs-Sonnet capture is not
+   possible — both environments now serve Sonnet text).
+3. Only then decide whether the cause is chunk boundaries, the per-doc cap, or
+   fusion.
+
+**Why precision falls off in the incoming band.** The `[0.05, 0.09)` band is
+8.1% precise on cite_01 and 0% on cite_02; the added documents are labelled
+`weak` and capped at 25 either way. Candidates to discriminate: junk-band
+retrieval, short-document chunking (a whole short document out-scoring a long
+one's chunk), and multilingual chunks. The per-case deltas and the band table
+above are the starting evidence.
+
+**Tooling that already exists for this.** `scripts/capture_cite_scores.py`
+(`--evalset`, both arms, product params, `CITE_LOGIT_FLOOR=0`) and
+`scripts/analyze_cite_scores.py` (per-arm sweep at k=25, per-case table, bands,
+smoke) plus `scripts/cite_floor.py` (the metric arithmetic, mirroring
+`evaluation/lib/metrics.ts`). Re-derive with those; do not re-implement the
+metrics.
+
+**Before any floor change:** re-derive the tiers (0.30 / 0.70) on the same
+corpus — [0.30,0.40) and [0.60,0.70) are weak bands (27.8%, 28.6%) with small n,
+and tier and floor boundaries should be decided together.
 
 ## Where the regression lives
 
 Issue **#559** (OPEN, owner: repo owner) is the durable home. Its premise "the
-floor explains part of it" is now answered: the floor is cleared, and the note
-above replaces that hypothesis with a pool/chunking one. The next step is the
-per-case diff of the two committed baseline reports described above. This note
-and the config comment are the durable record of the floor measurement; the PR
-references #559 so the state stays connected.
-
+floor explains part of it" is now answered on the flags-off arm: the floor is
+cleared there, and the note above replaces that hypothesis with a
+pool/chunking one. On the expansion-on arm the floor's own contribution is now
+also bounded — 0.09 → 0.05 cost 1.4 MAP, so an at-or-above-0.09 floor is the
+right setting there — which leaves the residual as a retrieval-stage question,
+per the trail above. This note, the config comment and the #559 comment are the
+durable record; #571 and the revert PR carry the two measurements.
 
 ## Caveats
 
@@ -280,7 +333,8 @@ references #559 so the state stays connected.
   `cite_02`'s only reproducibility estimate remains 1.2 pt MAP (two identical
   Sonnet runs).
 - The captured local as-is arm is not QA's deployed expansion arm (60.3 vs
-  74.3), so this note makes no claim about that arm's floor.
+  74.3), so the local sweep says nothing about that arm. Its floor response was
+  measured on the deployed arm instead — see "The live-arm result of 0.05".
 
 ## Reproduce
 
