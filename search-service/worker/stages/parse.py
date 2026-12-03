@@ -524,8 +524,22 @@ def run(document_id):
         # instead of unpublishing it (issue #310). First write per job wins:
         # a reaped/retried parse re-runs with the doc already 'processing',
         # and overwriting would lose the real prior status.
+        # Across jobs (#563): a job that failed after this point left the doc
+        # 'processing', so a NEW job for it (reingest_all, admin re-enqueue)
+        # inherits the status the newest earlier job recorded. Without this,
+        # publish sees 'processing', parks a searchable doc in needs_review,
+        # and it silently leaves search. Earlier rows that recorded
+        # 'processing' (written before this fix) are skipped, not inherited.
         conn.execute(
-            """UPDATE ingestion_jobs SET prior_status = d.status
+            """UPDATE ingestion_jobs SET prior_status = CASE
+                   WHEN d.status = 'processing' THEN COALESCE(
+                       (SELECT p.prior_status FROM ingestion_jobs p
+                         WHERE p.document_id = d.id AND p.id <> ingestion_jobs.id
+                           AND p.prior_status IS NOT NULL
+                           AND p.prior_status <> 'processing'
+                         ORDER BY p.created_at DESC LIMIT 1),
+                       d.status)
+                   ELSE d.status END
                FROM documents d
                WHERE d.id = %s AND ingestion_jobs.document_id = d.id
                  AND ingestion_jobs.status = 'running'
