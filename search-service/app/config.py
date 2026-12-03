@@ -307,11 +307,36 @@ class Settings(BaseSettings):
     # re-derived after EACH corpus change — the floor moves every time the
     # chunk text or embedding model changes (0.08 on the 3-small corpus →
     # 0.10 post-embed-cutover → 0.09 post-Mistral-re-parse, which holds the
-    # recall gate at R83.1 with P30.6/F1 44.7). Re-derive with
-    # scripts/capture_cite_scores.py + analyze_cite_scores.py after any
-    # candidate-pool change; the deployed cutover gets its own derivation.
+    # recall gate at R83.1 with P30.6/F1 44.7).
+    #
+    # Re-derived 2026-12-03 on the Sonnet-parsed qa corpus (the corpus
+    # production also serves) at the product's own config, on the flags-off arm
+    # ONLY — the deterministic arm production runs and the one the QA gate
+    # measures. The pre-registered rule KEPT 0.09 (no junk band is left to sit
+    # on: lowest bands 14.0%/18.2%, precision flat 14-18% up to 0.20, and every
+    # floor below 0.07 loses >2pt golden macro precision). The owner then
+    # CONFIRMED 0.05 for recall, as an explicit override of that guard — not its
+    # output. Cite mode exists to widen an annotated bibliography, and 0.05 buys
+    # cite_01 +1.7 MAP
+    # / +9.1 recall (6 recovered relevant documents across 5 queries) for -4.9pt
+    # golden EN macro precision at k=25, while cite_02 MAP and recall are
+    # unchanged. At k=25 on this
+    # arm: cite_01 44.8/79.0, cite_02 67.4/84.4 (0.09 was 43.1/69.9 and
+    # 67.4/84.4). The [0.05,0.09) band is 8.1% precise on cite_01 and 0% on
+    # cite_02; lists are capped at maxResults=25 either way (median cite_01 list
+    # 17 -> 25). Rollback = revert this one constant to 0.09.
+    # On this flags-off arm the floor accounts for at most 0.6pt of cite_02's
+    # -2.7pt; the -2.7 itself was measured on QA's expansion-on arm, which this
+    # derivation does not cover (see
+    # docs/research/2026-12-03-cite-floor-rederivation-sonnet.md). The
+    # expansion-on arm is NOT covered and needs its own derivation when that
+    # work ships.
+    #
+    # Re-derive with scripts/capture_cite_scores.py (--evalset for the gen-2
+    # sets) + analyze_cite_scores.py after any candidate-pool change; the
+    # deployed cutover gets its own derivation.
     # TODO(golden-set): formal per-language floor/tier recalibration.
-    cite_logit_floor: float = 0.09        # Drop docs below this relevance score
+    cite_logit_floor: float = 0.05        # Drop docs below this relevance score
     cite_strong_threshold: float = 0.70
     cite_partial_threshold: float = 0.30
 
