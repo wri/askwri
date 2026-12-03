@@ -305,6 +305,31 @@ def _wait_for_open_jobs(ids: list, label: str) -> None:
         time.sleep(30)
 
 
+def _stop_on_failed_jobs(ids: list, label: str) -> None:
+    """Stop the load if any document's latest job in the group ended in 'error'.
+
+    An errored job is no longer open, so _wait_for_open_jobs clears on it; the
+    document is left in 'processing', out of search (#563). Advancing would
+    strand it silently, so name it and stop instead.
+    """
+    from app.db import get_pool
+    with get_pool().connection() as conn:
+        failed = conn.execute(
+            """SELECT d.external_id, left(coalesce(last.error, ''), 200)
+               FROM (SELECT DISTINCT ON (j.document_id) j.document_id, j.status, j.error
+                       FROM ingestion_jobs j WHERE j.document_id = ANY(%s)
+                      ORDER BY j.document_id, j.created_at DESC) last
+               JOIN documents d ON d.id = last.document_id
+               WHERE last.status = 'error'""",
+            (ids,)).fetchall()
+    if failed:
+        lines = "\n".join(f"  {ext}: {err}" for ext, err in failed)
+        sys.exit(f"{label}: {len(failed)} job(s) failed; load stopped.\n{lines}\n"
+                 "Their text is loaded but they are out of search. Re-ingest them with "
+                 "`reingest_all --ids …` (no --reparse: the loaded text is re-used), "
+                 "then re-run load; loaded documents are skipped.")
+
+
 def cmd_load(work: Path, apply: bool, batch_size: int) -> None:
     from psycopg.types.json import Jsonb
 
@@ -371,6 +396,7 @@ def cmd_load(work: Path, apply: bool, batch_size: int) -> None:
         # document's embed stage, its chunks still come from the old text, so
         # keep that window to one group's worth of documents.
         _wait_for_open_jobs(ids, f"group {i // batch_size + 1}")
+        _stop_on_failed_jobs(ids, f"group {i // batch_size + 1}")
         print(f"loaded {min(i + batch_size, len(todo))}/{len(todo)}", flush=True)
 
 

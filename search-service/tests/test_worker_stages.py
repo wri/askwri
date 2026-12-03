@@ -661,6 +661,109 @@ class TestParseStage:
         )
 
 
+class TestPriorStatusAcrossJobs:
+    """#563: a job that fails after parse leaves the document in 'processing'.
+    The next job for that document (a retry via reingest_all or the admin
+    re-enqueue) must record the status the document had before the FAILED job
+    started, not 'processing' — otherwise publish parks a previously
+    searchable document in needs_review and it silently leaves search."""
+
+    def _setup(self, tmp_path, monkeypatch):
+        docs_dir = tmp_path / "documents"
+        docs_dir.mkdir()
+        shutil.copy(_FIXTURE_PDF, docs_dir / "sample.pdf")
+        (tmp_path / "intake").mkdir()
+        monkeypatch.setenv("INTAKE_LOCAL_DIR", str(tmp_path / "intake"))
+        monkeypatch.delenv("DOCUMENTS_S3_BUCKET", raising=False)
+        monkeypatch.setenv("PARSE_BACKEND", "pypdf")
+        monkeypatch.delenv("FORCE_REPARSE", raising=False)
+        monkeypatch.setattr(
+            "worker.llm.chat_json",
+            lambda system, user, schema, model, max_tokens=1500:
+                {f: None for f in schema["properties"]})
+        from app.config import get_settings
+        get_settings.cache_clear()
+
+    def _doc_with_jobs(self, db, earlier):
+        """A document left 'processing', its earlier jobs as (status,
+        prior_status, hours_ago), and one new running job with no
+        prior_status. Returns (doc_id, new_job_id)."""
+        with psycopg.connect(db) as conn:
+            doc_id = _insert_document(conn, s3_key="documents/sample.pdf")
+            conn.execute("UPDATE documents SET status='processing' WHERE id=%s", (doc_id,))
+            for status, prior, hours_ago in earlier:
+                conn.execute(
+                    """INSERT INTO ingestion_jobs (document_id, stage, status, prior_status, created_at)
+                       VALUES (%s, 'parse', %s, %s, now() - make_interval(hours => %s))""",
+                    (doc_id, status, prior, hours_ago))
+            job_id = conn.execute(
+                """INSERT INTO ingestion_jobs (document_id, stage, status)
+                   VALUES (%s, NULL, 'running') RETURNING id""", (doc_id,)).fetchone()[0]
+            conn.commit()
+        return doc_id, job_id
+
+    def _prior(self, db, job_id):
+        with psycopg.connect(db) as conn:
+            return conn.execute(
+                "SELECT prior_status FROM ingestion_jobs WHERE id=%s", (job_id,)).fetchone()[0]
+
+    def test_retry_inherits_the_failed_jobs_prior_status(
+        self, tmp_path, stages_test_db, monkeypatch
+    ):
+        self._setup(tmp_path, monkeypatch)
+        doc_id, job_id = self._doc_with_jobs(stages_test_db, [("error", "searchable", 1)])
+        from worker.stages.parse import run
+        run(doc_id)
+        assert self._prior(stages_test_db, job_id) == "searchable"
+
+    def test_retry_skips_an_earlier_job_that_recorded_processing(
+        self, tmp_path, stages_test_db, monkeypatch
+    ):
+        """A job poisoned before this fix (prior_status='processing') must not
+        pass the poison on: the newest real status before it wins."""
+        self._setup(tmp_path, monkeypatch)
+        doc_id, job_id = self._doc_with_jobs(
+            stages_test_db, [("error", "searchable", 3), ("error", "processing", 1)])
+        from worker.stages.parse import run
+        run(doc_id)
+        assert self._prior(stages_test_db, job_id) == "searchable"
+
+    def test_retry_takes_the_most_recent_earlier_job(
+        self, tmp_path, stages_test_db, monkeypatch
+    ):
+        """An older job's status is history; the latest failed job's is current."""
+        self._setup(tmp_path, monkeypatch)
+        doc_id, job_id = self._doc_with_jobs(
+            stages_test_db, [("done", "searchable", 5), ("error", "needs_review", 1)])
+        from worker.stages.parse import run
+        run(doc_id)
+        assert self._prior(stages_test_db, job_id) == "needs_review"
+
+    def test_processing_with_no_earlier_record_stays_processing(
+        self, tmp_path, stages_test_db, monkeypatch
+    ):
+        """Nothing to inherit: record what is there, and publish parks it for
+        review (the safe default)."""
+        self._setup(tmp_path, monkeypatch)
+        doc_id, job_id = self._doc_with_jobs(stages_test_db, [])
+        from worker.stages.parse import run
+        run(doc_id)
+        assert self._prior(stages_test_db, job_id) == "processing"
+
+    def test_a_document_not_in_processing_records_its_own_status(
+        self, tmp_path, stages_test_db, monkeypatch
+    ):
+        """Inheritance applies only to a document a failed job left behind."""
+        self._setup(tmp_path, monkeypatch)
+        doc_id, job_id = self._doc_with_jobs(stages_test_db, [("done", "needs_review", 5)])
+        with psycopg.connect(stages_test_db) as conn:
+            conn.execute("UPDATE documents SET status='searchable' WHERE id=%s", (doc_id,))
+            conn.commit()
+        from worker.stages.parse import run
+        run(doc_id)
+        assert self._prior(stages_test_db, job_id) == "searchable"
+
+
 class TestParseCache:
     """Issue #310 follow-up (Fix 1): stored text is re-used whenever its
     parsed_content_hash matches the document's content_hash and it came from a

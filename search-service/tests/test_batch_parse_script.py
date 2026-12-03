@@ -281,3 +281,41 @@ def test_load_skips_a_fully_matching_row(tmp_path, stub_pool, capsys):
     assert conn.queries[0][0].startswith("SELECT")   # only the outer SELECT ran
     assert enqueued == []
     assert "0 to load" in capsys.readouterr().out
+
+
+def test_load_stops_when_a_groups_job_failed(tmp_path, stub_pool, capsys):
+    """#563: a job that ended in 'error' is no longer open, so the wait clears;
+    the load must stop and name the document, not advance with it stranded."""
+    h1, h2 = "aa" * 32, "cc" * 32
+    d1 = "11111111-1111-1111-1111-111111111111"
+    d2 = "22222222-2222-2222-2222-222222222222"
+    _load_work(tmp_path, docs=[h1, h2], texts=[h1, h2])
+    # outer SELECT, group 1: pre-write poll, re-SELECT, INSERT, post-write poll,
+    # failure check (one failed). Group 2 must never start.
+    conn, enqueued = stub_pool([[(d1, h1, None, None, None), (d2, h2, None, None, None)],
+                               [(0,)],
+                               [(h1, "searchable")],
+                               [],
+                               [(0,)],
+                               [("ext-0", "ThrottlingException: too many tokens")]])
+    with pytest.raises(SystemExit) as exc:
+        bp.cmd_load(tmp_path, apply=True, batch_size=1)
+    msg = str(exc.value)
+    assert "ext-0" in msg and "ThrottlingException" in msg
+    # the remedy re-uses the loaded text; a --reparse would pay to parse again
+    assert "reingest_all --ids …`" in msg and "--ids … --reparse" not in msg
+    assert enqueued == [d1]
+    failure_check = conn.queries[5]
+    assert "status = 'error'" in failure_check[0] and failure_check[1] == ([d1],)
+
+
+def test_load_continues_when_no_job_failed(tmp_path, stub_pool):
+    h1, h2 = "aa" * 32, "cc" * 32
+    d1 = "11111111-1111-1111-1111-111111111111"
+    d2 = "22222222-2222-2222-2222-222222222222"
+    _load_work(tmp_path, docs=[h1, h2], texts=[h1, h2])
+    conn, enqueued = stub_pool([[(d1, h1, None, None, None), (d2, h2, None, None, None)],
+                               [(0,)], [(h1, "searchable")], [], [(0,)], [],
+                               [(0,)], [(h2, "searchable")], [], [(0,)], []])
+    bp.cmd_load(tmp_path, apply=True, batch_size=1)
+    assert enqueued == [d1, d2]
