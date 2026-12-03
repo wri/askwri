@@ -1,11 +1,11 @@
 {
   "tolerance_pp": 1,
-  "note": "No-facet control arm (EVAL_EXPANSION=off) on QA. Update deliberately, in the PR whose change is expected to move the scores. Refreshed 2026-12-02 after QA's corpus was replaced with production clone (219 -> 279 docs) and text rebuilt Mistral -> Sonnet 5.5; these are that day's gate-run numbers. cite_02 MAP 73.7 -> 67.4 is only partly explained: the controlled same-corpus acceptance run measured 77.0 -> 74.3, so the parser accounts for ~2.7pt and the corpus change for the rest. Do not read a further cite_02 decline as noise until that gap is closed (tracked in the qa-eval issue). 2026-12-03: the cite floor was re-derived on this corpus and kept at 0.09; a local capture at the product config (flags-off arm) reproduced these numbers exactly (cite_01 43.1/69.9, cite_02 67.4/84.4), so no values changed. The floor does not explain the cite_02 gap \u2014 see docs/research/2026-12-03-cite-floor-rederivation-sonnet.md.",
+  "note": "No-facet control arm (EVAL_EXPANSION=off) on QA. Update deliberately, in the PR whose change is expected to move the scores. Refreshed 2026-12-02 after QA's corpus was replaced with production clone (219 -> 279 docs) and text rebuilt Mistral -> Sonnet 5.5; these are that day's gate-run numbers. cite_02 MAP 73.7 -> 67.4 is only partly explained: the controlled same-corpus acceptance run measured 77.0 -> 74.3, so the parser accounts for ~2.7pt and the corpus change for the rest. Do not read a further cite_02 decline as noise until that gap is closed (tracked in the qa-eval issue). 2026-12-03: the cite floor was re-derived on this corpus and kept at 0.09; a local capture at the product config (flags-off arm) reproduced these numbers exactly (cite_01 43.1/69.9, cite_02 67.4/84.4), so no values changed. The floor does not explain the cite_02 gap \u2014 see docs/research/2026-12-03-cite-floor-rederivation-sonnet.md. 2026-12-03: the cite floor moved 0.09 -> 0.05 as a deliberate recall-first product decision (the pre-registered rule returned 0.09); measured on this arm at k=25: cite_01 44.8/79.0, cite_02 67.4/84.4. Rollback = revert the constant. See docs/research/2026-12-03-cite-floor-rederivation-sonnet.md.",
   "sets": {
     "evalset_cite_01.json": {
       "evalset_version": "3.2",
-      "map": 43.1,
-      "attainable_recall": 69.9,
+      "map": 44.8,
+      "attainable_recall": 79.0,
       "corpus_size": 279
     },
     "evalset_cite_02.json": {

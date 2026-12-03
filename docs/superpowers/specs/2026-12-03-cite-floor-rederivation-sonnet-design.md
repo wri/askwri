@@ -214,6 +214,13 @@ beside them and is not a gate, because it is in flight.
    candidate, **keep 0.09** and report that the floor does not explain the drop.
    That is a valid outcome, not a failure.
 
+**Recorded outcome (2026-12-03).** The rule returned 0.09 (rule 1's precondition
+lapsed — no band under ~5% survives on the Sonnet corpus — and every candidate
+below 0.07 failed the precision guard). The product owner then elected **0.05**
+as a recall-first decision, overriding that guard; the research note records the
+measured buy/cost, the rollback, and the follow-up. This section stays as the
+pre-registration, not a description of what shipped.
+
 ## Deliverables
 
 1. `scripts/cite_floor.py` — pure functions `map_at_floor(cases, floor, k)` and

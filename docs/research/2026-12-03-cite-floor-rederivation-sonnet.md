@@ -72,8 +72,8 @@ out, not because the floor trimmed it.
 
 `cite_01` is a different story: a floor of 0.05 buys **+1.7 MAP and +9.1 recall**
 (43.1→44.8, 69.9→79.0). It also costs **4.9 pt** golden macro precision at k=25
-(34.9→30.0), which is the pre-registered guard's limit (2 pt). Recorded as an
-option below, not taken.
+(34.9→30.0), beyond the pre-registered guard's 2 pt limit. That is the trade the
+owner took — see "The decision" below.
 
 ## The bands
 
@@ -103,7 +103,7 @@ floor. (The harness's own smoke run drops `nq-pt-02` entirely and one
 insensitive to that — the weakest target is 0.809 against a candidate floor of
 at most 0.20 — so the capture counts the fixture as written.)
 
-## The decision: keep 0.09 — the conservative choice under the current guard
+## The decision: the pre-registered rule kept 0.09; the owner chose 0.05
 
 Applied to the decision arm, the pre-registered rule:
 
@@ -114,17 +114,23 @@ Applied to the decision arm, the pre-registered rule:
 3. **Smoke guard:** passes at every candidate.
 4. Reported: cite_02 68.0 at ≤0.04, 67.4 at 0.05-0.12.
 5. The only admissible boundary (0.08) is within ±0.01 of 0.09 and moves neither
-   evalset → **the floor stays 0.09**.
+   evalset → the rule **kept 0.09**.
 
-Read this as: *0.09 is the conservative choice under the current 2 pt precision
-shield, not a finding that 0.09 is optimal.* The measurement below is what the
-precision/recall trade actually looks like, and it is an open thread (see
-"Open thread" at the end).
+**Then the rule was overridden, on the record.** The product owner chose **0.05**
+as a recall-first decision: cite mode exists to widen an annotated bibliography,
+and recall at the tail is worth more to it than list precision. The rule's own
+premise had already lapsed (its junk band no longer exists), so the guard it
+used to protect a cliff was protecting a flat line. 0.05 is the boundary at the
+top of the worst remaining band ([0.00,0.05), 14.0% precise), and the table
+below is exactly what it buys and costs. Rollback is one constant.
 
-## The 0.05 alternative, measured
+Read the numbers, not the label: *the rule said keep 0.09 and was overridden for
+recall; 0.05 is a monitored product experiment, not a finding that the bands
+support it.*
 
-Lowering to 0.05 is the one live alternative (0.08 changes nothing). Per case,
-decision arm, k=25:
+## What 0.05 buys and costs
+
+Per case, decision arm, k=25:
 
 | cite_01 case | P@25 0.09 → 0.05 | R@25 0.09 → 0.05 | AP 0.09 → 0.05 |
 |---|---|---|---|
@@ -157,9 +163,15 @@ floor would add at 0.05):
 So the recall purchase is real but narrow: **6 relevant cite_01 documents**
 (q3, q7, q8, q10, q11 — the LVC / urban-finance / hydrogen queries), **zero on
 cite_02**, zero on the non-English smoke set. In exchange the list grows by 86
-irrelevant cite_02 documents and golden macro precision falls 4.9 pt. That is
-the shape of the trade, and it is why 0.05 is recorded rather than taken under a
-guard written for a corpus whose junk band has disappeared.
+irrelevant cite_02 documents and golden macro precision falls 4.9 pt; median
+list length on cite_01 goes 17 → 25, and 6 of 16 cite_01 cases now fill the cap
+(9 of 16 on cite_02).
+
+Why take it anyway: cite mode is recall-first by design (the 2026-07-23
+derivation rejected the F1 peak for the same reason), every added document
+sits below the `cite_partial_threshold` and is labelled **weak**, the list is
+capped at 25 regardless, and an unlabelled document is not a wrong one — the
+precision numbers here are a floor, not an estimate.
 
 ## What this means for #559, and where the residual lives
 
@@ -216,26 +228,26 @@ serve Sonnet text (only 8-9 `mistral` rows remain of 624), so re-running the A/B
 would need a paid re-parse. The committed per-case reports are the evidence to
 start from.
 
-## Open thread: is the 0.05 recall purchase net-positive?
+## The 0.05 experiment: what to watch, and rollback
 
-Deliberately left open — the decision above is "conservative under the current
-guard", not "0.09 proven best". To settle it, the next investigation should
-start from the numbers already in this note and ask:
+0.05 is a monitored experiment, not a settled optimum. Watch for:
 
-- Is there a **mode- or query-type-level** floor that takes cite_01's 6 recovered
-  documents (urban-finance / LVC / hydrogen) without padding every list with the
-  86 irrelevant cite_02 documents? A single global constant cannot express that;
-  a per-mode or per-query-shape floor could.
-- If precision falls at 0.05, **which queries and which bands** does it fall in,
-  and why: junk-band retrieval, short-doc chunks (a whole short document above a
-  long one's chunk), or multilingual chunking? The band table and the per-case
-  deltas above are the starting evidence.
-- Re-derive the tiers (0.30 / 0.70) on the same corpus before bundling any floor
-  change with them; the band table says [0.30,0.40) and [0.60,0.70) are weak
-  (27.8%, 28.6%) with small n.
+- **List noise in real use.** The user-visible cost is the weak-tier tail: on
+  cite_01 a query typically gains ~7 rows, about half a relevant source among
+  them. If cite lists read as padded, revert the constant to 0.09 — the gate
+  baseline in this PR goes back with it.
+- **Per-mode or query-shape floors.** The gain is concentrated in 5 of 11
+  cite_01 queries and zero of 13 cite_02 positives. A single global constant
+  cannot express that; a per-mode or per-query-shape floor could, and the
+  per-case tables above are the starting evidence.
+- **Which documents the extra band is.** If the added band is junk-band
+  retrieval (short-doc chunks, multilingual chunking, or a whole short document
+  scoring above a long one's chunk), the fix belongs upstream of the floor.
 
-Nothing here needs a new run to *scope*; it needs a decision about the guard,
-then a capture at the chosen per-mode values.
+Before any further floor work, re-derive the tiers (0.30 / 0.70) on the same
+corpus: the band table says [0.30,0.40) and [0.60,0.70) are weak (27.8%,
+28.6%) with small n, and tier boundaries and floor boundaries should be decided
+together.
 
 ## Where the regression lives
 

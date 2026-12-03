@@ -421,10 +421,11 @@ Fixed queries / judgments / retrieval and citation results:
   mean). All four are drops; cite_02 and facet-office-probe are unexplained regressions with
   no per-evalset reproducibility estimate (the only estimate available is 1.2 pt on cite_02
   from two identical-corpus runs). No ranking gain is claimed. The cite floor was re-derived
-  on this corpus on 2026-12-03 and kept at 0.09: measured on the flags-off (production-equivalent)
-  arm it accounts for at most 0.6 pt of cite_02's -2.7 — the -2.7 itself was measured on QA's
-  expansion-on arm, where the local capture is not resolvable (60.3 vs 74.3), so at least 2.1 pt
-  remains a chunking/rerank-window question
+  on this corpus on 2026-12-03: the pre-registered rule kept 0.09, and the owner then chose 0.05
+  as a recall-first product decision (cite_01 44.8/79.0 at k=25). Measured on the flags-off
+  (production-equivalent) arm the floor accounts for at most 0.6 pt of cite_02's -2.7 — the -2.7
+  itself was measured on QA's expansion-on arm, where the local capture is not resolvable
+  (60.3 vs 74.3), so at least 2.1 pt remains a chunking/rerank-window question
   (docs/research/2026-12-03-cite-floor-rederivation-sonnet.md).
 Estimated versus billed costs / retries / unresolved items:
   ~$280 billed vs $352 estimate. Unresolved: 3 incomplete documents
