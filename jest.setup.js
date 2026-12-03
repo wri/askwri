@@ -22,10 +22,11 @@ if (typeof global.structuredClone !== 'function') {
 // window is still live is rethrown, so a real async failure in application code
 // still fails the test instead of being swallowed.
 //
-// The contained case is silent on purpose: it fires after the test has
-// finished, and logging then is itself a Jest failure ("Cannot log after tests
-// are done"). The error is a detached-node lookup in zag's dialog observer, not
-// a test result.
+// The contained error is still reported, to stderr rather than through
+// `console`. It fires after the test has finished, and a `console` call then is
+// itself a Jest failure ("Cannot log after tests are done"), whereas a direct
+// stderr write is not intercepted. So a genuine post-teardown bug stays visible
+// in the log instead of vanishing.
 const originalQueueMicrotask =
   typeof window !== 'undefined'
     ? window.queueMicrotask?.bind(window)
@@ -36,7 +37,15 @@ if (originalQueueMicrotask) {
       try {
         callback()
       } catch (error) {
-        if (window.document == null) return // window torn down; see above
+        if (window.document == null) {
+          // Window torn down; see above. Report without failing the run.
+          process.stderr.write(
+            `[jest.setup] contained post-teardown microtask error: ${
+              error?.stack ?? error
+            }\n`,
+          )
+          return
+        }
         throw error
       }
     })
