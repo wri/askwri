@@ -128,9 +128,9 @@ kept 88.0% → 96.5%, 242 of 276 documents better), and human-owned data is unto
 **not** show a retrieval gain: document-grain metrics are flat to slightly worse, and the
 cite_02/answer_02/facet deltas are unexplained rather than dismissed. Re-deriving the cite
 floor on the Sonnet corpus was completed on 2026-12-03
-(`2026-12-03-cite-floor-rederivation-sonnet.md`): the pre-registered rule kept 0.09; the
-owner has confirmed 0.05 for recall (an explicit override; the rule returned 0.09).
-Measured on the flags-off
+(`2026-12-03-cite-floor-rederivation-sonnet.md`): the rule returned 0.09, a same-day trial at
+0.05 was reverted after the expansion-on arm showed a cite_02 regression, and the floor is
+0.09. Measured on the flags-off
 (production-equivalent) arm the floor accounts for at most 0.6 pt of cite_02's 2.7 — the 2.7
 itself came from QA's expansion-on arm, where the local capture is not resolvable (60.3 vs
 74.3) — so **at least 2.1 pt of that drop is not the floor** and remains for the
