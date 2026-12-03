@@ -7,6 +7,99 @@ the worked example throughout.
 
 ---
 
+## If a new key landed in the wrong place (read this first, 2026-12-02)
+
+A key was installed on 2026-12-02 in two places that do **not** reach production, and one
+deploy later qa's ingestion worker was built pointing at the **production** database. That is
+the exact failure this section prevents.
+
+**Resolved — verified 2026-12-03 against the live task definitions (database names only, no
+values printed):**
+
+| Service | qa | production |
+|---|---|---|
+| Web app (`DB_NAME`, no `DATABASE_URL`) | `qa` | `production` |
+| Search service (`DATABASE_URL`) | `qa` | `production` |
+| Ingestion worker (`DATABASE_URL`) | `qa` — task def :185, desired 0 by design (qa is a mirror) | `production` — task def :14, 1/1 running |
+| Worker `PARSE_BACKEND` | `pypdf`, no `OPENROUTER_API_KEY` | `sonnet`, `OPENROUTER_API_KEY` present |
+
+Secret write times at verification: repo-level `INGESTION_WORKER_ENV` 2026-12-02 21:29Z,
+`production` environment `INGESTION_WORKER_ENV` 2026-12-03 06:40Z. qa still has no OpenRouter
+key; that only matters if someone scales the qa worker up to test ingestion.
+
+To re-run this check for any service, print only the database name:
+
+```bash
+aws ecs describe-task-definition --region us-east-2 --task-definition "$(aws ecs describe-services \
+  --region us-east-2 --cluster askwri-app-<env>-cluster --services askwri-app-<env>-<service> \
+  --query 'services[0].taskDefinition' --output text)" \
+  --query "taskDefinition.containerDefinitions[].environment[] | [?name=='DATABASE_URL'].value | [0]" \
+  --output text | sed -E 's#.*/([^/?]+).*#\1#'
+# <service>: ingestion-worker | search-service ; the web app service is askwri-app-<env>-service
+```
+
+**The only places that matter:**
+
+| Where the env var is used | Where to set it |
+|---|---|
+| production ingestion worker | GitHub → Settings → **Environments → `production`** → Environment secrets → `INGESTION_WORKER_ENV` |
+| qa ingestion worker | GitHub → Settings → **Secrets and variables → Actions** (repo-level) → `INGESTION_WORKER_ENV` |
+
+Two rules, both learned the hard way:
+
+1. **A repo-level secret never reaches production.** The production deploy job runs inside the
+   `production` environment, and an environment secret with the same name wins. Setting the
+   repo-level one looks like success and changes only qa.
+2. **Never put production's value in the repo-level secret.** qa reads the repo-level one, so
+   a production `DATABASE_URL` there builds a qa worker that writes to the production
+   database. Check the database name in the value before saving (`.../qa` vs `.../production`).
+
+**The value must contain all 8 keys, not just the new one.** If the JSON is replaced with only
+`OPENROUTER_API_KEY` + `PARSE_BACKEND`, the worker loses `DATABASE_URL`, `OPENAI_API_KEY` and
+the Bedrock settings and stops working:
+
+```
+AWS_MAX_ATTEMPTS, AWS_RETRY_MODE, BEDROCK_EMBED_BATCH_SIZE, BEDROCK_EMBED_MODEL_ID,
+DATABASE_URL, OPENAI_API_KEY, OPENROUTER_API_KEY, PARSE_BACKEND
+```
+
+Do not add `ENVIRONMENT`, `DOCUMENTS_S3_BUCKET`, `DOCUMENTS_S3_PREFIX`, `INTAKE_S3_PREFIX`,
+`SEARCH_SERVICE_URL`, `PYTHONUNBUFFERED` or `SPARSE_EN_HANDLES` — Terraform already sets
+them, and duplicating a name puts it twice in one container definition.
+
+**Parameter Store is the team's master copy; GitHub is what reaches ECS.** The convention
+(README, "Environment secrets") is to keep each JSON blob in SSM Parameter Store and copy it
+into the GitHub secret of the same name. Nothing in Terraform or the workflows reads Parameter
+Store, so updating it alone changes nothing — always update both. Because each secret name
+exists twice in GitHub (repo-level = qa, `production` environment = production), Parameter
+Store needs a separate entry per environment to mirror both.
+
+**Moving non-secret keys out of the secret.** `PARSE_BACKEND`, `AWS_RETRY_MODE`,
+`AWS_MAX_ATTEMPTS`, `BEDROCK_EMBED_MODEL_ID` and `BEDROCK_EMBED_BATCH_SIZE` are not secret and
+could live in `ingestion_worker_environment_variables` in `terraform/environments/<env>.tfvars`
+(committed to git, so public). If you move one, add it to tfvars and remove it from the secret
+JSON in the same deploy, or the name appears twice in the container definition; then update the
+"8 keys" count above.
+
+**How to verify it worked** (the deploy re-renders the task definition from the secret, so the
+deploy *is* the check):
+
+```bash
+aws ecs describe-services --region us-east-2 \
+  --cluster askwri-app-production-cluster --services askwri-app-production-ingestion-worker \
+  --query 'services[0].taskDefinition' --output text
+# then, with that revision:
+aws ecs describe-task-definition --region us-east-2 \
+  --task-definition <that-revision> --query \
+  "taskDefinition.containerDefinitions[?starts_with(name,'askwri-app-production-ingestion-worker')].environment" \
+  --output json
+```
+
+Expect 15 names, `PARSE_BACKEND=sonnet`, an `OPENROUTER_API_KEY` present, and no
+`MISTRAL_API_KEY` / `WORKER_LLM_MODEL`. Print names, not values.
+
+---
+
 ## How a deployed env var actually gets there
 
 ```

@@ -127,6 +127,13 @@ batch, re-ingested with zero parser calls, text fidelity improved materially (me
 kept 88.0% → 96.5%, 242 of 276 documents better), and human-owned data is untouched. It does
 **not** show a retrieval gain: document-grain metrics are flat to slightly worse, and the
 cite_02/answer_02/facet deltas are unexplained rather than dismissed. Re-deriving the cite
-floor on the Sonnet corpus and re-running those sets is the queued follow-up.
+floor on the Sonnet corpus was completed on 2026-12-03
+(`2026-12-03-cite-floor-rederivation-sonnet.md`): the rule returned 0.09, a same-day trial at
+0.05 was reverted after the expansion-on arm showed a cite_02 regression, and the floor is
+0.09. Measured on the flags-off
+(production-equivalent) arm the floor accounts for at most 0.6 pt of cite_02's 2.7 — the 2.7
+itself came from QA's expansion-on arm, where the local capture is not resolvable (60.3 vs
+74.3) — so **at least 2.1 pt of that drop is not the floor** and remains for the
+chunking/rerank-window follow-up.
 Remaining before production: the WRI OpenRouter key, then the release and load per
 `docs/runbooks/production-release.md`.

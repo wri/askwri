@@ -341,7 +341,9 @@ Source commit / running image digests / task definitions:
 Old parser backend/model/policy -> new backend/model/policy:
   mistral (mistral-ocr-latest, plus 5 rows at +gs300) -> sonnet (claude-sonnet-5-5, policy p2).
   Interim: PARSE_BACKEND=pypdf on both environments until a WRI OpenRouter org key exists
-  (no new parser spend; the load is all cache hits).
+  (no new parser spend; the load is all cache hits). Production moved to sonnet on
+  2026-12-03 (task def :14, see below); qa is still pypdf with no OpenRouter key (verified
+  2026-12-03, docs/runbooks/secret-rotation.md).
 Embedding model, chunking, lexical flag, fusion/reranking (frozen):
   cohere-embed-v4, unchanged chunking code, KEYWORD_BACKEND=sparse, SPARSE_EN_HANDLES=true,
   no fusion or reranking change.
@@ -420,16 +422,58 @@ Fixed queries / judgments / retrieval and citation results:
   facet-office-probe 63.29 -> 43.36 (-19.9 pt, n=2 cases where one case alone moves the
   mean). All four are drops; cite_02 and facet-office-probe are unexplained regressions with
   no per-evalset reproducibility estimate (the only estimate available is 1.2 pt on cite_02
-  from two identical-corpus runs). No ranking gain is claimed.
+  from two identical-corpus runs). No ranking gain is claimed. The cite floor was re-derived
+  on this corpus on 2026-12-03: the pre-registered rule kept 0.09. A same-day trial at 0.05 shipped
+  and was reverted once the expansion-on arm was measured: on that arm cite_02 fell to
+  72.3 MAP / 85.7 recall (from 73.7 / 88.2) while cite_01 rose only +0.2 MAP / +4.0 recall. The
+  floor is 0.09. Measured on the flags-off
+  (production-equivalent) arm the floor accounts for at most 0.6 pt of cite_02's -2.7 — the -2.7
+  itself was measured on QA's expansion-on arm, where the local capture is not resolvable
+  (60.3 vs 74.3), so at least 2.1 pt remains a chunking/rerank-window question
+  (docs/research/2026-12-03-cite-floor-rederivation-sonnet.md).
 Estimated versus billed costs / retries / unresolved items:
   ~$280 billed vs $352 estimate. Unresolved: 3 incomplete documents
-  (173A worldresources1986_bw p263, 2017_en-performance-tracking-chinas-climate-actions_000
-  p6+p7, 59A tackling-plastic-pollution p43) and the 4 oversized-page documents stay on
-  Mistral text; all are deliberate re-parse candidates.
+  (173A worldresources1986_bw p263, 2017_en-performance-tracking-chinas-climate-actions_00071
+  p6+p7, 59A tackling-plastic-pollution p43) and the 4 oversized-page documents. Decision
+  2026-12-02: **accept the existing Mistral text** for the 4 oversized-page documents (no
+  downscale step is being added).
+  The 3 incomplete documents were re-parsed deliberately on 2026-12-03 once the routing
+  worked (task def :14, sonnet): all three failed the same way, so they keep their Mistral
+  text and production still serves it for them.
+    - 59A tackling-plastic-pollution p43 — `finish=refusal` again, 3 attempts.
+    - 173A worldresources1986_bw p263 — `finish=length` again (page exceeds the 24k output
+      cap).
+    - 2017_en-performance-tracking-chinas-climate-actions_00071 p6/p7 — `finish=length` again.
+  These are not parser defects: the page simply produces more than 24k tokens of
+  transcription, and a safety refusal is not retryable. Fixing them needs a chunked-output
+  policy (split one page's transcription across several requests) or a larger budget plus a
+  re-run of the quality gate — deliberately out of scope for this migration. Filed for
+  follow-up.
 Release owner / decision / production verification:
-  release PR #555, merge 0e98164; deploy workflow success; all three services asserted on the
-  release image tag; search-service and worker boot logs read; production load verified by
-  the same cache-hit proof as qa.
+  release PR #555, merge 0e98164 (then #561, f8cfd00); deploy workflow success; all three
+  services asserted on the release image tag; search-service and worker boot logs read;
+  production load verified by the same cache-hit proof as qa.
+Open item — RESOLVED, with a lesson (was blocking Sonnet parsing in production):
+  A re-parse through OpenRouter returned
+  `HTTP 404: 0 endpoints out of 1 requested are available matching your guardrail
+  restrictions and data policy ... ZDR violation`.
+  It was reproduced twice, including once on the new image, so it was first attributed to the
+  WRI account's data policy. **That attribution was wrong.** Direct probes with the same key
+  and the exact production request shape (base64 page + `file-parser` native plugin +
+  `only:["anthropic"]`) returned 200 from `provider=Anthropic`, before and after policy p3.
+  The failure was time-dependent, not request-dependent — most likely the workspace's data
+  policy or OpenRouter's endpoint metadata changing under us (that workspace's spend moved
+  between attempts, so other users are active on it).
+  What did come out of it and stays: policy `p3` (commit 7d256dd) removes our
+  `data_collection: "deny"` pin. That pin requires a zero-retention endpoint and would
+  exclude Anthropic on any account that enforces retention policy; removing it matches the
+  standing decision that ZDR is not required for this corpus.
+  Verified afterwards: production canary re-parse logged
+  `sonnet parse: 3 pages, 3 sent, billed $0.0315`, and production now runs
+  `PARSE_BACKEND=sonnet` (task definition :14, key present, production database).
+  Lesson for next time: when routing fails, probe the request shape directly before blaming
+  the account — a 404 that later disappears is a settings/rolling-metadata problem, and
+  "fixing" it in our code costs a release for nothing.
 Rollback commands, baseline identity and result if used:
   data: restore snapshot pre-sonnet-load-2026-12-02 (whole database). Code: revert the release
   commit on the production branch and redeploy; note the code cannot go back to

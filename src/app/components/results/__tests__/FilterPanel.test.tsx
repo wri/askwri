@@ -2,6 +2,13 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import ChakraProvider from '@/app/Providers/ChakraProvider'
 import FilterPanel, { type FilterPanelProps } from '../FilterPanel'
 
+// @zag-js 1.47.0 (via @ark-ui/react 5.40.0 / @chakra-ui/react 3.38.0) defers
+// machine transitions through `queueMicrotask`, so each checkbox/dialog
+// interaction settles over several microtask turns. These suites drive many of
+// them per test and exceed the 5s default under `--coverage`; the budget is
+// raised here rather than globally so a slow test elsewhere still fails fast.
+jest.setTimeout(15000)
+
 jest.mock('../filterOptions', () => ({
   getLanguageOptions: jest.fn().mockResolvedValue([
     { name: 'en', value: 'en', children: 'English' },
@@ -61,6 +68,7 @@ describe('FilterPanel office interactions', () => {
     )
     renderPanel({ selectedOffices: params.getAll('office') })
 
+    await waitFor(() => expect(checkbox('Mexico')).toBeInTheDocument())
     await waitFor(() => expect(checkbox('Mexico')).toBeChecked())
     expect(checkbox('India')).toBeChecked()
     expect(checkbox('China')).not.toBeChecked()
@@ -70,6 +78,7 @@ describe('FilterPanel office interactions', () => {
     const { onApply, onClose } = renderPanel({
       selectedOffices: ['WRI India'],
     })
+    await waitFor(() => expect(checkbox('India')).toBeInTheDocument())
     await waitFor(() => expect(checkbox('India')).toBeChecked())
 
     await toggleOffice('China')
@@ -87,6 +96,7 @@ describe('FilterPanel office interactions', () => {
 
   it('applies an empty selection after unchecking the last office', async () => {
     const { onApply } = renderPanel({ selectedOffices: ['WRI India'] })
+    await waitFor(() => expect(checkbox('India')).toBeInTheDocument())
     await waitFor(() => expect(checkbox('India')).toBeChecked())
 
     await toggleOffice('India')
@@ -101,6 +111,7 @@ describe('FilterPanel office interactions', () => {
       selectedOffices: ['WRI India', 'WRI Mexico'],
       selectedDates: ['2020-06-01', '2020-06-30'],
     })
+    await waitFor(() => expect(checkbox('Mexico')).toBeInTheDocument())
     await waitFor(() => expect(checkbox('Mexico')).toBeChecked())
     await toggleOffice('China')
 
@@ -114,6 +125,7 @@ describe('FilterPanel office interactions', () => {
     const { onApply, onClose } = renderPanel({
       selectedLanguages: ['es'],
     })
+    await waitFor(() => expect(checkbox('Spanish')).toBeInTheDocument())
     await waitFor(() => expect(checkbox('Spanish')).toBeChecked())
 
     await toggleOffice('Chinese')
@@ -129,6 +141,7 @@ describe('FilterPanel office interactions', () => {
       selectedLanguages: ['es'],
       selectedDates: ['2020-06-01', '2020-06-30'],
     })
+    await waitFor(() => expect(checkbox('India')).toBeInTheDocument())
     await waitFor(() => expect(checkbox('India')).toBeChecked())
     expect(
       screen.getByRole('textbox', { name: 'Publication start date' }),
@@ -263,6 +276,7 @@ describe('FilterPanel office interactions', () => {
     const { onApply, onClose, rerenderPanel } = renderPanel({
       selectedOffices: ['WRI India'],
     })
+    await waitFor(() => expect(checkbox('India')).toBeInTheDocument())
     await waitFor(() => expect(checkbox('India')).toBeChecked())
     await toggleOffice('China')
     expect(checkbox('China')).toBeChecked()
@@ -274,11 +288,13 @@ describe('FilterPanel office interactions', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
 
     rerenderPanel({ open: true })
+    await waitFor(() => expect(checkbox('India')).toBeInTheDocument())
     await waitFor(() => expect(checkbox('India')).toBeChecked())
     expect(checkbox('China')).not.toBeChecked()
 
     rerenderPanel({ open: false, selectedOffices: ['WRI Mexico'] })
     rerenderPanel({ open: true })
+    await waitFor(() => expect(checkbox('Mexico')).toBeInTheDocument())
     await waitFor(() => expect(checkbox('Mexico')).toBeChecked())
     expect(checkbox('India')).not.toBeChecked()
     expect(checkbox('China')).not.toBeChecked()
@@ -289,6 +305,7 @@ describe('FilterPanel office interactions', () => {
       selectedOffices: ['WRI India'],
       selectedDates: ['2020-06-01', ''],
     })
+    await waitFor(() => expect(checkbox('India')).toBeInTheDocument())
     await waitFor(() => expect(checkbox('India')).toBeChecked())
 
     // Zag's Select only wires change events through its hidden native

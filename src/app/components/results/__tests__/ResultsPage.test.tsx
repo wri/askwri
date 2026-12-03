@@ -2,6 +2,13 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import ChakraProvider from '@/app/Providers/ChakraProvider'
 import ResultsPage from '@/app/components/results'
 
+// @zag-js 1.47.0 (via @ark-ui/react 5.40.0 / @chakra-ui/react 3.38.0) defers
+// machine transitions through `queueMicrotask`, so each checkbox/dialog
+// interaction settles over several microtask turns. These suites drive many of
+// them per test and exceed the 5s default under `--coverage`; the budget is
+// raised here rather than globally so a slow test elsewhere still fails fast.
+jest.setTimeout(15000)
+
 let currentParams = 'q=hydrogen'
 const routerPush = jest.fn()
 
@@ -61,6 +68,11 @@ describe('results date filter navigation', () => {
     )
     fireEvent.click(screen.getByRole('button', { name: 'Open filter panel' }))
     await waitFor(() =>
+      expect(
+        screen.getByRole('checkbox', { name: 'India' }),
+      ).toBeInTheDocument(),
+    )
+    await waitFor(() =>
       expect(screen.getByRole('checkbox', { name: 'India' })).toBeChecked(),
     )
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
@@ -86,6 +98,11 @@ describe('results date filter navigation', () => {
       </ChakraProvider>,
     )
     fireEvent.click(screen.getByRole('button', { name: 'Open filter panel' }))
+    await waitFor(() =>
+      expect(
+        screen.getByRole('checkbox', { name: 'India' }),
+      ).toBeInTheDocument(),
+    )
     await waitFor(() =>
       expect(screen.getByRole('checkbox', { name: 'India' })).toBeChecked(),
     )
