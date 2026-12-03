@@ -24,6 +24,13 @@ export const revalidate = 0
 // the ETag turns repeat sessions into 304s (issue #302).
 const CACHE_CONTROL = 'public, max-age=300, stale-while-revalidate=3600'
 
+// Part of the ETag. Bump it whenever the bytes on the wire change for the same
+// payload (encoding, serialization): a validator must not match a cached
+// representation it no longer describes, or browsers keep the old bytes via 304.
+// v2: #569 stopped the double gzip but kept the ETag, so browsers that had
+// cached the undecodable body kept revalidating it (2026-12-03).
+const REPRESENTATION_VERSION = 'v2'
+
 /**
  * Serialize the catalog payload with caching headers.
  *
@@ -41,6 +48,7 @@ async function catalogResponse(
   payload: { ok: true; count: number; items: unknown[]; source: string },
 ): Promise<NextResponse> {
   const etag = `"${createHash('sha256')
+    .update(REPRESENTATION_VERSION)
     .update(JSON.stringify(payload))
     .digest('hex')}"`
   const headers: Record<string, string> = {
