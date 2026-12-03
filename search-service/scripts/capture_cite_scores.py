@@ -117,9 +117,13 @@ def load_corpus() -> set[str]:
 def capture_case(tc: dict, *, expansion: bool, corpus: set[str] | None = None) -> dict:
     """One evalset case -> the cite_floor case dict."""
     corpus = load_corpus() if corpus is None else corpus
-    expected = list(tc.get("expected_external_ids")
-                    or (tc.get("retrieval_ground_truth") or {}).get("expected_external_ids")
-                    or [])
+    if "expected_external_ids" in tc:
+        # Present-and-empty means a negative case; `??` semantics, as the
+        # harness reads it. Do not fall through to the nested list.
+        expected = list(tc["expected_external_ids"] or [])
+    else:
+        expected = list((tc.get("retrieval_ground_truth") or {})
+                        .get("expected_external_ids") or [])
     t0 = time.time()
     docs = query(case_query(tc, legacy=False), expansion=expansion)
     expected_set = set(expected)
@@ -140,8 +144,8 @@ def capture_case(tc: dict, *, expansion: bool, corpus: set[str] | None = None) -
 
 
 def capture_evalset(path: str, *, expansion: bool,
-                    corpus: set[str] | None = None) -> dict[str, list[dict]]:
-    """Fixture -> {case id: case dict} for one arm."""
+                    corpus: set[str] | None = None) -> list[dict]:
+    """Fixture -> the list of case dicts for one arm (fixture order)."""
     corpus = load_corpus() if corpus is None else corpus
     fixture = json.load(open(path))
     cases = []

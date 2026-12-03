@@ -68,3 +68,12 @@ def test_band_precision():
     got = {r["lo"]: r for r in band_precision(rows)}
     assert got[0.0]["n"] == 1 and got[0.0]["p"] == 0.0
     assert got[0.1]["n"] == 1 and got[0.1]["p"] == 1.0
+
+
+def test_band_precision_ignores_null_scores():
+    # A null score is below every floor everywhere — it must not be counted as
+    # an irrelevant member of the lowest band, which the floor rule reads.
+    rows = [{"raw_score": None, "relevant": True},
+            {"raw_score": 0.03, "relevant": False}]
+    got = {r["lo"]: r for r in band_precision(rows)}
+    assert got[0.0]["n"] == 1

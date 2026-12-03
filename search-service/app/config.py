@@ -317,9 +317,11 @@ class Settings(BaseSettings):
     # 14.0% and 18.2%; precision flat 14-18% from 0.00 to 0.20), and every
     # candidate below 0.07 loses >2pt golden precision. Measured effect at the
     # product's k=25: cite_02 MAP 67.4 (68.0 at floor <=0.04), cite_01 43.1
-    # (44.8 at <=0.05, +9.1 recall but -4.9 precision). So the floor does not
-    # account for cite_02's -2.7pt; see
-    # docs/research/2026-12-03-cite-floor-rederivation-sonnet.md. The 0.05
+    # (44.8 at <=0.05, +9.1 recall but -4.9 precision). On this flags-off arm the
+    # floor accounts for at most 0.6pt of cite_02's -2.7pt; the -2.7 itself was
+    # measured on QA's expansion-on arm, which this derivation does not cover
+    # (see
+    # docs/research/2026-12-03-cite-floor-rederivation-sonnet.md). The 0.05
     # recall purchase is an OPEN THREAD there, not a settled rejection. The
     # expansion-on arm is NOT covered by this derivation and needs its own when
     # that work ships.

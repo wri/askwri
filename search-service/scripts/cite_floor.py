@@ -88,7 +88,8 @@ def band_precision(rows: list[dict], bands: tuple = BANDS) -> list[dict]:
     """Relevance rate per score band: the input to the floor rule."""
     out = []
     for lo, hi in bands:
-        in_band = [r for r in rows if lo <= (r.get("raw_score") or 0.0) < hi]
+        in_band = [r for r in rows if r.get("raw_score") is not None
+                   and lo <= r["raw_score"] < hi]
         relevant = sum(1 for r in in_band if r["relevant"])
         out.append({"lo": lo, "hi": hi, "n": len(in_band),
                     "p": (relevant / len(in_band)) if in_band else None})

@@ -58,7 +58,7 @@ def golden_sweep(floors, k=None):
         ps, rs = [], []
         for g in golden:
             docs = [d for d in g["docs"]
-                    if (d.get("raw_score") or 0.0) >= floor]
+                    if d.get("raw_score") is not None and d["raw_score"] >= floor]
             kept = docs[:k] if k else docs
             tp = sum(1 for d in kept if d["relevant"])
             n_exp = len(set(g["expected_slugs"]))
@@ -93,17 +93,19 @@ def arm_section(label, arm):
 
 
 print("GOLDEN (English cite, decision arm):")
-rel = [d["raw_score"] for g in golden for d in g["docs"] if d["relevant"]]
-irr = [d["raw_score"] for g in golden for d in g["docs"] if not d["relevant"]]
+rel = [d["raw_score"] for g in golden for d in g["docs"]
+       if d["relevant"] and d.get("raw_score") is not None]
+irr = [d["raw_score"] for g in golden for d in g["docs"]
+       if not d["relevant"] and d.get("raw_score") is not None]
 print(f"  relevant   {dist(rel)}")
 print(f"  irrelevant {dist(irr)}")
 
 langs = sorted({s["language"] for s in smoke})
 for lang in langs:
     srel = [d["raw_score"] for s in smoke if s["language"] == lang
-            for d in s["docs"] if d["relevant"]]
+            for d in s["docs"] if d["relevant"] and d.get("raw_score") is not None]
     sirr = [d["raw_score"] for s in smoke if s["language"] == lang
-            for d in s["docs"] if not d["relevant"]]
+            for d in s["docs"] if not d["relevant"] and d.get("raw_score") is not None]
     print(f"SMOKE {lang}: relevant {dist(srel)}")
     print(f"          irrelevant {dist(sirr)}")
 

@@ -36,11 +36,15 @@ leaves it and says so.
 
 Three consequences shape the design:
 
-1. **MAP at doc grain is non-increasing in the floor when the list is full.**
-   The floor removes a *suffix* of the score-ranked list, so surviving positions
-   do not move and `averagePrecision` cannot rise. Lowering the floor can only
-   *recover* MAP, and only where the floor shortened a list below `maxResults`
-   (the 7 cases above). That is why the issue's hypothesis is measurable.
+1. **Filtering and capping are order-preserving, so one capture determines
+   every floor.** The service applies the floor to the score-ranked document
+   list and then truncates to `maxResults`; the offline sweep reproduces that
+   order, so no re-run is needed per candidate floor. AP itself is **not
+   monotone in the floor**: scoring happens on the returned list, whose indices
+   compress when documents below the floor are removed, so a relevant document
+   below the cap at a low floor can enter the top 25 at a higher floor and
+   *raise* AP. The floor can therefore help as well as hurt; the sweep measures
+   it instead of assuming a direction.
 2. **The floor is a list-hygiene knob at k=25, not a ranking knob.** Anything
    below the 25th score never reaches a user regardless. So the derivation must
    be done at the product config — not with the historical 800-deep lanes /

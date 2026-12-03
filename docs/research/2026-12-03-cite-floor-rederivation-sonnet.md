@@ -61,8 +61,9 @@ environment. It is recorded, not used.
 | 0.15 | 67.1 | 81.8 | 41.1 | 63.2 |
 | 0.20 | 66.5 | 81.1 | 40.6 | 62.1 |
 
-Median returned docs on cite_02 fall from 39.5 (floor 0) to 22.0 (0.09) and 13.0
-(0.20); cite_01 from 40 to 17 to 10.
+Median documents above the floor (pre-cap; the product returns at most 25) on
+cite_02 fall from 39.5 (floor 0) to 22.0 (0.09) and 13.0 (0.20); cite_01 from
+40 to 17 to 10.
 
 **The floor costs cite_02 at most 0.6 MAP points**, and only at a floor of 0.04
 or below. One relevant document is cut by the shipped floor (`d1`, one of 11
@@ -95,8 +96,12 @@ The 2026-07-23 cliff — 3.9% below 0.10, a 5x jump to 20.5% in [0.10,0.20) —
 the only real step is at 0.40. Relevant documents moved down: a quarter of them
 now score below 0.042.
 
-Smoke (non-English, decision arm): 16/16 targets present, 16/16 at rank 1, best
-scores 0.809-0.953 — far above any candidate floor.
+Smoke (non-English, decision arm): 16/16 fixture queries have their target
+present, 16/16 at rank 1, best scores 0.809-0.953 — far above any candidate
+floor. (The harness's own smoke run drops `nq-pt-02` entirely and one
+`nq-es-01` target as known-defect, so it reads 15 queries; the guard here is
+insensitive to that — the weakest target is 0.809 against a candidate floor of
+at most 0.20 — so the capture counts the fixture as written.)
 
 ## The decision: keep 0.09 — the conservative choice under the current guard
 
@@ -158,9 +163,20 @@ guard written for a corpus whose junk band has disappeared.
 
 ## What this means for #559, and where the residual lives
 
-`cite_02`'s −2.7 pt is **not the floor**: the floor's total leverage is +0.6 pt,
-available only below the precision guard. At least **2.1 pt of the drop is
-something else**.
+**The floor does not explain the drop on the arm that can be measured.** On the
+flags-off arm — production's arm, and the only one the gate measures — the
+floor's total leverage is +0.6 pt, available only below the precision guard, and
+the pre-re-parse (Mistral) side was never captured, so "at most 0.6 pt" is a
+bound on this corpus versus any floor ≤0.04, not a measured A/B.
+
+**The −2.7 itself was measured on QA's expansion-on arm**, where this local
+capture cannot resolve the floor at all: the as-is arm locally reads 60.3, not
+QA's 74.3 (local env ≠ QA's deployed sidecar/lane config), and on that arm the
+sweep is flat anyway — 60.3 at every floor from 0.00 to 0.12, 60.0 at 0.15,
+59.3 at 0.20. So the expansion-on arm's floor share is **unresolved here** and
+belongs to the expansion workstream; what this change settles is that on the
+production-equivalent arm the floor is worth ≤0.6 pt, which is the lever this
+constant controls.
 
 The capture also shows where the rest lives. For each cite_02 positive case on
 the decision arm at floor 0 — the full captured list, before any cap:
@@ -176,7 +192,9 @@ the decision arm at floor 0 — the full captured list, before any cap:
 | d2,d3,d6,d13,d14,d15,d16 | — | all | all | 0 |
 
 **The loss is dominated by expected documents that never enter the candidate
-pool at all** (20 of 81), not by rank position and not by the floor: only 4 are
+pool at all** — 20 of the 104 expected-document slots across the 13 positive
+cases (81 unique ids; a few documents appear in more than one case) — not by
+rank position and not by the floor: only 4 are
 in the list but below the k=25 cap (d4: 1, d11: 3). The pool is the reranker's
 `rerank_candidates=100` chunks with `cite_rerank_per_doc_cap=2`, so this points
 at chunk boundaries / per-document chunk representation after the re-parse —

@@ -66,3 +66,13 @@ def test_negative_case_with_no_expected_ids_yields_an_empty_expected_list(monkey
     assert case["expected"] == [] and case["missing_from_corpus"] == []
     assert [d["relevant"] for d in case["docs"]] == [False]
 
+
+
+def test_empty_top_level_expected_ids_wins_over_nested_ground_truth(monkeypatch):
+    # run-evalset.ts uses ?? on expected_external_ids: an empty top-level list
+    # means negative, and a populated nested list must not resurrect it.
+    _install(monkeypatch, docs=[])
+    tc = {"id": "n2", "question": "q", "expected_external_ids": [],
+          "retrieval_ground_truth": {"expected_external_ids": ["hit"]}}
+    case = cap.capture_case(tc, expansion=False, corpus={"hit"})
+    assert case["expected"] == []
