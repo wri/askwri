@@ -14,12 +14,18 @@ if (typeof global.structuredClone !== 'function') {
 //
 // @zag-js 1.47.0 (pulled in by @ark-ui/react 5.40.0 / @chakra-ui/react 3.38.0)
 // queues its MutationObserver callback errors through `queueMicrotask`, so a
-// dialog/checkbox observer firing after unmount takes the worker down. Swallow
-// the error instead of letting jsdom's re-report crash the process.
+// dialog/checkbox observer firing after unmount takes the worker down.
 //
-// Deliberately silent: these fire after the test has finished, and logging then
-// is itself a Jest failure ("Cannot log after tests are done"). The underlying
-// error is a detached-node lookup in zag's dialog observer, not a test result.
+// Only the post-teardown case is contained. jsdom's `close()` does
+// `delete this._document`, and the `document` getter reads `_document`, so a
+// null `window.document` is the teardown signal. Anything thrown while the
+// window is still live is rethrown, so a real async failure in application code
+// still fails the test instead of being swallowed.
+//
+// The contained case is silent on purpose: it fires after the test has
+// finished, and logging then is itself a Jest failure ("Cannot log after tests
+// are done"). The error is a detached-node lookup in zag's dialog observer, not
+// a test result.
 const originalQueueMicrotask =
   typeof window !== 'undefined'
     ? window.queueMicrotask?.bind(window)
@@ -29,8 +35,9 @@ if (originalQueueMicrotask) {
     originalQueueMicrotask(() => {
       try {
         callback()
-      } catch {
-        // See above: post-teardown observer noise, not a test failure.
+      } catch (error) {
+        if (window.document == null) return // window torn down; see above
+        throw error
       }
     })
   }
