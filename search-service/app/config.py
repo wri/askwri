@@ -314,10 +314,10 @@ class Settings(BaseSettings):
     # ONLY — the deterministic arm production runs and the one the QA gate
     # measures. The pre-registered rule KEPT 0.09 (no junk band is left to sit
     # on: lowest bands 14.0%/18.2%, precision flat 14-18% up to 0.20, and every
-    # floor below 0.07 loses >2pt golden macro precision). The owner then asked
-    # for 0.05 on recall grounds; this value is PROPOSED as an explicit override
-    # of that guard, not its output — merging is the owner's decision. Cite mode
-    # exists to widen an annotated bibliography, and 0.05 buys cite_01 +1.7 MAP
+    # floor below 0.07 loses >2pt golden macro precision). The owner then
+    # CONFIRMED 0.05 for recall, as an explicit override of that guard — not its
+    # output. Cite mode exists to widen an annotated bibliography, and 0.05 buys
+    # cite_01 +1.7 MAP
     # / +9.1 recall (6 recovered relevant documents across 5 queries) for -4.9pt
     # golden EN macro precision at k=25, while cite_02 MAP and recall are
     # unchanged. At k=25 on this

@@ -223,10 +223,11 @@ beside them and is not a gate, because it is in flight.
 
 **Recorded outcome (2026-12-03).** The rule returned 0.09 (rule 1's precondition
 lapsed — no band under ~5% survives on the Sonnet corpus — and every candidate
-below 0.07 failed the precision guard). The owner then asked for **0.05** on
-recall grounds; the branch therefore proposes it as an explicit override of that
-guard, not its output, and the research note records the measured buy/cost, the
-rollback and the follow-up. Merging is the owner's decision. This section stays as the pre-registration, not a description of what
+below 0.07 failed the precision guard). The owner then confirmed **0.05** for
+recall, as an explicit override of that guard, not its output; the research note
+records the measured buy/cost, the rollback and the follow-up. The further
+precision/recall investigation is a separate piece of work, not part of this
+change. This section stays as the pre-registration, not a description of what
 shipped.
 
 ## Deliverables

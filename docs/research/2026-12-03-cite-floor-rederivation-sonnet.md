@@ -103,7 +103,7 @@ floor. (The harness's own smoke run drops `nq-pt-02` entirely and one
 insensitive to that — the weakest target is 0.809 against a candidate floor of
 at most 0.20 — so the capture counts the fixture as written.)
 
-## The decision: the pre-registered rule kept 0.09; the branch proposes 0.05
+## The decision: the pre-registered rule kept 0.09; the owner confirmed 0.05
 
 Applied to the decision arm, the pre-registered rule:
 
@@ -116,10 +116,11 @@ Applied to the decision arm, the pre-registered rule:
 5. The only admissible boundary (0.08) is within ±0.01 of 0.09 and moves neither
    evalset → the rule **kept 0.09**.
 
-**Then the owner asked for 0.05 on recall grounds, and this note proposes it
-as an explicit override of that guard — not its output; merging is the owner's
-decision.** Cite mode exists to widen an annotated bibliography, and recall at
-the tail is worth more to it than list precision. The rule's own
+**Then the owner confirmed 0.05 on recall grounds, as an explicit override of
+that guard — not its output, and not a ruling that 0.09 was wrong.** Cite mode
+exists to widen an annotated bibliography, and recall at the tail is worth more
+to it than list precision. The precision cost below is accepted and owed a
+follow-up: see "The 0.05 experiment" at the end. The rule's own
 premise had already lapsed (its junk band no longer exists), so the guard it
 used to protect a cliff was protecting a flat line. 0.05 is the boundary at the
 top of the worst remaining band ([0.00,0.05), 14.0% precise), and the table
@@ -225,7 +226,8 @@ expected documents moved, and whether the same documents are absent on both
 arms — and (b) one instrumented re-run that records the stage-1 fused candidate
 ids and the rerank window (`return_intermediate_results` already exposes
 `debug.fused_nodes` and `debug.rerank_window_ids`) for the cases that lost
-documents. Until (b) runs, this note does not claim which stage drops them.
+documents (d7, d12, d1, d4). Until (b) runs, this note does not claim which
+stage drops them.
 
 **A fresh Mistral-vs-Sonnet capture is not available**: both environments now
 serve Sonnet text (only 8-9 `mistral` rows remain of 624), so re-running the A/B

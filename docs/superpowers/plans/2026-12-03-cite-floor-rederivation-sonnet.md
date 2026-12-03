@@ -12,9 +12,9 @@
 
 **Outcome (2026-12-03):** the pre-registered rule kept 0.09 (rule 1's precondition
 lapsed; every candidate below 0.07 failed the precision guard). The owner then asked
-for 0.05 on recall grounds; the branch proposes it as an explicit override of that
-guard, not its output, and merging is the owner's decision. The measured evidence,
-the override, the rollback and the follow-up are in
+for 0.05 on recall grounds and confirmed it; the value is an explicit override of
+that guard, not its output. The measured evidence, the override, the rollback and
+the follow-up are in
 `docs/research/2026-12-03-cite-floor-rederivation-sonnet.md`.
 
 ## Global Constraints

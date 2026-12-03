@@ -129,7 +129,7 @@ kept 88.0% → 96.5%, 242 of 276 documents better), and human-owned data is unto
 cite_02/answer_02/facet deltas are unexplained rather than dismissed. Re-deriving the cite
 floor on the Sonnet corpus was completed on 2026-12-03
 (`2026-12-03-cite-floor-rederivation-sonnet.md`): the pre-registered rule kept 0.09; the
-branch proposes 0.05 on the owner's stated recall preference (pending their merge decision).
+owner has confirmed 0.05 for recall (an explicit override; the rule returned 0.09).
 Measured on the flags-off
 (production-equivalent) arm the floor accounts for at most 0.6 pt of cite_02's 2.7 — the 2.7
 itself came from QA's expansion-on arm, where the local capture is not resolvable (60.3 vs

@@ -421,9 +421,8 @@ Fixed queries / judgments / retrieval and citation results:
   mean). All four are drops; cite_02 and facet-office-probe are unexplained regressions with
   no per-evalset reproducibility estimate (the only estimate available is 1.2 pt on cite_02
   from two identical-corpus runs). No ranking gain is claimed. The cite floor was re-derived
-  on this corpus on 2026-12-03: the pre-registered rule kept 0.09; the branch proposes 0.05 on
-  the owner's stated recall preference, pending their merge decision (cite_01 44.8/79.0 at
-  k=25). Measured on the flags-off
+  on this corpus on 2026-12-03: the pre-registered rule kept 0.09; the owner confirmed 0.05 for
+  recall as an explicit override (cite_01 44.8/79.0 at k=25). Measured on the flags-off
   (production-equivalent) arm the floor accounts for at most 0.6 pt of cite_02's -2.7 — the -2.7
   itself was measured on QA's expansion-on arm, where the local capture is not resolvable
   (60.3 vs 74.3), so at least 2.1 pt remains a chunking/rerank-window question
