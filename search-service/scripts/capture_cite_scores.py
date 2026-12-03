@@ -117,7 +117,9 @@ def load_corpus() -> set[str]:
 def capture_case(tc: dict, *, expansion: bool, corpus: set[str] | None = None) -> dict:
     """One evalset case -> the cite_floor case dict."""
     corpus = load_corpus() if corpus is None else corpus
-    expected = list(tc.get("expected_external_ids") or tc["retrieval_ground_truth"]["expected_external_ids"])
+    expected = list(tc.get("expected_external_ids")
+                    or (tc.get("retrieval_ground_truth") or {}).get("expected_external_ids")
+                    or [])
     t0 = time.time()
     docs = query(case_query(tc, legacy=False), expansion=expansion)
     expected_set = set(expected)

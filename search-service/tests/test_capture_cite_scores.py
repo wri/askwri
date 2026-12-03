@@ -55,3 +55,14 @@ def test_evalset_relevance_uses_expected_external_ids(monkeypatch):
     assert case["expected"] == ["hit"] and case["missing_from_corpus"] == []
     assert [d["relevant"] for d in case["docs"]] == [True, False]
     assert [d["raw_score"] for d in case["docs"]] == [0.5, 0.1]
+
+
+def test_negative_case_with_no_expected_ids_yields_an_empty_expected_list(monkeypatch):
+    # d8/d9/d10 in cite_02 are negative cases: an empty list is legitimate and
+    # must not fall through to a retrieval_ground_truth key that is not there.
+    _install(monkeypatch, docs=[{"doc_id": "x", "metadata": {"raw_score": 0.5}}])
+    tc = {"id": "n1", "question": "q", "expected_external_ids": []}
+    case = cap.capture_case(tc, expansion=False, corpus={"x"})
+    assert case["expected"] == [] and case["missing_from_corpus"] == []
+    assert [d["relevant"] for d in case["docs"]] == [False]
+
