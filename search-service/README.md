@@ -87,14 +87,14 @@ In cite mode, results are filtered and tiered on the 0–1 rerank scale:
 |------|-------|---------|
 | **Strong** | ≥ 0.70 | Top of the relevant score distribution |
 | **Partial** | ≥ 0.30 | Middle of the relevant score distribution |
-| **Weak** | ≥ 0.05 | Low relevance, still above the floor |
-| Dropped | < 0.05 | Below floor, not returned |
+| **Weak** | ≥ 0.09 | Low relevance, still above the floor |
+| Dropped | < 0.09 | Below floor, not returned |
 
 These are **universal fixed cutpoints** derived from calibration against a golden evaluation dataset, and re-derived whenever the corpus, chunk text or embedding model changes. They reflect absolute reranker confidence, not position within a given query's results. A query with easy matches may return all "Strong"; a hard query may return mostly "Weak."
 
 Thresholds are configured in `app/config.py`:
 ```python
-cite_logit_floor: float = 0.05        # Drop docs below this relevance score
+cite_logit_floor: float = 0.09        # Drop docs below this relevance score
 cite_strong_threshold: float = 0.70
 cite_partial_threshold: float = 0.30
 ```
@@ -196,7 +196,7 @@ Once running: http://localhost:8000/docs
 | `BEDROCK_RERANK_REGION` | `us-west-2` | Bedrock region hosting Cohere Rerank 3.5 |
 | `RERANK_CANDIDATES` | `100` | Fused candidates sent to the Bedrock Rerank API (cost/latency scale with count) |
 | `CITE_RERANK_PER_DOC_CAP` | `2` | Max chunks per doc in the cite-mode rerank candidate set (doc-coverage lever; answer mode uncapped) |
-| `CITE_LOGIT_FLOOR` | `0.05` | Cite-mode relevance floor on the 0–1 rerank scale (re-derived after each corpus or embedding change; 2026-12-03 on the Sonnet corpus at the product config — the rule returned 0.09; 0.05 confirmed for recall as an explicit override; re-derive with `scripts/capture_cite_scores.py` + `analyze_cite_scores.py`) |
+| `CITE_LOGIT_FLOOR` | `0.09` | Cite-mode relevance floor on the 0–1 rerank scale (re-derived after each corpus or embedding change; 2026-12-03 on the Sonnet corpus at the product config — the rule returned 0.09, a same-day 0.05 trial was reverted because the recall gain did not transfer to the expansion-on arm; re-derive with `scripts/capture_cite_scores.py` + `analyze_cite_scores.py`) |
 | `CITE_SUBSTITUTE_SUMMARY_PASSAGE` | `false` | Cite mode: show a real passage for documents whose best chunk is the synthetic summary node, carrying its score and tier over (issue #233). Ranking is unchanged by construction; only `content`/`page`/`chunk_id` move, for ~1% of golden-set and ~3% of cross-lingual result rows |
 | `PARSE_BACKEND` | `pypdf` | Worker parse stage: `pypdf` (text layer, validation oracle) or `sonnet` (Claude Sonnet 5.5 via OpenRouter, one page per request under `worker/parsing/policy.py` policy `p2`); any other value fails at worker startup |
 | `OPENROUTER_API_KEY` | — | Required when `PARSE_BACKEND=sonnet` (WRI org key). `parse_model`/`parse_openrouter_model` are config, not env vars — see `app/config.py` |
