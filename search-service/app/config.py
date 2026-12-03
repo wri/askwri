@@ -316,15 +316,15 @@ class Settings(BaseSettings):
     # on: lowest bands 14.0%/18.2%, precision flat 14-18% up to 0.20, and every
     # floor below 0.07 loses >2pt golden macro precision). The owner then
     # CONFIRMED 0.05 for recall, as an explicit override of that guard — not its
-    # output. Cite mode exists to widen an annotated bibliography, and 0.05 buys
-    # cite_01 +1.7 MAP
-    # / +9.1 recall (6 recovered relevant documents across 5 queries) for -4.9pt
-    # golden EN macro precision at k=25, while cite_02 MAP and recall are
-    # unchanged. At k=25 on this
-    # arm: cite_01 44.8/79.0, cite_02 67.4/84.4 (0.09 was 43.1/69.9 and
-    # 67.4/84.4). The [0.05,0.09) band is 8.1% precise on cite_01 and 0% on
-    # cite_02; lists are capped at maxResults=25 either way (median cite_01 list
-    # 17 -> 25). Rollback = revert this one constant to 0.09.
+    # output. Cite mode exists to widen an annotated bibliography: 0.05 buys
+    # cite_01 +1.7 MAP / +9.1 recall (6 recovered relevant documents across 5
+    # queries) for -4.9pt golden EN macro precision at k=25, while cite_02 MAP
+    # and recall are unchanged. At k=25 on this arm: cite_01 44.8/79.0, cite_02
+    # 67.4/84.4 (0.09 was 43.1/69.9 and 67.4/84.4). The [0.05,0.09) band is
+    # 8.1% precise on cite_01 and 0% on cite_02; lists are capped at
+    # maxResults=25 either way (median cite_01 list 17 -> 25). Rollback =
+    # revert this one constant to 0.09 and the two cite_01 gate-baseline
+    # numbers with it.
     # On this flags-off arm the floor accounts for at most 0.6pt of cite_02's
     # -2.7pt; the -2.7 itself was measured on QA's expansion-on arm, which this
     # derivation does not cover (see
