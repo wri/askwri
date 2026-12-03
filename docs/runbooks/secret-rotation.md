@@ -13,6 +13,31 @@ A key was installed on 2026-12-02 in two places that do **not** reach production
 deploy later qa's ingestion worker was built pointing at the **production** database. That is
 the exact failure this section prevents.
 
+**Resolved — verified 2026-12-03 against the live task definitions (database names only, no
+values printed):**
+
+| Service | qa | production |
+|---|---|---|
+| Web app (`DB_NAME`, no `DATABASE_URL`) | `qa` | `production` |
+| Search service (`DATABASE_URL`) | `qa` | `production` |
+| Ingestion worker (`DATABASE_URL`) | `qa` — task def :185, desired 0 by design (qa is a mirror) | `production` — task def :14, 1/1 running |
+| Worker `PARSE_BACKEND` | `pypdf`, no `OPENROUTER_API_KEY` | `sonnet`, `OPENROUTER_API_KEY` present |
+
+Secret write times at verification: repo-level `INGESTION_WORKER_ENV` 2026-12-02 21:29Z,
+`production` environment `INGESTION_WORKER_ENV` 2026-12-03 06:40Z. qa still has no OpenRouter
+key; that only matters if someone scales the qa worker up to test ingestion.
+
+To re-run this check for any service, print only the database name:
+
+```bash
+aws ecs describe-task-definition --region us-east-2 --task-definition "$(aws ecs describe-services \
+  --region us-east-2 --cluster askwri-app-<env>-cluster --services askwri-app-<env>-<service> \
+  --query 'services[0].taskDefinition' --output text)" \
+  --query "taskDefinition.containerDefinitions[].environment[] | [?name=='DATABASE_URL'].value | [0]" \
+  --output text | sed -E 's#.*/([^/?]+).*#\1#'
+# <service>: ingestion-worker | search-service ; the web app service is askwri-app-<env>-service
+```
+
 **The only places that matter:**
 
 | Where the env var is used | Where to set it |
@@ -42,9 +67,19 @@ Do not add `ENVIRONMENT`, `DOCUMENTS_S3_BUCKET`, `DOCUMENTS_S3_PREFIX`, `INTAKE_
 `SEARCH_SERVICE_URL`, `PYTHONUNBUFFERED` or `SPARSE_EN_HANDLES` — Terraform already sets
 them, and duplicating a name puts it twice in one container definition.
 
-**An SSM Parameter Store entry does nothing by itself.** The worker does not read Parameter
-Store; nothing in Terraform or the workflows does. It is fine as a backup copy of the JSON,
-but the GitHub secret is what reaches ECS.
+**Parameter Store is the team's master copy; GitHub is what reaches ECS.** The convention
+(README, "Environment secrets") is to keep each JSON blob in SSM Parameter Store and copy it
+into the GitHub secret of the same name. Nothing in Terraform or the workflows reads Parameter
+Store, so updating it alone changes nothing — always update both. Because each secret name
+exists twice in GitHub (repo-level = qa, `production` environment = production), Parameter
+Store needs a separate entry per environment to mirror both.
+
+**Moving non-secret keys out of the secret.** `PARSE_BACKEND`, `AWS_RETRY_MODE`,
+`AWS_MAX_ATTEMPTS`, `BEDROCK_EMBED_MODEL_ID` and `BEDROCK_EMBED_BATCH_SIZE` are not secret and
+could live in `ingestion_worker_environment_variables` in `terraform/environments/<env>.tfvars`
+(committed to git, so public). If you move one, add it to tfvars and remove it from the secret
+JSON in the same deploy, or the name appears twice in the container definition; then update the
+"8 keys" count above.
 
 **How to verify it worked** (the deploy re-renders the task definition from the secret, so the
 deploy *is* the check):

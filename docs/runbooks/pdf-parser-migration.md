@@ -341,7 +341,9 @@ Source commit / running image digests / task definitions:
 Old parser backend/model/policy -> new backend/model/policy:
   mistral (mistral-ocr-latest, plus 5 rows at +gs300) -> sonnet (claude-sonnet-5-5, policy p2).
   Interim: PARSE_BACKEND=pypdf on both environments until a WRI OpenRouter org key exists
-  (no new parser spend; the load is all cache hits).
+  (no new parser spend; the load is all cache hits). Production moved to sonnet on
+  2026-12-03 (task def :14, see below); qa is still pypdf with no OpenRouter key (verified
+  2026-12-03, docs/runbooks/secret-rotation.md).
 Embedding model, chunking, lexical flag, fusion/reranking (frozen):
   cohere-embed-v4, unchanged chunking code, KEYWORD_BACKEND=sparse, SPARSE_EN_HANDLES=true,
   no fusion or reranking change.
