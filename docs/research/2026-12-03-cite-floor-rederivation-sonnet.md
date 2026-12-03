@@ -98,7 +98,7 @@ now score below 0.042.
 Smoke (non-English, decision arm): 16/16 targets present, 16/16 at rank 1, best
 scores 0.809-0.953 — far above any candidate floor.
 
-## The decision: keep 0.09, and the rule says so
+## The decision: keep 0.09 — the conservative choice under the current guard
 
 Applied to the decision arm, the pre-registered rule:
 
@@ -111,34 +111,132 @@ Applied to the decision arm, the pre-registered rule:
 5. The only admissible boundary (0.08) is within ±0.01 of 0.09 and moves neither
    evalset → **the floor stays 0.09**.
 
-This is now recorded in `app/config.py`, with the arm it was derived on and the
-fact that the expansion-on arm is not covered.
+Read this as: *0.09 is the conservative choice under the current 2 pt precision
+shield, not a finding that 0.09 is optimal.* The measurement below is what the
+precision/recall trade actually looks like, and it is an open thread (see
+"Open thread" at the end).
 
-## What this means for #559
+## The 0.05 alternative, measured
+
+Lowering to 0.05 is the one live alternative (0.08 changes nothing). Per case,
+decision arm, k=25:
+
+| cite_01 case | P@25 0.09 → 0.05 | R@25 0.09 → 0.05 | AP 0.09 → 0.05 |
+|---|---|---|---|
+| q3_children_pollution | 35.3 → 30.4 | 75.0 → 87.5 | 53.4 → 57.5 |
+| q7_jakarta_housing | 18.2 → 17.6 | 50.0 → 75.0 | 18.3 → 23.3 |
+| q8_hydrogen | 13.3 → 12.0 | 66.7 → 100.0 | 50.0 → 54.2 |
+| q10_urban_finance_since_2020 | 21.4 → 20.8 | 30.0 → 50.0 | 5.1 → 9.4 |
+| q11_urban_finance_exclude_ebuses | 10.5 → 12.0 | 18.2 → 27.3 | 12.7 → 14.0 |
+| q1,q2,q4,q5,q6,q9 | unchanged | unchanged | unchanged |
+
+| cite_02 case | P@25 0.09 → 0.05 | R@25 | AP |
+|---|---|---|---|
+| d2_dockless-bike-sharing | 33.3 → 27.3 | 100 → 100 | 100 → 100 |
+| d7_electric-buses | 43.8 → 41.2 | 50 → 50 | 50 → 50 |
+| d14_pawan-mulukutla-authorship | 45.5 → 43.5 | 100 → 100 | 95.7 → 95.7 |
+| d3_container-port | 9.1 → 7.1 | 100 → 100 | 100 → 100 |
+| d16_urban-tree-inventory | 4.5 → 4.0 | 100 → 100 | 33.3 → 33.3 |
+| d1,d4,d5,d6,d11,d12,d13,d15 | unchanged | unchanged | unchanged |
+
+**What the [0.05, 0.09) band actually contains** (decision arm, everything the
+floor would add at 0.05):
+
+| set | documents | relevant | band precision |
+|---|---|---|---|
+| cite_01 | 74 | **6** | 8.1% |
+| cite_02 | 86 | **0** | 0.0% |
+| golden EN | 72 | 11 | 15.3% |
+| smoke non-EN | 25 | 0 | 0.0% |
+
+So the recall purchase is real but narrow: **6 relevant cite_01 documents**
+(q3, q7, q8, q10, q11 — the LVC / urban-finance / hydrogen queries), **zero on
+cite_02**, zero on the non-English smoke set. In exchange the list grows by 86
+irrelevant cite_02 documents and golden macro precision falls 4.9 pt. That is
+the shape of the trade, and it is why 0.05 is recorded rather than taken under a
+guard written for a corpus whose junk band has disappeared.
+
+## What this means for #559, and where the residual lives
 
 `cite_02`'s −2.7 pt is **not the floor**: the floor's total leverage is +0.6 pt,
 available only below the precision guard. At least **2.1 pt of the drop is
-something else** — chunk boundaries, the rerank window's composition after the
-text changed, or query understanding — and the next step in the issue (compare
-the cases whose rank moved) inherits it, with the floor ruled out.
+something else**.
 
-The floor's reach is also bounded by the pipeline: the reranker sees at most
-`rerank_candidates=100` chunks, so a relevant document that never enters that
-pool cannot be recovered by lowering the floor. Any residual above 2.1 pt is
-therefore a retrieval-pool question, not a threshold one.
+The capture also shows where the rest lives. For each cite_02 positive case on
+the decision arm at floor 0 — the full captured list, before any cap:
 
-## Recorded options, not taken
+| case | expected | in top 25 | in list | **absent from the pool** |
+|---|---|---|---|---|
+| d7_electric-buses | 14 | 7 | 7 | **7** |
+| d12_heat-resilience | 13 | 7 | 7 | **6** |
+| d1_zero-emission-trucks | 11 | 8 | 8 | **3** |
+| d4_public-transport-financing | 9 | 6 | 7 | 2 |
+| d5_transport-since-2022 | 5 | 4 | 4 | 1 |
+| d11_coalition-urban-transitions | 23 | 19 | 22 | 1 |
+| d2,d3,d6,d13,d14,d15,d16 | — | all | all | 0 |
 
-- **Floor 0.05 for cite_01's recall** (+1.7 MAP, +9.1 recall, −4.9 precision).
-  Rejected by the pre-registered 2 pt precision guard. It is a deliberate
-  recall-for-precision purchase like the 2026-07-23 floor-0.06 note; it needs
-  its own decision and its own guard, not a bundle with this re-derivation.
-- **Tier boundaries (0.30 / 0.70)** were not re-derived. The band table above
-  says [0.30,0.40) and [0.60,0.70) are weak bands (27.8%, 28.6%) with small n;
-  a tier re-derivation is a separate change.
+**The loss is dominated by expected documents that never enter the candidate
+pool at all** (20 of 81), not by rank position and not by the floor: only 4 are
+in the list but below the k=25 cap (d4: 1, d11: 3). The pool is the reranker's
+`rerank_candidates=100` chunks with `cite_rerank_per_doc_cap=2`, so this points
+at chunk boundaries / per-document chunk representation after the re-parse —
+exactly the next step issue #559 names.
+
+**Best hypothesis for the residual ≥2.1 pt**, in order: (1) the re-parse changed
+which chunks carry a document's expected content — a document whose matching
+passage is now split across chunks, or pushed out of the 100-chunk candidate
+window by longer/shorter neighbours, cannot be retrieved at any floor;
+(2) the rerank window composition shifted because the per-doc cap of 2 now
+selects different chunks; (3) query understanding's contribution changed with
+the new text. The discriminating evidence is the per-case `retrieved_ids` in the
+two committed baseline reports (`...qa-mistral-prod-clone` vs
+`...qa-sonnet-corpus`): which expected documents moved out, and whether the same
+documents are absent from the pool on both arms.
+
+**A fresh Mistral-vs-Sonnet capture is not available**: both environments now
+serve Sonnet text (only 8-9 `mistral` rows remain of 624), so re-running the A/B
+would need a paid re-parse. The committed per-case reports are the evidence to
+start from.
+
+## Open thread: is the 0.05 recall purchase net-positive?
+
+Deliberately left open — the decision above is "conservative under the current
+guard", not "0.09 proven best". To settle it, the next investigation should
+start from the numbers already in this note and ask:
+
+- Is there a **mode- or query-type-level** floor that takes cite_01's 6 recovered
+  documents (urban-finance / LVC / hydrogen) without padding every list with the
+  86 irrelevant cite_02 documents? A single global constant cannot express that;
+  a per-mode or per-query-shape floor could.
+- If precision falls at 0.05, **which queries and which bands** does it fall in,
+  and why: junk-band retrieval, short-doc chunks (a whole short document above a
+  long one's chunk), or multilingual chunking? The band table and the per-case
+  deltas above are the starting evidence.
+- Re-derive the tiers (0.30 / 0.70) on the same corpus before bundling any floor
+  change with them; the band table says [0.30,0.40) and [0.60,0.70) are weak
+  (27.8%, 28.6%) with small n.
+
+Nothing here needs a new run to *scope*; it needs a decision about the guard,
+then a capture at the chosen per-mode values.
+
+## Where the regression lives
+
+Issue **#559** (OPEN, owner: repo owner) is the durable home. Its premise "the
+floor explains part of it" is now answered: the floor is cleared, and the note
+above replaces that hypothesis with a pool/chunking one. The next step is the
+per-case diff of the two committed baseline reports described above. This note
+and the config comment are the durable record of the floor measurement; the PR
+references #559 so the state stays connected.
+
 
 ## Caveats
 
+- The full local Python suite in this worktree reports 4 failures and 20 errors
+  with a `.env` present: all are local-infrastructure tests (`npm run
+  migration:run` against a non-existent docker DB, `KEYWORD_BACKEND=sparse but
+  document_chunks.sparse is unpopulated`, subprocess/boto3 paths). The same
+  failures and skips appear on the untouched branch; none are in code this
+  change touches.
 - The gen-1 golden set's recall can exceed 100% at low floors: two cases carry a
   duplicate URL, so a document pair sharing a slug counts twice against a set of
   unique slugs. It affects the golden P/R/F1 table only, not the evalsets.

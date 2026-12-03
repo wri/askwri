@@ -319,7 +319,8 @@ class Settings(BaseSettings):
     # product's k=25: cite_02 MAP 67.4 (68.0 at floor <=0.04), cite_01 43.1
     # (44.8 at <=0.05, +9.1 recall but -4.9 precision). So the floor does not
     # account for cite_02's -2.7pt; see
-    # docs/research/2026-12-03-cite-floor-rederivation-sonnet.md. The
+    # docs/research/2026-12-03-cite-floor-rederivation-sonnet.md. The 0.05
+    # recall purchase is an OPEN THREAD there, not a settled rejection. The
     # expansion-on arm is NOT covered by this derivation and needs its own when
     # that work ships.
     #
