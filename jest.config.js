@@ -35,12 +35,6 @@ const customJestConfig = {
     '^d3-timer$': '<rootDir>/node_modules/d3-timer/dist/d3-timer.js',
   },
   testEnvironment: 'jest-environment-jsdom',
-  // @zag-js 1.47.0 (via @ark-ui/react 5.40.0 / @chakra-ui/react 3.38.0) defers
-  // every machine transition through `queueMicrotask`, so a checkbox/dialog
-  // interaction now settles over several microtask turns instead of one. The
-  // default 5s per-test budget is no longer enough for the heavier
-  // FilterPanel/ResultsPage interactions under `--coverage` on CI hardware.
-  testTimeout: 15000,
   // Worktrees are other checkouts of this repo. Without these, `npm test` run
   // from a tree that has one collects that branch's suites too: locally this
   // reported 88 suites where CI, on a fresh checkout, reported 45. Same class
