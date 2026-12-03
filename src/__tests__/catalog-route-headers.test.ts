@@ -115,6 +115,31 @@ describe('/api/catalog headers (issue #302)', () => {
     expect(body.count).toBe(2)
   })
 
+  // The double-gzipped body (before #569) went out under the ETag
+  // sha256(JSON.stringify(payload)). #569 changed the bytes but not that
+  // ETag, so a browser holding the broken body revalidated it with a 304 and
+  // kept failing res.json() until its cache was cleared. A validator for the
+  // fixed representation must never match one issued for the broken one.
+  it('does not revalidate a catalog cached before the #569 encoding fix', async () => {
+    const { createHash } = await import('node:crypto')
+    const pre569 = `"${createHash('sha256')
+      .update(
+        JSON.stringify({
+          ok: true,
+          count: mockItems.length,
+          items: mockItems,
+          source: 'postgres',
+        }),
+      )
+      .digest('hex')}"`
+
+    const res = await get({ 'if-none-match': pre569 })
+
+    expect(res.status).toBe(200)
+    expect(res.headers.get('etag')).not.toBe(pre569)
+    expect((await res.json()).count).toBe(2)
+  })
+
   it('does not cache error responses', async () => {
     getCatalogItems.mockRejectedValue(new Error('db down'))
     const res = await get()
