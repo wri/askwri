@@ -103,7 +103,7 @@ floor. (The harness's own smoke run drops `nq-pt-02` entirely and one
 insensitive to that — the weakest target is 0.809 against a candidate floor of
 at most 0.20 — so the capture counts the fixture as written.)
 
-## The decision: the pre-registered rule kept 0.09; the owner chose 0.05
+## The decision: the pre-registered rule kept 0.09; the branch proposes 0.05
 
 Applied to the decision arm, the pre-registered rule:
 
@@ -116,9 +116,10 @@ Applied to the decision arm, the pre-registered rule:
 5. The only admissible boundary (0.08) is within ±0.01 of 0.09 and moves neither
    evalset → the rule **kept 0.09**.
 
-**Then the rule was overridden, on the record.** The product owner chose **0.05**
-as a recall-first decision: cite mode exists to widen an annotated bibliography,
-and recall at the tail is worth more to it than list precision. The rule's own
+**Then the owner asked for 0.05 on recall grounds, and this note proposes it
+as an explicit override of that guard — not its output; merging is the owner's
+decision.** Cite mode exists to widen an annotated bibliography, and recall at
+the tail is worth more to it than list precision. The rule's own
 premise had already lapsed (its junk band no longer exists), so the guard it
 used to protect a cliff was protecting a flat line. 0.05 is the boundary at the
 top of the worst remaining band ([0.00,0.05), 14.0% precise), and the table
