@@ -28,7 +28,7 @@ describe('formatLanguages', () => {
   })
 
   it('passes an unrecognised code through instead of dropping it', () => {
-    expect(formatLanguages(['fr'])).toBe('fr')
+    expect(formatLanguages(['de'])).toBe('de')
   })
 
   it('handles empty and null', () => {

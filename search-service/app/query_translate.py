@@ -25,7 +25,8 @@ logger = logging.getLogger(__name__)
 
 _LANG_NAMES = {
     "es": "Spanish", "pt": "Portuguese", "zh": "Simplified Chinese",
-    "id": "Indonesian", "fr": "French", "en": "English",
+    "id": "Indonesian", "fr": "French", "ru": "Russian",
+    "hi": "Hindi", "en": "English",
 }
 
 _SYSTEM = (
@@ -208,11 +209,14 @@ def translate_query_orjoined(query: str, languages, timeout_s: float | None = No
 
 _ZH_FUNCTION_CHARS = set("的了是在和有不这上中大为个就也到以说要对会可将从把被其还让等之很着地时点更最比后内下年月日")
 
-_LATIN_TERM_LANGS = {"es", "pt", "fr", "id"}
+_LATIN_TERM_LANGS = {"es", "pt", "fr", "id", "ru"}
 
 # Short hard-coded function-word list (Spanish/Portuguese, with a few shared
-# French/Indonesian items) — a dependency or a big list is not warranted for
-# prompt hints; anything stopword-touched is dropped, not scored.
+# French/Indonesian/Russian items) — a dependency or a big list is not
+# warranted for prompt hints; anything stopword-touched is dropped, not scored.
+# Hindi is deliberately absent from _LATIN_TERM_LANGS: Devanagari's combining
+# marks split under \w+ tokenization (जलवायु -> जलव + य), so the extracted
+# "terms" are fragments, not vocabulary. Grounding degrades to [] there.
 _LATIN_STOPWORDS = {
     "de", "del", "la", "el", "los", "las", "un", "una", "unos", "unas",
     "y", "e", "o", "u", "en", "em", "con", "com", "para", "por", "al",
@@ -224,6 +228,11 @@ _LATIN_STOPWORDS = {
     "sem", "ha", "han", "hay", "há", "fue", "foi", "ser", "muy",
     "muito", "también", "tambem", "também", "ya", "ja", "já", "le",
     "les", "des", "du", "et", "dan", "yang", "untuk", "dengan",
+    # Russian function words (Cyrillic; the Latin list above is untouched)
+    "и", "в", "во", "не", "на", "с", "со", "к", "ко", "по", "о", "об",
+    "от", "до", "из", "за", "для", "при", "как", "что", "это", "его",
+    "их", "же", "бы", "ли", "или", "но", "а", "у", "мы", "они", "она",
+    "он", "все", "весь", "так", "то", "был", "была", "были", "есть",
 }
 
 
