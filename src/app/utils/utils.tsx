@@ -184,6 +184,7 @@ export const LANGUAGE_NAMES: Record<string, string> = {
   pt: 'Portuguese',
   zh: 'Chinese',
   fr: 'French',
+  ru: 'Russian',
   id: 'Bahasa Indonesia',
   hi: 'Hindi',
 }

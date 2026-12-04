@@ -336,6 +336,34 @@ def test_extract_native_terms_unknown_lang_is_empty():
     assert qt.extract_native_terms(_ZH_SEED_TEXTS, "") == []
 
 
+_RU_SEED_TEXTS = [
+    "Институт мировых ресурсов публикует доклады об изменении климата и "
+    "устойчивом развитии. Его исследования охватывают энергетические системы.",
+    "Институт мировых ресурсов публикует доклады об изменении климата. "
+    "Энергетические системы и транспорт играют важную роль.",
+    "Институт мировых ресурсов публикует доклады об изменении климата и транспорте.",
+]
+
+
+def test_extract_native_terms_ru_words_and_stopwords():
+    """Russian is a supported corpus language and tokenizes cleanly under
+    \\w+, so grounding works for it like the other Latin-script languages."""
+    terms = qt.extract_native_terms(_RU_SEED_TEXTS, "ru")
+    assert "изменении климата" in terms
+    assert "институт" in terms
+    for t in terms:
+        assert not any(w in qt._LATIN_STOPWORDS for w in t.split()), t
+
+
+def test_extract_native_terms_hi_is_empty():
+    """Hindi is supported for detection/facets but NOT for vocabulary
+    grounding: Devanagari combining marks split under \\w+ tokenization
+    (जलवायु -> जलव + य), so extracted "terms" would be fragments. Grounding
+    degrades to [] and the shipped rendering stays."""
+    hi = ["विश्व संसाधन संस्थान जलवायु परिवर्तन पर रिपोर्ट प्रकाशित करता है।"] * 3
+    assert qt.extract_native_terms(hi, "hi") == []
+
+
 # --- translate_query_grounded (parse/normalize over a stubbed cache) ----------
 
 

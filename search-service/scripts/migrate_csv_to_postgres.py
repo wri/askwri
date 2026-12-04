@@ -25,7 +25,10 @@ from app.indexing import build_nodes, load_csv_metadata, prepare_documents
 EMBEDDING_MODEL = "text-embedding-3-small"
 DIMENSION = 1536
 COLLECTION_SLUG = "legacy-transport-decarb"
-LANGUAGE_MAP = {"english": "en", "spanish": "es", "portuguese": "pt", "chinese": "zh"}
+LANGUAGE_MAP = {
+    "english": "en", "spanish": "es", "portuguese": "pt", "chinese": "zh",
+    "french": "fr", "russian": "ru", "hindi": "hi",
+}
 FACETS = [  # (facet, raw metadata key)
     ("program", "wri_programs"),
     ("office", "wri_primary_office"),

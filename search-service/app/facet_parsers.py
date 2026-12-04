@@ -61,6 +61,9 @@ _LANGUAGES = {
     "mandarin": "zh",
     "english": "en",
     "indonesian": "id",
+    "french": "fr",
+    "russian": "ru",
+    "hindi": "hi",
 }
 # Constraint phrasings only — a bare adjective ("spanish cities") never fires.
 # "in <lang>" fires only if followed by a preposition (about/on/for/...),
@@ -69,9 +72,11 @@ _LANGUAGES = {
 # trailing-noun case is the d2 trap: "Chinese cities" read as language=zh
 # silently filtered the EN golden docs pre-rerank.
 _LANG_RE = re.compile(
-    r"(?:\bin\s+(spanish|portuguese|chinese|mandarin|english|indonesian)\b"
+    r"(?:\bin\s+(spanish|portuguese|chinese|mandarin|english|indonesian"
+    r"|french|russian|hindi)\b"
     r"(?=\s+(?:about|on|for|regarding|concerning)\b|[^\w\s]|$)"
-    r"|\b(spanish|portuguese|chinese|mandarin|english|indonesian)[-\s]language\b)",
+    r"|\b(spanish|portuguese|chinese|mandarin|english|indonesian"
+    r"|french|russian|hindi)[-\s]language\b)",
     re.I,
 )
 
