@@ -1,9 +1,10 @@
 """Stage: detect document language; record on documents.
 
 LANGUAGE_MAP extends Phase 0's with Indonesian ('id') — the 2 'Bahasa' docs
-mislabeled as 'en' get corrected on re-ingest. zh text is NOT mutated here;
-Traditional->Simplified normalization happens at chunk time (embed stage) so
-document_texts keeps the original for display (capture-rich principle).
+mislabeled as 'en' get corrected on re-ingest. French, Russian and Hindi were
+added alongside it. zh text is NOT mutated here; Traditional->Simplified
+normalization happens at chunk time (embed stage) so document_texts keeps the
+original for display (capture-rich principle).
 """
 import logging
 
@@ -12,7 +13,7 @@ from worker.stages import fetch_document, stage
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED = {"en", "es", "zh", "pt", "id"}
+SUPPORTED = {"en", "es", "zh", "pt", "id", "fr", "ru", "hi"}
 
 
 def detect(text: str) -> str:

@@ -21,6 +21,9 @@ export const LANGUAGE_MAP: Record<string, string> = {
   portuguese: 'pt',
   chinese: 'zh',
   bahasa: 'id',
+  french: 'fr',
+  russian: 'ru',
+  hindi: 'hi',
 }
 
 // ---------------------------------------------------------------------------

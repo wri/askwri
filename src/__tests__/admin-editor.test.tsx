@@ -302,7 +302,7 @@ describe('DocumentEditorPage', () => {
   })
 
   it('keeps an out-of-list language visible as an unsupported option', async () => {
-    setupFetchMock({ language: 'fr' })
+    setupFetchMock({ language: 'de' })
     render(
       <ChakraProvider>
         <DocumentEditorPage />
@@ -310,7 +310,7 @@ describe('DocumentEditorPage', () => {
     )
     const select = await screen.findByLabelText(/language/i)
     await waitFor(() => {
-      expect(select).toHaveDisplayValue(/fr \(unsupported\)/)
+      expect(select).toHaveDisplayValue(/de \(unsupported\)/)
     })
   })
 

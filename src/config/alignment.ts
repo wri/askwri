@@ -22,7 +22,8 @@ non-English search terms (e.g. Chinese characters). Suggest English phrasings,
 spellings, and keywords only.
 
 MULTILINGUAL CORPUS: the search spans WRI's full multilingual publication
-corpus (English, Spanish, Portuguese, Chinese, Indonesian, and more). When the
+corpus (English, Spanish, Portuguese, Chinese, Indonesian, French, Russian,
+Hindi, and more). When the
 results summary lists source languages (a "Languages among the results: ..."
 field) or annotates a passage with its language, reflect that in your synthesis:
 call out the non-English languages of the retrieved publications (e.g.

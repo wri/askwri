@@ -44,6 +44,9 @@ const LANGUAGES: { code: string; name: string }[] = [
   { code: 'zh', name: 'Chinese' },
   { code: 'pt', name: 'Portuguese' },
   { code: 'id', name: 'Indonesian' },
+  { code: 'fr', name: 'French' },
+  { code: 'ru', name: 'Russian' },
+  { code: 'hi', name: 'Hindi' },
 ]
 
 // Year published is a dropdown rather than a free number input (issue #304).

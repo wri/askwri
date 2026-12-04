@@ -340,7 +340,7 @@ const CatalogInner = () => {
           aria-label='Filter by language'
         >
           <option value=''>All languages</option>
-          {['en', 'es', 'zh', 'pt', 'id'].map((l) => (
+          {['en', 'es', 'zh', 'pt', 'id', 'fr', 'ru', 'hi'].map((l) => (
             <option key={l} value={l}>
               {l}
             </option>

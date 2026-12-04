@@ -1363,6 +1363,29 @@ _DE_TEXT = (
 )
 
 
+_FR_TEXT = (
+    "L'Institut des ressources mondiales publie des rapports sur le changement "
+    "climatique et le développement durable. Ses recherches couvrent les forêts, "
+    "l'eau, l'alimentation et les systèmes énergétiques dans le monde entier. "
+    "Les décideurs politiques et les entreprises utilisent les données du WRI "
+    "pour orienter les décisions environnementales."
+)
+
+_RU_TEXT = (
+    "Институт мировых ресурсов публикует доклады об изменении климата и "
+    "устойчивом развитии. Его исследования охватывают леса, водные ресурсы, "
+    "продовольствие и энергетические системы по всему миру. Политики и компании "
+    "используют данные WRI для принятия экологических решений."
+)
+
+_HI_TEXT = (
+    "विश्व संसाधन संस्थान जलवायु परिवर्तन और सतत विकास पर रिपोर्ट प्रकाशित करता है। "
+    "इसका शोध दुनिया भर में वनों, जल, भोजन और ऊर्जा प्रणालियों को शामिल करता है। "
+    "नीति निर्माता और व्यवसाय पर्यावरणीय निर्णयों का मार्गदर्शन करने के लिए "
+    "डब्ल्यूआरआई के आंकड़ों का उपयोग करते हैं।"
+)
+
+
 class TestDetectUnit:
     """Unit tests for worker.stages.language.detect — no DB required."""
 
@@ -1382,6 +1405,18 @@ class TestDetectUnit:
     def test_portuguese_text(self):
         from worker.stages.language import detect
         assert detect(_PT_TEXT) == "pt"
+
+    def test_french_text(self):
+        from worker.stages.language import detect
+        assert detect(_FR_TEXT) == "fr"
+
+    def test_russian_text(self):
+        from worker.stages.language import detect
+        assert detect(_RU_TEXT) == "ru"
+
+    def test_hindi_text(self):
+        from worker.stages.language import detect
+        assert detect(_HI_TEXT) == "hi"
 
     def test_chinese_traditional_maps_to_zh(self):
         """langdetect returns 'zh-tw' for Traditional; startswith branch maps it to 'zh'."""
