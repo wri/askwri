@@ -59,6 +59,9 @@ describe('languageLabel', () => {
     expect(languageLabel({ language: 'es' })).toBe('Spanish')
     expect(languageLabel({ language: 'zh' })).toBe('Chinese')
     expect(languageLabel({ language: 'pt' })).toBe('Portuguese')
+    expect(languageLabel({ language: 'fr' })).toBe('French')
+    expect(languageLabel({ language: 'ru' })).toBe('Russian')
+    expect(languageLabel({ language: 'hi' })).toBe('Hindi')
   })
   it('ignores the stale CSV languages field', () => {
     // Three English docs in the corpus carry languages='Chinese' in the CSV,

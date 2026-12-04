@@ -74,6 +74,18 @@ describe('mapLanguages', () => {
     expect(mapLanguages('Bahasa')).toEqual({ primary: 'id', all: ['id'] })
   })
 
+  it('maps french → fr', () => {
+    expect(mapLanguages('French')).toEqual({ primary: 'fr', all: ['fr'] })
+  })
+
+  it('maps russian → ru', () => {
+    expect(mapLanguages('Russian')).toEqual({ primary: 'ru', all: ['ru'] })
+  })
+
+  it('maps hindi → hi', () => {
+    expect(mapLanguages('Hindi')).toEqual({ primary: 'hi', all: ['hi'] })
+  })
+
   it('handles semicolon-separated list', () => {
     expect(mapLanguages('English; Spanish')).toEqual({
       primary: 'en',
