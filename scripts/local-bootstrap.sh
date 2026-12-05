@@ -129,9 +129,10 @@ else
 fi
 
 step "MinIO seed (bucket askwri-data; bare-filename keys matching migrated s3_key)"
-# The server image bundles `mc`, so no separate minio/mc pull is needed (that
-# repo is no longer pullable from Docker Hub or quay.io).
-docker run --rm --network askwri-local -v "$DATA:/corpus:ro" --entrypoint /bin/sh ghcr.io/coollabsio/minio:latest -c "\
+# The server image bundles `mc` at /usr/bin/mc (verified against the pinned tag),
+# so no separate minio/mc pull is needed — that repo is no longer pullable from
+# Docker Hub or quay.io. Keep this tag in sync with docker-compose.local.yml.
+docker run --rm --network askwri-local -v "$DATA:/corpus:ro" --entrypoint /bin/sh ghcr.io/coollabsio/minio:RELEASE.2025-10-15T17-29-55Z -c "\
   mc alias set local http://askwri-minio:9000 local-askwri local-askwri-secret >/dev/null && \
   mc mb --ignore-existing local/askwri-data && \
   mc mirror --exclude 'cache/*' --exclude 'feedback/*' --exclude 'documents.csv' /corpus local/askwri-data"
