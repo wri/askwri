@@ -20,7 +20,10 @@ services:
       retries: 30
 
   askwri-minio:
-    image: minio/minio
+    # Docker Hub's minio/minio and quay.io/minio/minio are no longer pullable
+    # (404 / 401 as of 2026-12); this GHCR mirror is the same server build and
+    # also bundles the `mc` client the bootstrap uses to seed the bucket.
+    image: ghcr.io/coollabsio/minio:latest
     container_name: askwri-minio
     command: server /data --console-address ":9001"
     environment:
@@ -32,7 +35,15 @@ services:
     volumes:
       - askwri-minio-data:/data
     healthcheck:
-      test: ['CMD', 'curl', '-f', 'http://localhost:9000/minio/health/live']
+      # No curl/wget in this image (RHEL UBI base) — probe with bash's /dev/tcp.
+      # `$$line` is escaped so compose doesn't interpolate it.
+      test:
+        [
+          'CMD',
+          'bash',
+          '-c',
+          'exec 3<>/dev/tcp/localhost/9000; printf "GET /minio/health/live HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3; read -r line <&3; case "$$line" in *"200"*) exit 0;; *) exit 1;; esac',
+        ]
       interval: 2s
       timeout: 3s
       retries: 30
