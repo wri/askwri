@@ -11,6 +11,12 @@
 # Usage:  ./scripts/local-bootstrap.sh
 # Docs:   docs/runbooks/local-testing.md   (humans)
 #         CLAUDE.md "Local development"    (agents)
+
+# Before running this script, you may want to run the following to get data from S3
+# aws s3 sync s3://askwri-data/documents/ search-service/data/
+# aws s3 sync s3://askwri-data/cache/     search-service/data/cache/
+# Note there are 990 PDFs in the baseline corpus, but only 168/169 rows in documents.csv
+
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -26,10 +32,10 @@ step "Preflight"
 command -v docker >/dev/null || fail "docker not installed / not on PATH"
 [ -x "$SS/venv/bin/python" ] || fail "search-service/venv missing — see docs/runbooks/phase0-cutover.md"
 pdf_count=$(find "$DATA" -maxdepth 1 -name '*.pdf' 2>/dev/null | wc -l | tr -d ' ')
-[ "$pdf_count" -eq 169 ] || fail "corpus incomplete: $pdf_count/169 PDFs in search-service/data — restore before bootstrapping"
+[ "$pdf_count" -eq 990 ] || fail "corpus incomplete: $pdf_count/990 PDFs in search-service/data — restore before bootstrapping"
 [ -f "$DATA/documents.csv" ] || fail "search-service/data/documents.csv missing"
 [ -d "$DATA/cache" ] || fail "warm cache missing (search-service/data/cache) — migration would re-embed ~30k chunks (~\$1); restore the cache or delete this check deliberately"
-echo "corpus OK: 169 PDFs + documents.csv + warm cache"
+echo "corpus OK: 990 PDFs + documents.csv + warm cache"
 
 step "Symlink /tmp/askWRI_docs -> search-service/data"
 if [ ! -e /tmp/askWRI_docs ] && [ ! -L /tmp/askWRI_docs ]; then
@@ -95,6 +101,12 @@ DATABASE_URL=postgresql://askwri:password@localhost:5432/qa
 RETRIEVAL_BACKEND=postgres
 KEYWORD_BACKEND=sparse
 REQUIRE_DB_TESTS=1
+# Corpus + warm cache live in the repo (gitignored). Without these the
+# defaults are /tmp/askWRI_docs and /tmp/askWRI_cache, so the migration script
+# finds no cached embeddings and re-embeds ~30k chunks via OpenAI (~$1, and it
+# fails outright with no OPENAI_API_KEY). Relative to search-service/.
+DOCUMENTS_LOCAL_DIR=./data
+CACHE_DIR=./data/cache
 # S3 -> local MinIO (docker-compose.local.yml)
 AWS_ENDPOINT_URL=http://localhost:9000
 AWS_ACCESS_KEY_ID=local-askwri
@@ -113,8 +125,12 @@ step "Schema migrations"
 (cd "$REPO_ROOT" && npm run migration:run)
 
 step "Corpus -> Postgres (warm cache; skipped when already loaded)"
+# 168 = rows in search-service/data/documents.csv (the S3 corpus). The old 169
+# figure counted a duplicate PDF that S3 does not have — see
+# docs/runbooks/phase0-cutover.md "168, not 169".
+BASELINE_DOCS=168
 docs=$(psql_local "SELECT count(*) FROM documents" || echo 0)
-if [ "${docs:-0}" -ge 169 ]; then
+if [ "${docs:-0}" -ge "$BASELINE_DOCS" ]; then
   echo "skip: $docs documents already present"
 else
   (cd "$SS" && ./venv/bin/python -m scripts.migrate_csv_to_postgres)
@@ -148,10 +164,10 @@ counts=$(psql_local "SELECT (SELECT count(*) FROM documents) || '/' ||
 echo "docs/searchable/texts/missing_embeddings = $counts"
 IFS=/ read -r docs searchable texts missing <<<"$counts"
 [ "$missing" -eq 0 ]      || fail "$missing chunks missing embeddings — re-run the sparse/embedding backfill"
-[ "$docs" -ge 169 ]       || fail "only $docs documents (baseline corpus is 169) — corpus load incomplete"
-[ "$texts" -ge 169 ]      || fail "only $texts document_texts rows — text extraction incomplete"
-[ "$searchable" -ge 169 ] || fail "only $searchable searchable docs — baseline corpus not fully indexed"
-[ "$docs" -eq 169 ] || echo "note: $((docs - 169)) doc(s) above the 169 baseline (worker e2e canaries / drafts) — expected"
+[ "$docs" -ge "$BASELINE_DOCS" ]       || fail "only $docs documents (baseline corpus is $BASELINE_DOCS) — corpus load incomplete"
+[ "$texts" -ge "$BASELINE_DOCS" ]      || fail "only $texts document_texts rows — text extraction incomplete"
+[ "$searchable" -ge "$BASELINE_DOCS" ] || fail "only $searchable searchable docs — baseline corpus not fully indexed"
+[ "$docs" -eq "$BASELINE_DOCS" ] || echo "note: $((docs - BASELINE_DOCS)) doc(s) above the $BASELINE_DOCS baseline (worker e2e canaries / drafts) — expected"
 echo "corpus verified"
 vocab=$(psql_local "SELECT count(*) FROM keyword_vocab" || echo "n/a")
 echo "sparse vocab terms: $vocab (expect ~184395)"
