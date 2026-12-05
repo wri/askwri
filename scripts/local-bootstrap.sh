@@ -15,7 +15,7 @@
 # Before running this script, you may want to run the following to get data from S3
 # aws s3 sync s3://askwri-data/documents/ search-service/data/
 # aws s3 sync s3://askwri-data/cache/     search-service/data/cache/
-# Note there are 990 PDFs in the baseline corpus, but only 168/169 rows in documents.csv
+# Note there are 990 PDFs in the baseline corpus, but only 168 rows in documents.csv
 
 set -euo pipefail
 
