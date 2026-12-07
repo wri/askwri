@@ -46,185 +46,6 @@ d('documentRelations queries', () => {
   })
 })
 
-d('documentRelations conflict cases (issue #325 review fix)', () => {
-  // The partial unique index UQ_document_relations_confirmed (one confirmed
-  // translation_of per document_id) and the undirected UQ_document_relations_pair
-  // can reject a confirm/flip/manual-create. Those DB errors must surface as a
-  // typed {conflict: true, reason} — not an unhandled 500.
-  const ext = `docrelconf_test_${Date.now()}`
-  let docA: string
-  let docB: string
-  let docC: string
-  const createdRelIds: string[] = []
-
-  beforeAll(async () => {
-    if (!AppDataSource.isInitialized) await AppDataSource.initialize()
-    const rows = await AppDataSource.query(
-      `INSERT INTO documents (external_id, s3_key, title, status) VALUES
-         ($1, $2, 'Conf A', 'searchable'),
-         ($3, $4, 'Conf B', 'searchable'),
-         ($5, $6, 'Conf C', 'searchable') RETURNING id`,
-      [
-        `${ext}_a`,
-        `documents/${ext}_a.pdf`,
-        `${ext}_b`,
-        `documents/${ext}_b.pdf`,
-        `${ext}_c`,
-        `documents/${ext}_c.pdf`,
-      ],
-    )
-    docA = rows[0].id
-    docB = rows[1].id
-    docC = rows[2].id
-  })
-
-  // Each test inserts its own relation rows on the shared docs; clean the
-  // slate between tests so the undirected pair index doesn't block a re-insert
-  // of the same pair by the next test. (afterAll handles the final teardown.)
-  beforeEach(async () => {
-    await AppDataSource.query(
-      `DELETE FROM document_relations WHERE document_id IN ($1, $2, $3) OR related_document_id IN ($1, $2, $3)`,
-      [docA, docB, docC],
-    )
-  })
-
-  afterAll(async () => {
-    if (createdRelIds.length) {
-      await AppDataSource.query(
-        `DELETE FROM audit_log WHERE entity_type = 'document_relation' AND entity_id = ANY($1::uuid[])`,
-        [createdRelIds],
-      )
-    }
-    await AppDataSource.query(
-      `DELETE FROM document_relations WHERE document_id IN ($1, $2, $3) OR related_document_id IN ($1, $2, $3)`,
-      [docA, docB, docC],
-    )
-    await AppDataSource.query(
-      `DELETE FROM documents WHERE id IN ($1, $2, $3)`,
-      [docA, docB, docC],
-    )
-    await AppDataSource.destroy()
-  })
-
-  it('confirming a second confirmed edge for the same translation returns a conflict', async () => {
-    // A->B suggested; A->C already confirmed. Confirming A->B would give A two
-    // confirmed translation_of edges.
-    const [ab] = await AppDataSource.query(
-      `INSERT INTO document_relations (document_id, related_document_id, source, status, signals)
-       VALUES ($1, $2, 'system', 'suggested', '{}') RETURNING id`,
-      [docA, docB],
-    )
-    createdRelIds.push(ab.id)
-    await AppDataSource.query(
-      `INSERT INTO document_relations (document_id, related_document_id, source, status, signals)
-       VALUES ($1, $2, 'human', 'confirmed', '{}') RETURNING id`,
-      [docA, docC],
-    )
-    createdRelIds.push(
-      (
-        await AppDataSource.query(
-          `SELECT id FROM document_relations WHERE document_id = $1 AND related_document_id = $2`,
-          [docA, docC],
-        )
-      )[0].id,
-    )
-
-    const res = await reviewRelation(ab.id, 'confirm', 'tester')
-    expect(res).toEqual({ conflict: true, reason: 'already_confirmed' })
-  })
-
-  it('flipping a confirmed edge onto a doc that already has one returns a conflict', async () => {
-    // Confirmed A->B (A translation of B) AND confirmed B->C (B translation of C).
-    // Flipping A->B -> B->A makes B a translation of both A and C -> two confirmed
-    // edges on document_id=B.
-    const [ab] = await AppDataSource.query(
-      `INSERT INTO document_relations (document_id, related_document_id, source, status, signals)
-       VALUES ($1, $2, 'human', 'confirmed', '{}') RETURNING id`,
-      [docA, docB],
-    )
-    createdRelIds.push(ab.id)
-    const [bc] = await AppDataSource.query(
-      `INSERT INTO document_relations (document_id, related_document_id, source, status, signals)
-       VALUES ($1, $2, 'human', 'confirmed', '{}') RETURNING id`,
-      [docB, docC],
-    )
-    createdRelIds.push(bc.id)
-
-    const res = await reviewRelation(ab.id, 'flip', 'tester')
-    expect(res).toEqual({ conflict: true, reason: 'already_confirmed' })
-  })
-
-  it('createManual for an existing pair returns a pair_exists conflict', async () => {
-    // A->B suggested already; manual-create A->B confirmed hits the undirected
-    // pair unique index.
-    const [ab] = await AppDataSource.query(
-      `INSERT INTO document_relations (document_id, related_document_id, source, status, signals)
-       VALUES ($1, $2, 'system', 'suggested', '{}') RETURNING id`,
-      [docA, docB],
-    )
-    createdRelIds.push(ab.id)
-
-    const res = await createManualRelation(docA, docB, 'tester')
-    expect(res).toEqual({ conflict: true, reason: 'pair_exists' })
-  })
-
-  it('createManual for a translation that already has a confirmed edge returns already_confirmed', async () => {
-    // A->C confirmed; manual-create A->B confirmed -> A would have two confirmed
-    // edges. (A,B) is a fresh pair, so the confirmed constraint fires, not the pair.
-    const [ac] = await AppDataSource.query(
-      `INSERT INTO document_relations (document_id, related_document_id, source, status, signals)
-       VALUES ($1, $2, 'human', 'confirmed', '{}') RETURNING id`,
-      [docA, docC],
-    )
-    createdRelIds.push(ac.id)
-
-    const res = await createManualRelation(docA, docB, 'tester')
-    expect(res).toEqual({ conflict: true, reason: 'already_confirmed' })
-  })
-
-  it('createManual revives a rejected pair in the requested orientation (unlink dead end)', async () => {
-    // 2026-12-07: an admin unlinked a wrong-orientation manual pair; unlink is a
-    // soft delete (status=rejected) that no queue view shows, and the undirected
-    // pair index blocks re-creating the pair. A manual re-add must revive the
-    // rejected row in the orientation the admin now chooses.
-    const [ab] = await AppDataSource.query(
-      `INSERT INTO document_relations (document_id, related_document_id, source, status, signals)
-       VALUES ($1, $2, 'human', 'rejected', '{}') RETURNING id`,
-      [docA, docB],
-    )
-    createdRelIds.push(ab.id)
-
-    // Re-add with the orientation flipped — the correction she was trying to make.
-    const rel = await createManualRelation(docB, docA, 'tester')
-    if ('conflict' in rel) throw new Error('expected revive, got ' + rel.reason)
-    expect(rel.id).toBe(ab.id) // revived the same row, not a new one
-    expect(rel.documentId).toBe(docB)
-    expect(rel.relatedDocumentId).toBe(docA)
-    expect(rel.status).toBe('confirmed')
-    expect(rel.source).toBe('human')
-    expect(rel.reviewedBy).toBe('tester')
-  })
-
-  it('reviving a rejected pair onto a translation with another confirmed edge returns already_confirmed', async () => {
-    // Rejected A->B exists; B already has a confirmed original (C). Reviving
-    // the pair with B as the translation would give B two confirmed originals.
-    await AppDataSource.query(
-      `INSERT INTO document_relations (document_id, related_document_id, source, status, signals)
-       VALUES ($1, $2, 'human', 'rejected', '{}')`,
-      [docA, docB],
-    )
-    const [bc] = await AppDataSource.query(
-      `INSERT INTO document_relations (document_id, related_document_id, source, status, signals)
-       VALUES ($1, $2, 'human', 'confirmed', '{}') RETURNING id`,
-      [docB, docC],
-    )
-    createdRelIds.push(bc.id)
-
-    const res = await createManualRelation(docB, docA, 'tester')
-    expect(res).toEqual({ conflict: true, reason: 'already_confirmed' })
-  })
-})
-
 // Per-test fixture convention (plan, Tasks 1-4): fresh documents per test with
 // randomUUID external ids, independently seeded relations, every relation id
 // tracked, and scoped cleanup — audit rows first, then relations, then documents.
@@ -336,6 +157,17 @@ async function cleanupTracked() {
   )
   trackedDocIds.length = 0
   trackedRelIds.length = 0
+}
+
+/** Narrow a ReviewResult/ManualResult to its relation row or throw. */
+function expectRow(result: unknown): RelationRow {
+  if (!result || typeof result !== 'object' || !('id' in result)) {
+    throw new Error('expected a relation row, got ' + JSON.stringify(result))
+  }
+  if ('conflict' in result) {
+    throw new Error('unexpected conflict ' + JSON.stringify(result))
+  }
+  return result as RelationRow
 }
 
 d('documentRelations listing (document filter)', () => {
@@ -511,16 +343,6 @@ d('documentRelations review transitions (atomic audit)', () => {
     return action === 'unlink'
       ? unlinkRelation(id, reviewer)
       : reviewRelation(id, action as 'confirm' | 'reject' | 'flip', reviewer)
-  }
-
-  function expectRow(result: unknown): RelationRow {
-    if (!result || typeof result !== 'object' || !('id' in result)) {
-      throw new Error('expected a relation row, got ' + JSON.stringify(result))
-    }
-    if ('conflict' in result) {
-      throw new Error('unexpected conflict ' + JSON.stringify(result))
-    }
-    return result as RelationRow
   }
 
   it.each<[string, Action, string, boolean]>([
@@ -752,6 +574,309 @@ d('documentRelations review transitions (atomic audit)', () => {
       expect(row.reviewed_by).toBe(successes[0].reviewedBy)
     } finally {
       spy.mockRestore()
+      await runner.rollbackTransaction().catch(() => {})
+      await runner.release().catch(() => {})
+    }
+  })
+})
+
+d('documentRelations manual pairs (atomic create and revival)', () => {
+  let A: string
+  let B: string
+  let C: string
+
+  beforeAll(async () => {
+    if (!AppDataSource.isInitialized) await AppDataSource.initialize()
+  })
+
+  beforeEach(async () => {
+    trackedDocIds.length = 0
+    trackedRelIds.length = 0
+    ;[A, B, C] = [
+      await createDoc('Title A', null, 'en'),
+      await createDoc('Title B', null, 'es'),
+      await createDoc('Title C', null, 'fr'),
+    ].map((doc) => doc.id)
+  })
+
+  afterEach(cleanupTracked)
+
+  afterAll(async () => {
+    await AppDataSource.destroy()
+  })
+
+  /** Relations touching the fixture docs in both endpoint positions. */
+  async function fixturePairs(): Promise<Array<{ id: string }>> {
+    return AppDataSource.query(
+      `SELECT id FROM document_relations
+        WHERE document_id IN ($1, $2, $3) AND related_document_id IN ($1, $2, $3)`,
+      [A, B, C],
+    )
+  }
+
+  /** Audit rows whose before/after payload references a fixture doc id. */
+  async function fixtureAuditCount(): Promise<number> {
+    const rows = await AppDataSource.query(
+      `SELECT count(*)::int AS n FROM audit_log
+        WHERE entity_type = 'document_relation'
+          AND (before::text LIKE '%' || $1 || '%' OR after::text LIKE '%' || $1 || '%'
+            OR before::text LIKE '%' || $2 || '%' OR after::text LIKE '%' || $2 || '%'
+            OR before::text LIKE '%' || $3 || '%' OR after::text LIKE '%' || $3 || '%')`,
+      [A, B, C],
+    )
+    return rows[0].n
+  }
+
+  /** Spy that fails the audit insert with a bounded two-arrival barrier. */
+  function barrierSpy(kind: 'insert' | 'lock') {
+    const originalQuery = EntityManager.prototype.query
+    let arrivals = 0
+    let releaseBarrier!: () => void
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve
+    })
+    const marker =
+      kind === 'insert' ? 'INSERT INTO DOCUMENT_RELATIONS' : 'FOR UPDATE'
+    const spy = jest
+      .spyOn(EntityManager.prototype, 'query')
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      .mockImplementation(async function (this: any, sql: any, params?: any) {
+        if (
+          typeof sql === 'string' &&
+          sql.toUpperCase().replace(/\s+/g, ' ').includes(marker)
+        ) {
+          arrivals += 1
+          if (arrivals >= 2) releaseBarrier()
+          else
+            await Promise.race([
+              barrier,
+              new Promise((_, reject) =>
+                setTimeout(() => reject(new Error('barrier timeout')), 5000),
+              ),
+            ])
+        }
+        return originalQuery.call(this, sql, params)
+      })
+    return { spy, barrier }
+  }
+
+  /** Spy that forwards every manager query except the audit insert, which
+   * fails — the Task 2 rollback-injection mechanic for single mutations. */
+  function failingAuditSpy() {
+    const originalQuery = EntityManager.prototype.query
+    return (
+      jest
+        .spyOn(EntityManager.prototype, 'query')
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        .mockImplementation(async function (this: any, sql: any, params?: any) {
+          if (
+            typeof sql === 'string' &&
+            sql.includes('INSERT INTO audit_log')
+          ) {
+            throw new Error('audit unavailable')
+          }
+          return originalQuery.call(this, sql, params)
+        })
+    )
+  }
+
+  it('manual create audits the full resulting snapshot', async () => {
+    const result = expectRow(
+      await createManualRelation(A, B, 'manual-reviewer'),
+    )
+    expect(result).toMatchObject({
+      documentId: A,
+      relatedDocumentId: B,
+      status: 'confirmed',
+      source: 'human',
+      reviewedBy: 'manual-reviewer',
+    })
+    expect(result.reviewedAt).toEqual(expect.any(String))
+    expect(await audits(result.id)).toEqual([
+      expect.objectContaining({
+        entity_id: result.id,
+        action: 'relation_review',
+        source: 'human',
+        before: { reviewer: 'manual-reviewer' },
+        after: await raw(result.id),
+      }),
+    ])
+  })
+
+  it.each<[string, boolean]>([
+    ['same orientation', false],
+    ['reversed orientation', true],
+  ])(
+    'manual revival preserves identity evidence and requested direction (%s)',
+    async (_label, reversed) => {
+      const id = await seedRelation(A, B, 'rejected', 'system')
+      const before = await raw(id)
+      const [translation, original] = reversed ? [B, A] : [A, B]
+      const result = expectRow(
+        await createManualRelation(translation, original, 'manual-reviewer'),
+      )
+      expect(result).toMatchObject({
+        id,
+        documentId: translation,
+        relatedDocumentId: original,
+        status: 'confirmed',
+        source: 'human',
+        confidence: 0.98,
+        signals: { title_similarity: 0.98 },
+        reviewedBy: 'manual-reviewer',
+      })
+      expect(result.createdAt).toBe(before.created_at)
+      expect(await audits(id)).toEqual([
+        expect.objectContaining({
+          entity_id: id,
+          action: 'relation_review',
+          source: 'human',
+          before: { ...before, reviewer: 'manual-reviewer' },
+          after: await raw(id),
+        }),
+      ])
+    },
+  )
+
+  it('manual create and revival roll back on audit failure', async () => {
+    // Creation: the insert must not survive its failed audit.
+    const creation = failingAuditSpy()
+    try {
+      await expect(
+        createManualRelation(A, B, 'manual-reviewer'),
+      ).rejects.toThrow('audit unavailable')
+    } finally {
+      creation.mockRestore()
+    }
+    expect(await fixturePairs()).toEqual([])
+    expect(await fixtureAuditCount()).toBe(0)
+
+    // Revival: the exact before snapshot and no audits.
+    const id = await seedRelation(A, B, 'rejected', 'system')
+    const before = await raw(id)
+    const revival = failingAuditSpy()
+    try {
+      await expect(
+        createManualRelation(B, A, 'manual-reviewer'),
+      ).rejects.toThrow('audit unavailable')
+    } finally {
+      revival.mockRestore()
+    }
+    expect(await raw(id)).toEqual(before)
+    expect(await audits(id)).toEqual([])
+  })
+
+  it.each<[string, 'suggested' | 'confirmed' | 'rejected', boolean, string]>([
+    ['suggested duplicate', 'suggested', false, 'pair_exists'],
+    ['confirmed duplicate', 'confirmed', false, 'pair_exists'],
+    ['reverse duplicate', 'suggested', true, 'pair_exists'],
+  ])(
+    'manual conflicts change nothing (%s)',
+    async (_label, seedStatus, reversed, reason) => {
+      const ab = await seedRelation(A, B, seedStatus)
+      const before = await raw(ab)
+      const [translation, original] = reversed ? [B, A] : [A, B]
+      const result = await createManualRelation(
+        translation,
+        original,
+        'manual-reviewer',
+      )
+      expect(result).toEqual({ conflict: true, reason })
+      expect(await raw(ab)).toEqual(before)
+      expect(await audits(ab)).toEqual([])
+      expect(await fixturePairs()).toHaveLength(1)
+    },
+  )
+
+  it('manual conflicts change nothing (fresh pair with confirmed index)', async () => {
+    await seedRelation(A, C, 'confirmed', 'human')
+    const result = await createManualRelation(A, B, 'manual-reviewer')
+    expect(result).toEqual({ conflict: true, reason: 'already_confirmed' })
+    expect(await fixturePairs()).toHaveLength(1)
+    expect(await fixtureAuditCount()).toBe(0)
+  })
+
+  it('manual conflicts change nothing (revival against confirmed index)', async () => {
+    const ab = await seedRelation(A, B, 'rejected')
+    await seedRelation(B, C, 'confirmed', 'human')
+    const before = await raw(ab)
+    const result = await createManualRelation(B, A, 'manual-reviewer')
+    expect(result).toEqual({ conflict: true, reason: 'already_confirmed' })
+    expect(await raw(ab)).toEqual(before)
+    expect(await audits(ab)).toEqual([])
+    expect(await fixturePairs()).toHaveLength(2)
+  })
+
+  it('concurrent reverse manual creates leave one row and one audit', async () => {
+    const creation = barrierSpy('insert')
+    try {
+      const pending = Promise.all([
+        createManualRelation(A, B, 'reviewer-a'),
+        createManualRelation(B, A, 'reviewer-b'),
+      ])
+      await Promise.race([
+        creation.barrier,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('barrier timeout')), 5000),
+        ),
+      ])
+      const results = await pending
+      const successes = results.filter(
+        (r): r is RelationRow => !!r && !('conflict' in r),
+      )
+      const conflicts = results.filter((r) => !!r && 'conflict' in r)
+      expect(successes).toHaveLength(1)
+      expect(conflicts).toEqual([{ conflict: true, reason: 'pair_exists' }])
+      const rows = await fixturePairs()
+      expect(rows).toHaveLength(1)
+      const rowId = rows[0].id
+      expect(successes[0].id).toBe(rowId)
+      const auditRows = await audits(rowId)
+      expect(auditRows).toHaveLength(1)
+      expect(auditRows[0].after).toEqual(await raw(rowId))
+    } finally {
+      creation.spy.mockRestore()
+    }
+  })
+
+  it('concurrent manual revivals do not overwrite the winner', async () => {
+    const id = await seedRelation(A, B, 'rejected', 'system')
+    const runner = AppDataSource.createQueryRunner()
+    await runner.connect()
+    await runner.startTransaction()
+    await runner.query(
+      `SELECT id FROM document_relations WHERE id = $1 FOR UPDATE`,
+      [id],
+    )
+    const revival = barrierSpy('lock')
+    try {
+      const pending = Promise.all([
+        createManualRelation(A, B, 'reviewer-a'),
+        createManualRelation(B, A, 'reviewer-b'),
+      ])
+      await Promise.race([
+        revival.barrier,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('barrier timeout')), 5000),
+        ),
+      ])
+      await runner.commitTransaction()
+      const results = await pending
+      const successes = results.filter(
+        (r): r is RelationRow => !!r && !('conflict' in r),
+      )
+      const conflicts = results.filter((r) => !!r && 'conflict' in r)
+      expect(successes).toHaveLength(1)
+      expect(conflicts).toEqual([{ conflict: true, reason: 'pair_exists' }])
+      expect(successes[0].id).toBe(id)
+      const auditRows = await audits(id)
+      expect(auditRows).toHaveLength(1)
+      expect(auditRows[0].after.document_id).toBe(successes[0].documentId)
+      expect(auditRows[0].after.related_document_id).toBe(
+        successes[0].relatedDocumentId,
+      )
+    } finally {
+      revival.spy.mockRestore()
       await runner.rollbackTransaction().catch(() => {})
       await runner.release().catch(() => {})
     }

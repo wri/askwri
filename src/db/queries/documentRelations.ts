@@ -277,69 +277,79 @@ export async function unlinkRelation(
   return applyTransition(id, 'unlink', reviewer)
 }
 
+/** Lock the unordered pair (if a row exists) and revive it only when it is
+ * currently rejected, in the direction the admin requested. Returns null when
+ * the pair has no row yet. Runs inside the caller's transaction. */
+async function lookupPairOrRevive(
+  manager: EntityManager,
+  translationDocId: string,
+  originalDocId: string,
+  reviewer: string,
+): Promise<RelationRow | RelationConflict | null> {
+  const rows = await manager.query(
+    `${SNAPSHOT_SELECT}
+      WHERE relation_type = 'translation_of'
+        AND LEAST(document_id::text, related_document_id::text) = LEAST($1::text, $2::text)
+        AND GREATEST(document_id::text, related_document_id::text) = GREATEST($1::text, $2::text)
+      FOR UPDATE`,
+    [translationDocId, originalDocId],
+  )
+  if (!rows[0]) return null
+  const existing = toSnapshot(rows[0])
+  if (existing.status !== 'rejected') {
+    return { conflict: true, reason: 'pair_exists' }
+  }
+  await manager.query(
+    `UPDATE document_relations
+        SET document_id = $2, related_document_id = $3, source = 'human',
+            status = 'confirmed', reviewed_by = $4, reviewed_at = now()
+      WHERE id = $1`,
+    [existing.id, translationDocId, originalDocId, reviewer],
+  )
+  const after = await getRaw(manager, existing.id, false)
+  if (!after) return null
+  await audit(manager, existing.id, reviewer, existing, after)
+  return await getRelation(manager, existing.id)
+}
+
 export async function createManualRelation(
   translationDocId: string,
   originalDocId: string,
   reviewer: string,
 ): Promise<ManualResult> {
-  let id: string
-  let before: RelationSnapshot | Record<string, never> = {}
   try {
-    const r = await AppDataSource.query(
-      `INSERT INTO document_relations
-         (document_id, related_document_id, source, status, reviewed_by, reviewed_at)
-       VALUES ($1, $2, 'human', 'confirmed', $3, now())
-       RETURNING id`,
-      [translationDocId, originalDocId, reviewer],
+    const existing = await AppDataSource.transaction((manager) =>
+      lookupPairOrRevive(manager, translationDocId, originalDocId, reviewer),
     )
-    id = r[0].id
+    if (existing) return existing
+    return await AppDataSource.transaction(async (manager) => {
+      const inserted = await manager.query(
+        `INSERT INTO document_relations
+           (document_id, related_document_id, source, status, reviewed_by, reviewed_at)
+         VALUES ($1, $2, 'human', 'confirmed', $3, now())
+         RETURNING id`,
+        [translationDocId, originalDocId, reviewer],
+      )
+      const newId = inserted[0].id
+      const after = await getRaw(manager, newId, false)
+      if (!after) throw new Error('inserted relation row vanished')
+      await audit(manager, newId, reviewer, {}, after)
+      const created = await getRelation(manager, newId)
+      if (!created) throw new Error('inserted relation row vanished')
+      return created
+    })
   } catch (err) {
     const reason = classifyConflict(err)
-    if (reason !== 'pair_exists') {
-      if (reason) return { conflict: true, reason }
-      throw err
-    }
-    // The pair already has a row. A rejected row (an unlink is a soft delete)
-    // is invisible in every queue view, so re-adding the pair must revive it
-    // in the orientation the admin now chooses — not dead-end them with a 409.
-    // Suggested rows stay a conflict: the queue can actually review those.
-    const rows = await AppDataSource.query(
-      `${SNAPSHOT_SELECT}
-        WHERE relation_type = 'translation_of'
-          AND LEAST(document_id::text, related_document_id::text) = LEAST($1::text, $2::text)
-          AND GREATEST(document_id::text, related_document_id::text) = GREATEST($1::text, $2::text)`,
-      [translationDocId, originalDocId],
-    )
-    const existing = rows[0] ? toSnapshot(rows[0]) : null
-    if (!existing || existing.status !== 'rejected')
-      return { conflict: true, reason: 'pair_exists' }
-    try {
-      const result = await AppDataSource.query(
-        `UPDATE document_relations
-            SET document_id = $2, related_document_id = $3, source = 'human',
-                status = 'confirmed', reviewed_by = $4, reviewed_at = now()
-          WHERE id = $1 AND status = 'rejected'
-          RETURNING id`,
-        [existing.id, translationDocId, originalDocId, reviewer],
+    if (reason === 'pair_exists') {
+      // The missing-pair lookup cannot lock an absent row, so a concurrent
+      // create can win the pair index between lookup and insert. The failed
+      // transaction has rolled back; re-lock and re-check in a fresh one.
+      const revived = await AppDataSource.transaction((manager) =>
+        lookupPairOrRevive(manager, translationDocId, originalDocId, reviewer),
       )
-      // TypeORM returns [rows, rowCount] for UPDATE RETURNING, flat rows for INSERT.
-      const updatedRows = Array.isArray(result[0]) ? result[0] : result
-      if (!updatedRows.length) return { conflict: true, reason: 'pair_exists' }
-      id = existing.id
-      before = existing
-    } catch (err2) {
-      const reason2 = classifyConflict(err2)
-      if (reason2) return { conflict: true, reason: reason2 }
-      throw err2
+      return revived ?? { conflict: true, reason: 'pair_exists' }
     }
+    if (reason) return { conflict: true, reason }
+    throw err
   }
-  const after = toSnapshot(
-    (await AppDataSource.query(`${SNAPSHOT_SELECT} WHERE id = $1`, [id]))[0],
-  )
-  await AppDataSource.transaction(async (m) =>
-    audit(m, id, reviewer, before, after),
-  )
-  const result = await getRelation(AppDataSource.manager, id)
-  if (!result) throw new Error('relation row vanished after audit')
-  return result
 }
