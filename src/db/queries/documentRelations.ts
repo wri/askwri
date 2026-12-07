@@ -184,7 +184,8 @@ export async function createManualRelation(
   originalDocId: string,
   reviewer: string,
 ): Promise<ManualResult> {
-  let row: { id: string }
+  let id: string
+  let before: object = {}
   try {
     const r = await AppDataSource.query(
       `INSERT INTO document_relations
@@ -193,22 +194,52 @@ export async function createManualRelation(
        RETURNING id`,
       [translationDocId, originalDocId, reviewer],
     )
-    row = r[0]
+    id = r[0].id
   } catch (err) {
     const reason = classifyConflict(err)
-    if (reason) return { conflict: true, reason }
-    throw err
+    if (reason !== 'pair_exists') {
+      if (reason) return { conflict: true, reason }
+      throw err
+    }
+    // The pair already has a row. A rejected row (an unlink is a soft delete)
+    // is invisible in every queue view, so re-adding the pair must revive it
+    // in the orientation the admin now chooses — not dead-end them with a 409.
+    // Suggested rows stay a conflict: the queue can actually review those.
+    const rows = await AppDataSource.query(
+      `SELECT id, document_id, related_document_id, status FROM document_relations
+        WHERE relation_type = 'translation_of'
+          AND LEAST(document_id::text, related_document_id::text) = LEAST($1::text, $2::text)
+          AND GREATEST(document_id::text, related_document_id::text) = GREATEST($1::text, $2::text)`,
+      [translationDocId, originalDocId],
+    )
+    const existing = rows[0]
+    if (!existing || existing.status !== 'rejected')
+      return { conflict: true, reason: 'pair_exists' }
+    try {
+      const result = await AppDataSource.query(
+        `UPDATE document_relations
+            SET document_id = $2, related_document_id = $3, source = 'human',
+                status = 'confirmed', reviewed_by = $4, reviewed_at = now()
+          WHERE id = $1 AND status = 'rejected'
+          RETURNING id`,
+        [existing.id, translationDocId, originalDocId, reviewer],
+      )
+      // TypeORM returns [rows, rowCount] for UPDATE RETURNING, flat rows for INSERT.
+      const updatedRows = Array.isArray(result[0]) ? result[0] : result
+      if (!updatedRows.length) return { conflict: true, reason: 'pair_exists' }
+      id = existing.id
+      before = existing
+    } catch (err2) {
+      const reason2 = classifyConflict(err2)
+      if (reason2) return { conflict: true, reason: reason2 }
+      throw err2
+    }
   }
-  await audit(
-    row.id,
-    reviewer,
-    {},
-    {
-      status: 'confirmed',
-      document_id: translationDocId,
-      related_document_id: originalDocId,
-    },
-  )
-  const rows = await AppDataSource.query(`${SELECT} WHERE r.id = $1`, [row.id])
+  await audit(id, reviewer, before, {
+    status: 'confirmed',
+    document_id: translationDocId,
+    related_document_id: originalDocId,
+  })
+  const rows = await AppDataSource.query(`${SELECT} WHERE r.id = $1`, [id])
   return toRow(rows[0])
 }
