@@ -77,9 +77,9 @@ function toRow(r: any): RelationRow {
     source: r.source,
     confidence: r.confidence ?? null,
     signals: r.signals ?? {},
-    createdAt: r.createdAt,
+    createdAt: r.createdAt ? new Date(r.createdAt).toISOString() : r.createdAt,
     reviewedBy: r.reviewedBy,
-    reviewedAt: r.reviewedAt,
+    reviewedAt: r.reviewedAt ? new Date(r.reviewedAt).toISOString() : null,
     translation: {
       externalId: r.tExternalId,
       title: r.tTitle,
@@ -110,11 +110,26 @@ async function audit(
   )
 }
 
-export async function listRelations(status?: string): Promise<RelationRow[]> {
-  const where = status ? ` WHERE r.status = $1` : ''
+export async function listRelations(
+  status?: string,
+  docId?: string,
+): Promise<RelationRow[]> {
+  const preds: string[] = []
+  const params: unknown[] = []
+  if (status) {
+    params.push(status)
+    preds.push(`r.status = $${params.length}`)
+  }
+  if (docId) {
+    params.push(docId)
+    preds.push(
+      `(r.document_id = $${params.length} OR r.related_document_id = $${params.length})`,
+    )
+  }
+  const where = preds.length ? ` WHERE ${preds.join(' AND ')}` : ''
   const rows = await AppDataSource.query(
-    `${SELECT}${where} ORDER BY r.created_at DESC`,
-    status ? [status] : [],
+    `${SELECT}${where} ORDER BY r.created_at DESC, r.id DESC`,
+    params,
   )
   return rows.map(toRow)
 }

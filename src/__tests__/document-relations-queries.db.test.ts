@@ -1,4 +1,5 @@
 /** @jest-environment node */
+import { randomUUID } from 'crypto'
 import { AppDataSource } from '@/db/data-source'
 import {
   listRelations,
@@ -269,5 +270,211 @@ d('documentRelations conflict cases (issue #325 review fix)', () => {
 
     const res = await createManualRelation(docB, docA, 'tester')
     expect(res).toEqual({ conflict: true, reason: 'already_confirmed' })
+  })
+})
+
+// Per-test fixture convention (plan, Tasks 1-4): fresh documents per test with
+// randomUUID external ids, independently seeded relations, every relation id
+// tracked, and scoped cleanup — audit rows first, then relations, then documents.
+const trackedDocIds: string[] = []
+const trackedRelIds: string[] = []
+
+async function createDoc(
+  title: string,
+  titleEn: string | null,
+  language: string | null,
+): Promise<{ id: string; externalId: string }> {
+  const externalId = `docrelq_${randomUUID()}`
+  const [row] = await AppDataSource.query(
+    `INSERT INTO documents (external_id, s3_key, title, title_en, language, status)
+     VALUES ($1, $2, $3, $4, $5, 'searchable') RETURNING id`,
+    [externalId, `documents/${externalId}.pdf`, title, titleEn, language],
+  )
+  trackedDocIds.push(row.id)
+  return { id: row.id, externalId }
+}
+
+async function seedRelation(
+  translationId: string,
+  originalId: string,
+  status: 'suggested' | 'confirmed' | 'rejected',
+  source: 'system' | 'human' = 'system',
+  createdAt?: string,
+): Promise<string> {
+  const [row] = await AppDataSource.query(
+    `INSERT INTO document_relations
+       (document_id, related_document_id, source, status, confidence, signals, created_at)
+     VALUES ($1, $2, $3, $4, 0.98, $5, COALESCE($6::timestamptz, now()))
+     RETURNING id`,
+    [
+      translationId,
+      originalId,
+      source,
+      status,
+      JSON.stringify({ title_similarity: 0.98 }),
+      createdAt ?? null,
+    ],
+  )
+  trackedRelIds.push(row.id)
+  return row.id
+}
+
+d('documentRelations listing (document filter)', () => {
+  let A: string
+  let B: string
+  let C: string
+  let D: string
+  let E: string
+  let F: string
+  let extA: string
+  let extB: string
+
+  beforeAll(async () => {
+    if (!AppDataSource.isInitialized) await AppDataSource.initialize()
+  })
+
+  beforeEach(async () => {
+    trackedRelIds.length = 0
+    ;[A, B, C, D, E, F] = [
+      await createDoc('Title A', 'Title A EN', 'en'),
+      await createDoc('Title B', null, null),
+      await createDoc('Title C', null, 'fr'),
+      await createDoc('Title D', null, 'de'),
+      await createDoc('Title E', null, 'es'),
+      await createDoc('Title F', null, 'pt'),
+    ].map((doc) => doc.id)
+    extA = (
+      await AppDataSource.query(
+        `SELECT external_id FROM documents WHERE id = $1`,
+        [A],
+      )
+    )[0].external_id
+    extB = (
+      await AppDataSource.query(
+        `SELECT external_id FROM documents WHERE id = $1`,
+        [B],
+      )
+    )[0].external_id
+  })
+
+  afterEach(async () => {
+    if (trackedRelIds.length) {
+      await AppDataSource.query(
+        `DELETE FROM audit_log WHERE entity_type = 'document_relation' AND entity_id = ANY($1::uuid[])`,
+        [trackedRelIds],
+      )
+      await AppDataSource.query(
+        `DELETE FROM document_relations WHERE id = ANY($1::uuid[])`,
+        [trackedRelIds],
+      )
+    }
+    await AppDataSource.query(
+      `DELETE FROM document_relations
+        WHERE document_id = ANY($1::uuid[]) OR related_document_id = ANY($1::uuid[])`,
+      [trackedDocIds],
+    )
+    await AppDataSource.query(
+      `DELETE FROM documents WHERE id = ANY($1::uuid[])`,
+      [trackedDocIds],
+    )
+    trackedDocIds.length = 0
+  })
+
+  afterAll(async () => {
+    await AppDataSource.destroy()
+  })
+
+  it('lists every status from either endpoint without leaks', async () => {
+    const ab = await seedRelation(
+      A,
+      B,
+      'suggested',
+      'system',
+      '2026-12-07T10:00:00Z',
+    )
+    const ca = await seedRelation(
+      C,
+      A,
+      'rejected',
+      'system',
+      '2026-12-07T10:00:00Z',
+    )
+    const ad = await seedRelation(
+      A,
+      D,
+      'confirmed',
+      'system',
+      '2026-12-07T10:00:00Z',
+    )
+    await seedRelation(E, F, 'suggested', 'system', '2026-12-07T10:00:00Z')
+
+    expect((await listRelations(undefined, A)).map((r) => r.id)).toEqual(
+      [ab, ca, ad].sort().reverse(),
+    )
+    expect((await listRelations('confirmed')).map((r) => r.id)).toContain(ad)
+    expect((await listRelations()).map((r) => r.id)).toEqual(
+      expect.arrayContaining([ab, ca, ad]),
+    )
+    const row = (await listRelations('suggested', A))[0]
+    expect(row.translation).toEqual({
+      externalId: extA,
+      title: 'Title A EN',
+      language: 'en',
+    })
+    expect(row.original).toEqual({
+      externalId: extB,
+      title: 'Title B',
+      language: null,
+    })
+    expect(row.createdAt).toBe('2026-12-07T10:00:00.000Z')
+  })
+
+  it('intersects status and returns an empty list', async () => {
+    const ab = await seedRelation(
+      A,
+      B,
+      'suggested',
+      'system',
+      '2026-12-07T10:00:00Z',
+    )
+    const ca = await seedRelation(
+      C,
+      A,
+      'rejected',
+      'system',
+      '2026-12-07T10:00:00Z',
+    )
+    await seedRelation(A, D, 'confirmed', 'system', '2026-12-07T10:00:00Z')
+    await seedRelation(E, F, 'suggested', 'system', '2026-12-07T10:00:00Z')
+
+    expect((await listRelations('suggested', A)).map((r) => r.id)).toEqual([ab])
+    expect((await listRelations('rejected', A)).map((r) => r.id)).toEqual([ca])
+    expect(
+      await listRelations(undefined, '00000000-0000-4000-8000-000000000000'),
+    ).toEqual([])
+  })
+
+  it('orders by creation before id', async () => {
+    const older = await seedRelation(
+      A,
+      B,
+      'suggested',
+      'system',
+      '2026-12-07T10:00:00Z',
+    )
+    const newer = await seedRelation(
+      C,
+      A,
+      'rejected',
+      'system',
+      '2026-12-07T10:00:01Z',
+    )
+    // Newest overall but not attached to A: must not leak into A's list.
+    await seedRelation(E, F, 'suggested', 'system', '2026-12-07T10:00:02Z')
+
+    expect((await listRelations(undefined, A)).map((r) => r.id)).toEqual([
+      newer,
+      older,
+    ])
   })
 })
