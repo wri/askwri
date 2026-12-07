@@ -1546,15 +1546,38 @@ describe('RelationsPanel workflows (issue #325 stage B)', () => {
     expect(within(bRow).getByRole('button', { name: 'Unlink' })).toBeEnabled()
     expect(screen.queryByText('Linked.')).not.toBeInTheDocument()
 
-    // Old POST rejection after navigation: no stale error.
-    const lookupGate2 = server.gate('/api/admin/documents?search=')
-    // (doc-b panel is current; submit there and abandon it via navigation back is
-    // not needed — reject the already-abandoned gate instead.)
-    await act(async () => {
-      lookupGate2.reject(new Error('old lookup failed'))
-      await lookupGate2.promise.catch(() => {})
+    // Old lookup REJECTION after navigation: no stale error, writes stay
+    // enabled. Submit a fresh lookup on doc-a whose gate stays pending across
+    // the navigation, then reject it.
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Link' })).toBeEnabled()
     })
+    rerender(
+      <ChakraProvider>
+        <RelationsPanel docId='doc-a' />
+      </ChakraProvider>,
+    )
+    await waitFor(() => region(server.rows[0].id))
+    const staleGate = server.gate('/api/admin/documents?search=')
+    fireEvent.change(input(), { target: { value: 'ext_o' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Link' }))
+    rerender(
+      <ChakraProvider>
+        <RelationsPanel docId='doc-b' />
+      </ChakraProvider>,
+    )
+    const bRow2 = await waitFor(() => region(server.rows[1].id))
+    await act(async () => {
+      staleGate.reject(new Error('old lookup failed'))
+      await staleGate.promise.catch(() => {})
+    })
+    await act(async () => {})
     expect(screen.queryByText('old lookup failed')).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('Could not load relations.'),
+    ).not.toBeInTheDocument()
+    expect(within(bRow2).getByRole('button', { name: 'Unlink' })).toBeEnabled()
+    expect(input()).toBeEnabled()
   })
 
   it.each(['PATCH', 'POST', 'lookup'])(
