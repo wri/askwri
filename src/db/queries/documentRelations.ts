@@ -216,13 +216,17 @@ export async function createManualRelation(
     if (!existing || existing.status !== 'rejected')
       return { conflict: true, reason: 'pair_exists' }
     try {
-      await AppDataSource.query(
+      const result = await AppDataSource.query(
         `UPDATE document_relations
             SET document_id = $2, related_document_id = $3, source = 'human',
                 status = 'confirmed', reviewed_by = $4, reviewed_at = now()
-          WHERE id = $1`,
+          WHERE id = $1 AND status = 'rejected'
+          RETURNING id`,
         [existing.id, translationDocId, originalDocId, reviewer],
       )
+      // TypeORM returns [rows, rowCount] for UPDATE RETURNING, flat rows for INSERT.
+      const updatedRows = Array.isArray(result[0]) ? result[0] : result
+      if (!updatedRows.length) return { conflict: true, reason: 'pair_exists' }
       id = existing.id
       before = existing
     } catch (err2) {
