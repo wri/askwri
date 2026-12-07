@@ -63,7 +63,7 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
           `/api/admin/relations?docId=${encodeURIComponent(docId)}`,
           { signal: controller.signal },
         )
-        loaded = body.relations
+        loaded = body.relations ?? []
       } else {
         const [suggested, confirmed] = await Promise.all([
           adminFetch<{ relations: RelationRow[] }>(
@@ -75,7 +75,10 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
             { signal: controller.signal },
           ),
         ])
-        loaded = [...suggested.relations, ...confirmed.relations]
+        loaded = [
+          ...(suggested.relations ?? []),
+          ...(confirmed.relations ?? []),
+        ]
       }
       // A late response for an abandoned generation or a previous document
       // must never overwrite the current panel.
