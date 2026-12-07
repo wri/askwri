@@ -1556,4 +1556,226 @@ describe('RelationsPanel workflows (issue #325 stage B)', () => {
     })
     expect(screen.queryByText('old lookup failed')).not.toBeInTheDocument()
   })
+
+  it.each(['PATCH', 'POST', 'lookup'])(
+    'navigation isolates pending %s work and its busy gate',
+    async (kind) => {
+      const server = createServer([
+        [docT, docO, 'suggested'],
+        [docT2, docO2, 'suggested'],
+      ])
+      const { rerender } = renderPanel({ docId: docT.id })
+      await waitFor(() => region(server.rows[0].id))
+      fireEvent.click(
+        screen.getByLabelText(
+          'This document is the original; counterpart is the translation',
+        ),
+      )
+      const old = server.gate(
+        kind === 'PATCH'
+          ? server.rows[0].id
+          : kind === 'POST'
+            ? '/api/admin/relations'
+            : '/api/admin/documents?search=',
+      )
+      if (kind === 'PATCH') {
+        fireEvent.click(
+          within(region(server.rows[0].id)).getByRole('button', {
+            name: 'Confirm pair',
+          }),
+        )
+      } else {
+        fireEvent.change(input(), { target: { value: docO.externalId } })
+        fireEvent.click(screen.getByRole('button', { name: 'Link' }))
+      }
+      await waitFor(() =>
+        expect(
+          server.calls.some((c) =>
+            kind === 'lookup'
+              ? c.url.includes('/api/admin/documents?search=')
+              : c.init?.method === kind,
+          ),
+        ).toBe(true),
+      )
+      rerender(
+        <ChakraProvider>
+          <RelationsPanel docId={docT2.id} />
+        </ChakraProvider>,
+      )
+      await waitFor(() => region(server.rows[1].id))
+      // A hung request on the abandoned document must not block B.
+      expect(input()).toBeEnabled()
+      expect(
+        screen.getByLabelText(
+          'This document is the translation; counterpart is the original',
+        ),
+      ).toBeChecked()
+      fireEvent.change(input(), { target: { value: 'B form draft' } })
+      const current = server.gate(server.rows[1].id)
+      fireEvent.click(
+        within(region(server.rows[1].id)).getByRole('button', {
+          name: 'Confirm pair',
+        }),
+      )
+      expect(input()).toBeDisabled()
+      await act(async () => {
+        old.reject(new Error('abandoned request failed'))
+        await old.promise.catch(() => {})
+      })
+      // An old finally must not release B's in-flight gate or alter its form.
+      expect(input()).toBeDisabled()
+      expect(input()).toHaveValue('B form draft')
+      expect(
+        screen.queryByText('abandoned request failed'),
+      ).not.toBeInTheDocument()
+      await act(async () => {
+        current.reject(new Error('current request failed'))
+        await current.promise.catch(() => {})
+      })
+      expect(input()).toBeEnabled()
+    },
+  )
+
+  it.each(['PATCH', 'POST', 'lookup'])(
+    'ignores abandoned %s completion after navigating away and back',
+    async (kind) => {
+      const server = createServer([[docT, docO, 'suggested']])
+      const { rerender } = renderPanel({ docId: docT.id })
+      await waitFor(() => region(server.rows[0].id))
+      const old = server.gate(
+        kind === 'PATCH'
+          ? server.rows[0].id
+          : kind === 'POST'
+            ? '/api/admin/relations'
+            : '/api/admin/documents?search=',
+      )
+      if (kind === 'PATCH') {
+        fireEvent.click(
+          within(region(server.rows[0].id)).getByRole('button', {
+            name: 'Confirm pair',
+          }),
+        )
+      } else {
+        fireEvent.change(input(), { target: { value: docO.externalId } })
+        fireEvent.click(screen.getByRole('button', { name: 'Link' }))
+      }
+      if (kind === 'POST') {
+        await waitFor(() =>
+          expect(server.calls.some((c) => c.init?.method === 'POST')).toBe(
+            true,
+          ),
+        )
+      }
+      rerender(
+        <ChakraProvider>
+          <RelationsPanel docId={docT2.id} />
+        </ChakraProvider>,
+      )
+      await screen.findByText(
+        'No translation-pair relations for this document.',
+      )
+      rerender(
+        <ChakraProvider>
+          <RelationsPanel docId={docT.id} />
+        </ChakraProvider>,
+      )
+      await waitFor(() => region(server.rows[0].id))
+      fireEvent.change(input(), { target: { value: 'current visit draft' } })
+      const callsBefore = server.calls.length
+      await act(async () => {
+        old.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve(
+              kind !== 'lookup'
+                ? {
+                    ok: true,
+                    relation: server.rebuildRow({
+                      ...server.rows[0],
+                      status: 'confirmed',
+                    }),
+                  }
+                : {
+                    ok: true,
+                    items: [{ id: docO.id, externalId: docO.externalId }],
+                  },
+            ),
+        })
+        await old.promise
+      })
+      expect(server.calls).toHaveLength(callsBefore)
+      expect(
+        within(region(server.rows[0].id)).getByText('suggested'),
+      ).toBeInTheDocument()
+      expect(screen.queryByText('Pair confirmed.')).not.toBeInTheDocument()
+      expect(screen.queryByText('pair conflict')).not.toBeInTheDocument()
+      expect(screen.queryByText('Linked.')).not.toBeInTheDocument()
+      expect(input()).toHaveValue('current visit draft')
+    },
+  )
+
+  it('does not reload an unmounted panel after a mutation completes', async () => {
+    const server = createServer([[docT, docO, 'suggested']])
+    const { unmount } = renderPanel({ docId: docT.id })
+    await waitFor(() => region(server.rows[0].id))
+    const old = server.gate(server.rows[0].id)
+    fireEvent.click(
+      within(region(server.rows[0].id)).getByRole('button', {
+        name: 'Confirm pair',
+      }),
+    )
+    unmount()
+    const callsBefore = server.calls.length
+    await act(async () => {
+      old.resolve({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            ok: true,
+            relation: server.rebuildRow({
+              ...server.rows[0],
+              status: 'confirmed',
+            }),
+          }),
+      })
+      await old.promise
+    })
+    expect(server.calls).toHaveLength(callsBefore)
+  })
+
+  it('retains committed rows throughout a failed Retry and a later successful Retry', async () => {
+    const server = createServer([[docT, docO, 'confirmed']])
+    renderPanel({ docId: docT.id })
+    await waitFor(() => region(server.rows[0].id))
+    server.failNext('docId=doc-t', 500, 'refresh failed')
+    fireEvent.click(
+      within(region(server.rows[0].id)).getByRole('button', { name: 'Unlink' }),
+    )
+    await screen.findByText('Relations could not be refreshed.')
+    const retry = server.gate('docId=doc-t')
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(
+      within(region(server.rows[0].id)).getByText('rejected'),
+    ).toBeInTheDocument()
+    expect(screen.getByText('Unlinked.')).toBeInTheDocument()
+    expect(input()).toBeDisabled()
+    await act(async () => {
+      retry.reject(new Error('retry failed'))
+      await retry.promise.catch(() => {})
+    })
+    expect(
+      within(region(server.rows[0].id)).getByText('rejected'),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('Relations could not be refreshed.'),
+    ).toBeInTheDocument()
+    expect(input()).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(input()).toBeEnabled())
+    expect(server.calls.filter((c) => c.init?.method === 'PATCH')).toHaveLength(
+      1,
+    )
+  })
 })

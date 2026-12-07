@@ -43,7 +43,7 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
   )
 
   const loadGenRef = useRef(0)
-  const scopeRef = useRef<string | undefined>(undefined)
+  const scopeRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
   const busyRef = useRef(false)
 
@@ -52,16 +52,15 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
 
   const runLoad = useCallback(async (): Promise<LoadOutcome> => {
     const gen = ++loadGenRef.current
-    const scope = docId
-    scopeRef.current = scope
+    const scope = scopeRef.current
     abortRef.current?.abort()
     const controller = new AbortController()
     abortRef.current = controller
     try {
       let loaded: RelationRow[]
-      if (scope) {
+      if (docId) {
         const body = await adminFetch<{ relations: RelationRow[] }>(
-          `/api/admin/relations?docId=${encodeURIComponent(scope)}`,
+          `/api/admin/relations?docId=${encodeURIComponent(docId)}`,
           { signal: controller.signal },
         )
         loaded = body.relations
@@ -91,11 +90,12 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
     }
   }, [docId])
 
-  /** Initial load and Retry: loading/error phases replace the body. */
+  /** Initial load and its Retry: loading/error phases replace the body. */
   const initialLoad = useCallback(async () => {
+    const scope = scopeRef.current
     setPhase('loading')
     const out = await runLoad()
-    if (out.kind === 'stale') return
+    if (scopeRef.current !== scope || out.kind === 'stale') return
     if (out.kind === 'error') {
       setPhase('error')
       return
@@ -109,8 +109,9 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
    * the refresh succeeded so the caller can distinguish a committed mutation
    * from a refresh failure. */
   const refresh = useCallback(async (): Promise<boolean> => {
+    const scope = scopeRef.current
     const out = await runLoad()
-    if (out.kind !== 'ok') return false
+    if (scopeRef.current !== scope || out.kind !== 'ok') return false
     setRelations(out.rows)
     setPhase('ready')
     setRefreshFailed(false)
@@ -120,13 +121,20 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
   useEffect(() => {
     // Navigation resets everything: rows, notices, errors, and the manual
     // form belong to the previous document's scope.
+    const scope = ++scopeRef.current
+    busyRef.current = false
     // eslint-disable-next-line react-hooks/set-state-in-effect -- navigation reset
+    setBusy(false)
+    setRefreshFailed(false)
+    setLinkMode('translation')
     setRelations([])
     setNotice(null)
     setError(null)
     setLinkExt('')
     initialLoad()
     return () => {
+      // Invalidate work even if fetch ignores abort, and distinguish A → B → A.
+      scopeRef.current = scope + 1
       abortRef.current?.abort()
     }
   }, [initialLoad])
@@ -160,7 +168,7 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
   }
 
   const act = async (id: string, action: RelationAction) => {
-    const scope = docId
+    const scope = scopeRef.current
     // Synchronous gate: protects even before React can rerender.
     if (busyRef.current) return
     busyRef.current = true
@@ -194,13 +202,15 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
         setError(err instanceof Error ? err.message : String(err))
       }
     } finally {
-      busyRef.current = false
-      setBusy(false)
+      if (scopeRef.current === scope) {
+        busyRef.current = false
+        setBusy(false)
+      }
     }
   }
 
   const submitLink = async () => {
-    const scope = docId
+    const scope = scopeRef.current
     if (busyRef.current) return
     busyRef.current = true
     setBusy(true)
@@ -212,7 +222,7 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
         setError('Enter an external id.')
         return
       }
-      if (!scope) return
+      if (!docId) return
       const body = await adminFetch<{
         items: { id: string; externalId: string }[]
       }>(`/api/admin/documents?search=${encodeURIComponent(ext)}&limit=500`)
@@ -222,12 +232,12 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
         setError(`No document with external id "${ext}".`)
         return
       }
-      if (match.id === scope) {
+      if (match.id === docId) {
         setError('A document cannot be linked to itself.')
         return
       }
-      const translationDocId = linkMode === 'translation' ? scope : match.id
-      const originalDocId = linkMode === 'translation' ? match.id : scope
+      const translationDocId = linkMode === 'translation' ? docId : match.id
+      const originalDocId = linkMode === 'translation' ? match.id : docId
       const created = await adminFetch<{ relation: RelationRow }>(
         '/api/admin/relations',
         {
@@ -254,8 +264,27 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
         setError(err instanceof Error ? err.message : String(err))
       }
     } finally {
-      busyRef.current = false
-      setBusy(false)
+      if (scopeRef.current === scope) {
+        busyRef.current = false
+        setBusy(false)
+      }
+    }
+  }
+
+  // Retry a refresh without hiding the last committed state or success notice.
+  const retryRefresh = async () => {
+    if (busyRef.current) return
+    const scope = scopeRef.current
+    busyRef.current = true
+    setBusy(true)
+    try {
+      const ok = await refresh()
+      if (scopeRef.current === scope && !ok) setRefreshFailed(true)
+    } finally {
+      if (scopeRef.current === scope) {
+        busyRef.current = false
+        setBusy(false)
+      }
     }
   }
 
@@ -317,9 +346,8 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
             type='button'
             className='admin-btn'
             style={actionButton}
-            onClick={() => {
-              initialLoad()
-            }}
+            disabled={busy}
+            onClick={retryRefresh}
           >
             Retry
           </button>

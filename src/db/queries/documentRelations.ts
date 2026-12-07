@@ -344,10 +344,23 @@ export async function createManualRelation(
       // The missing-pair lookup cannot lock an absent row, so a concurrent
       // create can win the pair index between lookup and insert. The failed
       // transaction has rolled back; re-lock and re-check in a fresh one.
-      const revived = await AppDataSource.transaction((manager) =>
-        lookupPairOrRevive(manager, translationDocId, originalDocId, reviewer),
-      )
-      return revived ?? { conflict: true, reason: 'pair_exists' }
+      try {
+        const revived = await AppDataSource.transaction((manager) =>
+          lookupPairOrRevive(
+            manager,
+            translationDocId,
+            originalDocId,
+            reviewer,
+          ),
+        )
+        return revived ?? { conflict: true, reason: 'pair_exists' }
+      } catch (recoveryError) {
+        // Recovery can itself lose the confirmed-original index race. Classify
+        // only after this fresh transaction has also rolled back.
+        const recoveryReason = classifyConflict(recoveryError)
+        if (recoveryReason) return { conflict: true, reason: recoveryReason }
+        throw recoveryError
+      }
     }
     if (reason) return { conflict: true, reason }
     throw err

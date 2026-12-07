@@ -802,6 +802,53 @@ d('documentRelations manual pairs (atomic create and revival)', () => {
     expect(await fixturePairs()).toHaveLength(2)
   })
 
+  it('classifies a confirmed-original conflict during pair-race recovery', async () => {
+    const originalQuery = EntityManager.prototype.query
+    let racedPair: string | undefined
+    let before: Record<string, unknown> | undefined
+    const spy = jest
+      .spyOn(EntityManager.prototype, 'query')
+      .mockImplementation(async function (
+        this: EntityManager,
+        sql: any,
+        params?: any,
+      ) {
+        if (
+          typeof sql === 'string' &&
+          sql.includes('INSERT INTO document_relations') &&
+          !racedPair
+        ) {
+          // Another writer fills the previously absent pair before this INSERT.
+          racedPair = await seedRelation(A, B, 'rejected')
+          before = await raw(racedPair)
+          try {
+            return await originalQuery.call(this, sql, params)
+          } catch (error) {
+            // Fill the confirmed-original slot only after the pair violation,
+            // so this tests the recovery transaction's conflict specifically.
+            await seedRelation(A, C, 'confirmed', 'human')
+            throw error
+          }
+        }
+        return originalQuery.call(this, sql, params)
+      })
+    try {
+      await expect(
+        createManualRelation(A, B, 'manual-reviewer'),
+      ).resolves.toEqual({
+        conflict: true,
+        reason: 'already_confirmed',
+      })
+      expect(racedPair).toBeDefined()
+      expect(await raw(racedPair!)).toEqual(before)
+      expect(await audits(racedPair!)).toEqual([])
+      expect(await fixturePairs()).toHaveLength(2)
+      expect(await fixtureAuditCount()).toBe(0)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
   it('concurrent reverse manual creates leave one row and one audit', async () => {
     const creation = barrierSpy('insert')
     try {
