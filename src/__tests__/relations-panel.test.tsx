@@ -161,8 +161,13 @@ describe('RelationsPanel (jsdom)', () => {
     const fetchMock = setupFetchMock()
     renderPanel()
 
-    const flip = await screen.findByRole('button', { name: 'Flip direction' })
-    fireEvent.click(flip)
+    // Suggested AND confirmed rows both offer the direction switch: a confirmed
+    // pair could not be re-oriented before, only unlinked (2026-12-07 dead end).
+    const flips = await screen.findAllByRole('button', {
+      name: 'Flip direction',
+    })
+    expect(flips).toHaveLength(2)
+    fireEvent.click(flips[0]) // the suggested row's arrow
 
     await waitFor(() => {
       const patch = fetchMock.mock.calls.find(
