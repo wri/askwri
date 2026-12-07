@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Box, Heading, Text } from '@chakra-ui/react'
-import { adminFetch } from '../lib/api'
+import { adminFetch, AdminApiError } from '../lib/api'
 import { actionButton } from '../lib/buttonStyles'
 import { Flash } from './Flash'
 import { RelationPairRow } from './RelationPairRow'
@@ -11,6 +11,8 @@ import type { RelationRow } from '@/db/queries/documentRelations'
 
 const ORPHAN_NOTE =
   'Withdrawing this document also removes its linked translation from results (the pair is one work).'
+
+const REFRESH_FAILED_MESSAGE = 'Relations could not be refreshed.'
 
 /**
  * RelationsPanel — translation-pair review surface (issue #325).
@@ -22,16 +24,19 @@ const ORPHAN_NOTE =
  * - Without `docId` (review queue): the existing suggested + confirmed lists.
  *   Rejected history and the manual form stay out of the global queue.
  *
- * Loads are generation-guarded and aborted: a late response for a previous
- * document can never overwrite the current panel. Only confirmed edges
- * affect retrieval; the flag (`translation_pairs_enabled`) is OFF by default.
+ * All writes (row actions and manual links) serialize through one synchronous
+ * gate that spans the mutation AND its reload. Loads are generation-guarded
+ * and aborted: a late response for a previous document can never overwrite
+ * the current panel. A committed mutation whose reload failed keeps the
+ * returned state on screen and disables writes until Retry succeeds.
  */
 export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
   const [relations, setRelations] = useState<RelationRow[]>([])
   const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [refreshFailed, setRefreshFailed] = useState(false)
+  const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [busyId, setBusyId] = useState<string | null>(null)
   const [linkExt, setLinkExt] = useState('')
   const [linkMode, setLinkMode] = useState<'translation' | 'original'>(
     'translation',
@@ -40,17 +45,18 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
   const loadGenRef = useRef(0)
   const scopeRef = useRef<string | undefined>(undefined)
   const abortRef = useRef<AbortController | null>(null)
+  const busyRef = useRef(false)
 
-  const load = useCallback(async (): Promise<boolean> => {
+  type LoadOutcome =
+    { kind: 'ok'; rows: RelationRow[] } | { kind: 'stale' } | { kind: 'error' }
+
+  const runLoad = useCallback(async (): Promise<LoadOutcome> => {
     const gen = ++loadGenRef.current
     const scope = docId
     scopeRef.current = scope
     abortRef.current?.abort()
     const controller = new AbortController()
     abortRef.current = controller
-    setPhase('loading')
-    setNotice(null)
-    setError(null)
     try {
       let loaded: RelationRow[]
       if (scope) {
@@ -74,17 +80,42 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
       }
       // A late response for an abandoned generation or a previous document
       // must never overwrite the current panel.
-      if (gen !== loadGenRef.current || scopeRef.current !== scope) return false
-      setRelations(loaded)
-      setPhase('ready')
-      return true
+      if (gen !== loadGenRef.current || scopeRef.current !== scope)
+        return { kind: 'stale' }
+      return { kind: 'ok', rows: loaded }
     } catch (err: any) {
-      if (gen !== loadGenRef.current || scopeRef.current !== scope) return false
-      if (err?.name === 'AbortError') return false
-      setPhase('error')
-      return false
+      if (gen !== loadGenRef.current || scopeRef.current !== scope)
+        return { kind: 'stale' }
+      if (err?.name === 'AbortError') return { kind: 'stale' }
+      return { kind: 'error' }
     }
   }, [docId])
+
+  /** Initial load and Retry: loading/error phases replace the body. */
+  const initialLoad = useCallback(async () => {
+    setPhase('loading')
+    const out = await runLoad()
+    if (out.kind === 'stale') return
+    if (out.kind === 'error') {
+      setPhase('error')
+      return
+    }
+    setRelations(out.rows)
+    setPhase('ready')
+    setRefreshFailed(false)
+  }, [runLoad])
+
+  /** Post-mutation reload: keeps displayed rows and notices; reports whether
+   * the refresh succeeded so the caller can distinguish a committed mutation
+   * from a refresh failure. */
+  const refresh = useCallback(async (): Promise<boolean> => {
+    const out = await runLoad()
+    if (out.kind !== 'ok') return false
+    setRelations(out.rows)
+    setPhase('ready')
+    setRefreshFailed(false)
+    return true
+  }, [runLoad])
 
   useEffect(() => {
     // Navigation resets everything: rows, notices, errors, and the manual
@@ -94,52 +125,94 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
     setNotice(null)
     setError(null)
     setLinkExt('')
-    load()
+    initialLoad()
     return () => {
       abortRef.current?.abort()
     }
-  }, [load])
+  }, [initialLoad])
+
+  /** Insert or replace one row by id, preserving createdAt DESC, id DESC
+   * order. The global queue drops returned rejected rows. */
+  const upsertReturned = (row: RelationRow) => {
+    setRelations((prev) => {
+      if (!docId && row.status === 'rejected') {
+        return prev.filter((r) => r.id !== row.id)
+      }
+      const next =
+        prev.findIndex((r) => r.id === row.id) >= 0
+          ? prev.map((r) => (r.id === row.id ? row : r))
+          : [...prev, row]
+      return [...next].sort((a, b) => {
+        if (a.createdAt !== b.createdAt)
+          return a.createdAt < b.createdAt ? 1 : -1
+        return a.id < b.id ? 1 : -1
+      })
+    })
+  }
+
+  const successNotice = (action: RelationAction, priorStatus?: string) => {
+    if (action === 'confirm') {
+      return priorStatus === 'rejected' ? 'Pair restored.' : 'Pair confirmed.'
+    }
+    if (action === 'reject') return 'Marked not a pair.'
+    if (action === 'flip') return 'Direction flipped.'
+    return 'Unlinked.'
+  }
 
   const act = async (id: string, action: RelationAction) => {
     const scope = docId
-    setBusyId(id)
+    // Synchronous gate: protects even before React can rerender.
+    if (busyRef.current) return
+    busyRef.current = true
+    setBusy(true)
     setNotice(null)
     setError(null)
     try {
-      await adminFetch(`/api/admin/relations/${id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ action }),
-      })
-      if (scopeRef.current !== scope) return
-      setNotice(
-        action === 'confirm'
-          ? 'Pair confirmed.'
-          : action === 'reject'
-            ? 'Marked not a pair.'
-            : action === 'flip'
-              ? 'Direction flipped.'
-              : 'Unlinked.',
+      const body = await adminFetch<{ relation: RelationRow }>(
+        `/api/admin/relations/${id}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ action }),
+        },
       )
-      await load()
-    } catch (err: any) {
       if (scopeRef.current !== scope) return
-      setError(err.message)
+      const prior = relations.find((r) => r.id === id)
+      upsertReturned(body.relation)
+      setNotice(successNotice(action, prior?.status))
+      const ok = await refresh()
+      if (scopeRef.current !== scope) return
+      if (!ok) setRefreshFailed(true)
+    } catch (err) {
+      if (scopeRef.current !== scope) return
+      if (err instanceof AdminApiError && err.status === 409) {
+        // A concurrent change won: show the server's message and refresh so
+        // the conflicting row is visible. Never infer conflicts from text.
+        setError(err.message)
+        const ok = await refresh()
+        if (!ok && scopeRef.current === scope) setRefreshFailed(true)
+      } else {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
-      setBusyId(null)
+      busyRef.current = false
+      setBusy(false)
     }
   }
 
   const submitLink = async () => {
     const scope = docId
+    if (busyRef.current) return
+    busyRef.current = true
+    setBusy(true)
     setNotice(null)
     setError(null)
     const ext = linkExt.trim()
-    if (!ext) {
-      setError('Enter an external id.')
-      return
-    }
-    if (!scope) return
     try {
+      if (!ext) {
+        setError('Enter an external id.')
+        return
+      }
+      if (!scope) return
       const body = await adminFetch<{
         items: { id: string; externalId: string }[]
       }>(`/api/admin/documents?search=${encodeURIComponent(ext)}&limit=500`)
@@ -149,21 +222,40 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
         setError(`No document with external id "${ext}".`)
         return
       }
-      const counterpartId = match.id
-      const translationDocId =
-        linkMode === 'translation' ? scope : counterpartId
-      const originalDocId = linkMode === 'translation' ? counterpartId : scope
-      await adminFetch('/api/admin/relations', {
-        method: 'POST',
-        body: JSON.stringify({ translationDocId, originalDocId }),
-      })
+      if (match.id === scope) {
+        setError('A document cannot be linked to itself.')
+        return
+      }
+      const translationDocId = linkMode === 'translation' ? scope : match.id
+      const originalDocId = linkMode === 'translation' ? match.id : scope
+      const created = await adminFetch<{ relation: RelationRow }>(
+        '/api/admin/relations',
+        {
+          method: 'POST',
+          body: JSON.stringify({ translationDocId, originalDocId }),
+        },
+      )
       if (scopeRef.current !== scope) return
+      upsertReturned(created.relation)
       setNotice('Linked.')
+      // Clear only on committed POST success — even if the reload fails.
       setLinkExt('')
-      await load()
-    } catch (err: any) {
+      const ok = await refresh()
       if (scopeRef.current !== scope) return
-      setError(err.message)
+      if (!ok) setRefreshFailed(true)
+    } catch (err) {
+      if (scopeRef.current !== scope) return
+      // Failures keep the entered input.
+      if (err instanceof AdminApiError && err.status === 409) {
+        setError(err.message)
+        const ok = await refresh()
+        if (!ok && scopeRef.current === scope) setRefreshFailed(true)
+      } else {
+        setError(err instanceof Error ? err.message : String(err))
+      }
+    } finally {
+      busyRef.current = false
+      setBusy(false)
     }
   }
 
@@ -173,7 +265,7 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
       )
     : false
 
-  const formReady = phase === 'ready'
+  const writesDisabled = busy || refreshFailed || phase !== 'ready'
 
   return (
     <Box>
@@ -194,7 +286,7 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
             className='admin-btn'
             style={actionButton}
             onClick={() => {
-              load()
+              initialLoad()
             }}
           >
             Retry
@@ -214,10 +306,25 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
             key={r.id}
             relation={r}
             docId={docId}
-            disabled={busyId === r.id}
+            disabled={writesDisabled}
             onAction={act}
           />
         ))}
+      {refreshFailed && phase === 'ready' && (
+        <div>
+          <Text style={{ color: '#555' }}>{REFRESH_FAILED_MESSAGE}</Text>
+          <button
+            type='button'
+            className='admin-btn'
+            style={actionButton}
+            onClick={() => {
+              initialLoad()
+            }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
       {docId && (
         <Box style={{ marginTop: 12 }}>
           <Heading size='xs' style={{ marginBottom: 4 }}>
@@ -229,7 +336,7 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
             placeholder='counterpart external id'
             value={linkExt}
             onChange={(e) => setLinkExt(e.target.value)}
-            disabled={!formReady}
+            disabled={writesDisabled}
             style={{ padding: '4px 8px', marginRight: 8 }}
           />
           <label style={{ marginRight: 8 }}>
@@ -237,26 +344,26 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
               type='radio'
               name='linkmode'
               checked={linkMode === 'translation'}
-              disabled={!formReady}
+              disabled={writesDisabled}
               onChange={() => setLinkMode('translation')}
             />{' '}
-            Link as translation of this document
+            This document is the translation; counterpart is the original
           </label>
           <label style={{ marginRight: 8 }}>
             <input
               type='radio'
               name='linkmode'
               checked={linkMode === 'original'}
-              disabled={!formReady}
+              disabled={writesDisabled}
               onChange={() => setLinkMode('original')}
             />{' '}
-            Link as original of this document
+            This document is the original; counterpart is the translation
           </label>
           <button
             type='button'
             className='admin-btn'
             style={actionButton}
-            disabled={!formReady}
+            disabled={writesDisabled}
             onClick={submitLink}
           >
             Link

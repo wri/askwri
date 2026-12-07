@@ -793,3 +793,767 @@ describe('RelationsPanel (jsdom)', () => {
     })
   })
 })
+
+describe('RelationsPanel workflows (issue #325 stage B)', () => {
+  /** After a mutation, wait until its reload completed (writes re-enabled)
+   * before issuing the next interaction. */
+  const awaitEnabled = async (id: string) => {
+    await waitFor(() => {
+      expect(
+        within(region(id)).getByRole('button', { name: 'Flip direction' }),
+      ).toBeEnabled()
+    })
+  }
+
+  const input = () => screen.getByLabelText('counterpart external id')
+
+  it('actions update returned state and survive reload', async () => {
+    const cases: Array<[string, string, string, string, boolean, string[]]> = [
+      [
+        'suggested confirm',
+        'suggested',
+        'confirm',
+        'confirmed',
+        false,
+        ['Unlink'],
+      ],
+      [
+        'suggested reject',
+        'suggested',
+        'reject',
+        'rejected',
+        false,
+        ['Restore pair'],
+      ],
+      [
+        'suggested flip',
+        'suggested',
+        'flip',
+        'suggested',
+        true,
+        ['Confirm pair', 'Not a pair'],
+      ],
+      [
+        'confirmed unlink',
+        'confirmed',
+        'unlink',
+        'rejected',
+        false,
+        ['Restore pair'],
+      ],
+      ['confirmed flip', 'confirmed', 'flip', 'confirmed', true, ['Unlink']],
+      [
+        'rejected confirm',
+        'rejected',
+        'confirm',
+        'confirmed',
+        false,
+        ['Unlink'],
+      ],
+      ['rejected flip', 'rejected', 'flip', 'rejected', true, ['Restore pair']],
+    ]
+    for (const [
+      label,
+      seedStatus,
+      action,
+      expectedStatus,
+      flip,
+      expectedActions,
+    ] of cases) {
+      void label
+      const extra =
+        seedStatus === 'confirmed'
+          ? { source: 'human', confidence: null, signals: {} }
+          : seedStatus === 'rejected'
+            ? { reviewedBy: 'tester', reviewedAt: '2026-12-07T10:00:00Z' }
+            : {}
+      const server = createServer([[docT, docO, seedStatus, extra]])
+      const { unmount } = renderPanel({ docId: 'doc-t' })
+      const row = await waitFor(() => region(server.rows[0].id))
+
+      fireEvent.click(
+        within(row).getByRole('button', {
+          name:
+            action === 'confirm' && seedStatus === 'rejected'
+              ? 'Restore pair'
+              : action === 'confirm'
+                ? 'Confirm pair'
+                : action === 'reject'
+                  ? 'Not a pair'
+                  : action === 'unlink'
+                    ? 'Unlink'
+                    : 'Flip direction',
+        }),
+      )
+
+      await waitFor(() => {
+        const patch = server.calls.find((call) => call.init?.method === 'PATCH')
+        expect(patch).toBeTruthy()
+        expect(patch!.init.body).toBe(JSON.stringify({ action }))
+      })
+      const after = await waitFor(() => {
+        const r = region(server.rows[0].id)
+        expect(within(r).getByText(expectedStatus)).toBeInTheDocument()
+        return r
+      })
+      expect(
+        within(after).getByRole('button', { name: 'Flip direction' }),
+      ).toBeInTheDocument()
+      for (const name of expectedActions) {
+        expect(within(after).getByRole('button', { name })).toBeInTheDocument()
+      }
+      if (flip) {
+        expect(within(after).getByText('Original Title')).toBeInTheDocument() // doc-o title now on the original line either way; assert links swapped
+        const hrefs = within(after)
+          .getAllByRole('link')
+          .map((a) => a.getAttribute('href'))
+        expect(hrefs).toContain('/admin/documents/doc-t')
+        expect(hrefs).toContain('/admin/documents/doc-o')
+      }
+      // Provenance survives: system suggestions keep their evidence.
+      if (seedStatus === 'suggested') {
+        expect(within(after).getByText(/Source: system/)).toBeInTheDocument()
+        expect(within(after).getByText(/confidence 0\.98/)).toBeInTheDocument()
+      }
+      // Persisted: remount and reload shows the same state.
+      unmount()
+      renderPanel({ docId: 'doc-t' })
+      const reloaded = await waitFor(() => region(server.rows[0].id))
+      expect(within(reloaded).getByText(expectedStatus)).toBeInTheDocument()
+    }
+  })
+
+  it('incident sequence keeps the same id', async () => {
+    const server = createServer([
+      [
+        docT,
+        docO,
+        'confirmed',
+        { source: 'human', confidence: null, signals: {} },
+      ],
+    ])
+    const { unmount } = renderPanel({ docId: 'doc-t' })
+    const row = await waitFor(() => region(server.rows[0].id))
+    expect(screen.queryByText(ORPHAN_NOTE)).not.toBeInTheDocument()
+
+    // Unlink: confirmed -> rejected, same row visible.
+    fireEvent.click(within(row).getByRole('button', { name: 'Unlink' }))
+    await waitFor(() => {
+      const r = region(server.rows[0].id)
+      expect(within(r).getByText('rejected')).toBeInTheDocument()
+    })
+    await awaitEnabled(server.rows[0].id)
+    expect(
+      screen.getAllByRole('region', { name: `Relation ${server.rows[0].id}` }),
+    ).toHaveLength(1)
+    expect(screen.queryByText(ORPHAN_NOTE)).not.toBeInTheDocument()
+
+    // Flip rejected: still rejected, direction swapped.
+    fireEvent.click(
+      within(region(server.rows[0].id)).getByRole('button', {
+        name: 'Flip direction',
+      }),
+    )
+    await waitFor(() => {
+      const r = region(server.rows[0].id)
+      expect(within(r).getByText('rejected')).toBeInTheDocument()
+      expect(within(r).getAllByText('— this document')).toHaveLength(1)
+      // doc-t is now the original side
+      expect(
+        within(r).getByText('Original:').parentElement?.textContent,
+      ).toContain('ext_t')
+    })
+    expect(screen.queryByText(ORPHAN_NOTE)).not.toBeInTheDocument()
+
+    await awaitEnabled(server.rows[0].id)
+
+    // Restore: confirmed in displayed direction -> warning appears.
+    fireEvent.click(
+      within(region(server.rows[0].id)).getByRole('button', {
+        name: 'Restore pair',
+      }),
+    )
+    await waitFor(() => {
+      expect(
+        within(region(server.rows[0].id)).getByText('confirmed'),
+      ).toBeInTheDocument()
+    })
+    await awaitEnabled(server.rows[0].id)
+    expect(screen.getByText(ORPHAN_NOTE)).toBeInTheDocument()
+
+    // A subsequent confirmed flip removes the warning.
+    fireEvent.click(
+      within(region(server.rows[0].id)).getByRole('button', {
+        name: 'Flip direction',
+      }),
+    )
+    await waitFor(() => {
+      expect(
+        within(region(server.rows[0].id)).getByText('confirmed'),
+      ).toBeInTheDocument()
+    })
+    await awaitEnabled(server.rows[0].id)
+    expect(screen.queryByText(ORPHAN_NOTE)).not.toBeInTheDocument()
+
+    // Rejected rows remain visible after reload on either endpoint page.
+    await act(async () => {
+      fireEvent.click(
+        within(region(server.rows[0].id)).getByRole('button', {
+          name: 'Unlink',
+        }),
+      )
+    })
+    await awaitEnabled(server.rows[0].id)
+    unmount()
+    renderPanel({ docId: 'doc-o' })
+    await waitFor(() => region(server.rows[0].id))
+    expect(
+      within(region(server.rows[0].id)).getByText('rejected'),
+    ).toBeInTheDocument()
+  })
+
+  it('manual directions match their labels', async () => {
+    const server = createServer([
+      [docT, docO, 'suggested'],
+      [
+        docT2,
+        docO2,
+        'confirmed',
+        { source: 'human', confidence: null, signals: {} },
+      ],
+    ])
+    renderPanel({ docId: 'doc-t' })
+    await waitFor(() => region(server.rows[0].id))
+
+    expect(
+      screen.getByText(
+        'This document is the translation; counterpart is the original',
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'This document is the original; counterpart is the translation',
+      ),
+    ).toBeInTheDocument()
+
+    fireEvent.change(input(), { target: { value: 'ext_o2' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Link' }))
+
+    await waitFor(() => {
+      const lookup = server.calls.find((c) =>
+        String(c.url).includes('/api/admin/documents?search='),
+      )
+      expect(lookup).toBeTruthy()
+      expect(lookup!.url).toBe(
+        `/api/admin/documents?search=${encodeURIComponent('ext_o2')}&limit=500`,
+      )
+    })
+    await waitFor(() => {
+      const post = server.calls.find((c) => c.init?.method === 'POST')
+      expect(post).toBeTruthy()
+      expect(JSON.parse(post!.init.body)).toEqual({
+        translationDocId: 'doc-t',
+        originalDocId: 'doc-o2',
+      })
+    })
+    // Returned row displayed immediately, input cleared, GET refreshed.
+    await waitFor(() => {
+      expect(screen.queryByDisplayValue('ext_o2')).toBeNull()
+    })
+    const gets = server.calls.filter(
+      (c) =>
+        (c.init?.method ?? 'GET') === 'GET' &&
+        String(c.url).includes('docId=doc-t'),
+    )
+    expect(gets.length).toBeGreaterThanOrEqual(2)
+
+    // Second radio: this document is the original.
+    fireEvent.change(input(), { target: { value: 'ext_o' } })
+    fireEvent.click(
+      screen.getByLabelText(
+        'This document is the original; counterpart is the translation',
+      ),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Link' }))
+    await waitFor(() => {
+      const posts = server.calls.filter((c) => c.init?.method === 'POST')
+      expect(posts).toHaveLength(2)
+      expect(JSON.parse(posts[1].init.body)).toEqual({
+        translationDocId: 'doc-o',
+        originalDocId: 'doc-t',
+      })
+    })
+  })
+
+  it('manual revival fallback keeps same id', async () => {
+    const server = createServer([
+      [
+        docT,
+        docO,
+        'rejected',
+        { reviewedBy: 'tester', reviewedAt: '2026-12-07T10:00:00Z' },
+      ],
+    ])
+    renderPanel({ docId: 'doc-t' })
+    await waitFor(() => region(server.rows[0].id))
+
+    // Reverse manual POST: doc-t as original, doc-o as translation.
+    fireEvent.change(input(), { target: { value: 'ext_o' } })
+    fireEvent.click(
+      screen.getByLabelText(
+        'This document is the original; counterpart is the translation',
+      ),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Link' }))
+
+    await waitFor(() => {
+      const r = region(server.rows[0].id)
+      expect(within(r).getByText('confirmed')).toBeInTheDocument()
+      expect(within(r).getByText(/Source: human/)).toBeInTheDocument()
+      // Original role is now doc-t.
+      expect(
+        within(r).getByText('Original:').parentElement?.textContent,
+      ).toContain('ext_t')
+    })
+    expect(
+      screen.getAllByRole('region', { name: `Relation ${server.rows[0].id}` }),
+    ).toHaveLength(1)
+    // Persisted reload keeps the revived row.
+    renderPanel({ docId: 'doc-o' })
+    const reloaded = await waitFor(() => region(server.rows[0].id))
+    expect(within(reloaded).getByText('confirmed')).toBeInTheDocument()
+  })
+
+  it('manual lookup rejects empty missing and self ids', async () => {
+    const server = createServer([
+      // substring match registered before the exact-match doc; the row is
+      // attached to doc-t so it appears on the rendered page
+      [doc('doc-tp', 'ext_t_plus', 'T Plus', 'en'), docT, 'suggested'],
+      [
+        docT,
+        docO2,
+        'confirmed',
+        { source: 'human', confidence: null, signals: {} },
+      ],
+    ])
+    renderPanel({ docId: 'doc-t' })
+    await waitFor(() => region(server.rows[0].id))
+
+    // Empty input.
+    fireEvent.click(screen.getByRole('button', { name: 'Link' }))
+    expect(await screen.findByText('Enter an external id.')).toBeInTheDocument()
+    expect(server.calls.some((c) => c.init?.method === 'POST')).toBe(false)
+
+    // Missing document.
+    fireEvent.change(input(), { target: { value: 'nope-ext' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Link' }))
+    expect(
+      await screen.findByText('No document with external id "nope-ext".'),
+    ).toBeInTheDocument()
+    expect(input()).toHaveValue('nope-ext')
+    expect(server.calls.some((c) => c.init?.method === 'POST')).toBe(false)
+
+    // Self link rejected before POST; substring match must not win.
+    fireEvent.change(input(), { target: { value: 'ext_t' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Link' }))
+    expect(
+      await screen.findByText('A document cannot be linked to itself.'),
+    ).toBeInTheDocument()
+    expect(input()).toHaveValue('ext_t')
+    expect(server.calls.some((c) => c.init?.method === 'POST')).toBe(false)
+  })
+
+  it('conflicts refresh without hiding the row or clearing input', async () => {
+    const server = createServer([
+      [docT, docO, 'suggested'],
+      [
+        docO2,
+        docT,
+        'confirmed',
+        { source: 'human', confidence: null, signals: {} },
+      ],
+    ])
+    renderPanel({ docId: 'doc-t' })
+    await waitFor(() => region(server.rows[0].id))
+    const getsBefore = server.calls.filter(
+      (c) => (c.init?.method ?? 'GET') === 'GET',
+    ).length
+
+    // PATCH 409.
+    server.failNext(String(server.rows[0].id), 409, 'pair conflict message')
+    fireEvent.click(
+      within(region(server.rows[0].id)).getByRole('button', {
+        name: 'Confirm pair',
+      }),
+    )
+    expect(await screen.findByText('pair conflict message')).toBeInTheDocument()
+    expect(
+      within(region(server.rows[0].id)).getByText('suggested'),
+    ).toBeInTheDocument()
+    const getsAfterPatch = server.calls.filter(
+      (c) => (c.init?.method ?? 'GET') === 'GET',
+    ).length
+    expect(getsAfterPatch).toBeGreaterThan(getsBefore) // fresh document GET
+    await awaitEnabled(server.rows[0].id)
+
+    // POST 409 keeps the input. (The doc-t/doc-o pair already exists as a
+    // suggested row, so the mock itself answers the conflict.)
+    fireEvent.change(input(), { target: { value: 'ext_o' } })
+    const inputGetsBefore = server.calls.length
+    fireEvent.click(screen.getByRole('button', { name: 'Link' }))
+    expect(await screen.findByText('pair conflict')).toBeInTheDocument()
+    expect(input()).toHaveValue('ext_o')
+    expect(server.calls.length).toBeGreaterThan(inputGetsBefore) // refresh ran
+
+    // And if that refresh fails, writes stay disabled until Retry.
+    const server2 = createServer([[docT, docO, 'suggested']])
+    renderPanel({ docId: 'doc-t' })
+    await waitFor(() => region(server2.rows[0].id))
+    server2.failNext(String(server2.rows[0].id), 409, 'stale')
+    server2.failNext('docId=doc-t', 500, 'refresh exploded')
+    fireEvent.click(
+      within(region(server2.rows[0].id)).getByRole('button', {
+        name: 'Confirm pair',
+      }),
+    )
+    expect(await screen.findByText('stale')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(
+        within(region(server2.rows[0].id)).getByRole('button', {
+          name: 'Flip direction',
+        }),
+      ).toBeDisabled()
+    })
+  })
+
+  it('mutation failure retains prior state', async () => {
+    const server = createServer([[docT, docO, 'suggested']])
+    renderPanel({ docId: 'doc-t' })
+    await waitFor(() => region(server.rows[0].id))
+    const getsBefore = server.calls.filter(
+      (c) => (c.init?.method ?? 'GET') === 'GET',
+    ).length
+
+    server.failNext(String(server.rows[0].id), 500, 'server exploded')
+    fireEvent.click(
+      within(region(server.rows[0].id)).getByRole('button', {
+        name: 'Confirm pair',
+      }),
+    )
+    expect(await screen.findByText('server exploded')).toBeInTheDocument()
+    expect(
+      within(region(server.rows[0].id)).getByText('suggested'),
+    ).toBeInTheDocument()
+    // No automatic reload after a mutation failure.
+    const getsAfter = server.calls.filter(
+      (c) => (c.init?.method ?? 'GET') === 'GET',
+    ).length
+    expect(getsAfter).toBe(getsBefore)
+    // Input retained after a failed manual link.
+    fireEvent.change(input(), { target: { value: 'ext_o' } })
+    server.failNext('/api/admin/relations', 500, 'server exploded')
+    fireEvent.click(screen.getByRole('button', { name: 'Link' }))
+    expect(await screen.findByText('server exploded')).toBeInTheDocument()
+    expect(input()).toHaveValue('ext_o')
+  })
+
+  it('serializes all panel writes through reload', async () => {
+    const server = createServer([
+      [docT, docO, 'suggested'],
+      [
+        docO2,
+        docT,
+        'confirmed',
+        { source: 'human', confidence: null, signals: {} },
+      ],
+    ])
+    renderPanel({ docId: 'doc-t' })
+    await waitFor(() => region(server.rows[0].id))
+
+    const patchGate = server.gate(String(server.rows[0].id))
+    const row1 = region(server.rows[0].id)
+    const confirmButton = within(row1).getByRole('button', {
+      name: 'Confirm pair',
+    })
+    fireEvent.click(confirmButton)
+    // Double-click and cross-row click in the same tick: still one write.
+    fireEvent.click(confirmButton)
+    fireEvent.click(
+      within(region(server.rows[1].id)).getByRole('button', {
+        name: 'Unlink',
+      }),
+    )
+
+    // Everything disabled while the mutation and its reload are pending.
+    const everythingDisabled = () => {
+      for (const b of screen.getAllByRole('button')) {
+        if (b.textContent === 'Retry') continue
+        expect(b).toBeDisabled()
+      }
+      expect(input()).toBeDisabled()
+    }
+    everythingDisabled()
+    expect(server.calls.filter((c) => c.init?.method === 'PATCH')).toHaveLength(
+      1,
+    )
+
+    await act(async () => {
+      // The store must agree with the resolved response: the reload GET reads it.
+      server.rows[0].status = 'confirmed'
+      server.rows[0].reviewedBy = 'tester'
+      server.rows[0].reviewedAt = '2026-12-07T12:00:00Z'
+      patchGate.resolve({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            ok: true,
+            relation: server.rebuildRow(server.rows[0]),
+          }),
+      })
+      await patchGate.promise
+    })
+    // Controls reenable only after the reload GET completes.
+    await waitFor(() => {
+      expect(
+        within(region(server.rows[0].id)).getByRole('button', {
+          name: 'Unlink',
+        }),
+      ).toBeEnabled()
+    })
+  })
+
+  it('keeps committed state when refresh fails', async () => {
+    const server = createServer([
+      [
+        docT,
+        docO,
+        'confirmed',
+        { source: 'human', confidence: null, signals: {} },
+      ],
+    ])
+    renderPanel({ docId: 'doc-t' })
+    const row = await waitFor(() => region(server.rows[0].id))
+
+    // Gate the reload GET; the PATCH resolves first.
+    const getGate = server.gate('docId=doc-t')
+    fireEvent.click(within(row).getByRole('button', { name: 'Unlink' }))
+    // Returned state visible BEFORE the GET completes.
+    await waitFor(() => {
+      expect(
+        within(region(server.rows[0].id)).getByText('rejected'),
+      ).toBeInTheDocument()
+    })
+    expect(screen.getByText('Unlinked.')).toBeInTheDocument()
+
+    await act(async () => {
+      getGate.reject(new Error('refresh failed'))
+      await getGate.promise.catch(() => {})
+    })
+    expect(
+      await screen.findByText('Relations could not be refreshed.'),
+    ).toBeInTheDocument()
+    expect(screen.getByText('Unlinked.')).toBeInTheDocument()
+    expect(
+      within(region(server.rows[0].id)).getByText('rejected'),
+    ).toBeInTheDocument()
+    expect(
+      within(region(server.rows[0].id)).getByRole('button', {
+        name: 'Restore pair',
+      }),
+    ).toBeDisabled()
+
+    // Retry success reenables writes without resending the PATCH.
+    const patches = server.calls.filter(
+      (c) => c.init?.method === 'PATCH',
+    ).length
+    const retryGet = server.gate('docId=doc-t')
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await act(async () => {
+      retryGet.resolve({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            ok: true,
+            relations: server.rows.map(server.rebuildRow),
+          }),
+      })
+      await retryGet.promise
+    })
+    await waitFor(() => {
+      expect(
+        within(region(server.rows[0].id)).getByRole('button', {
+          name: 'Restore pair',
+        }),
+      ).toBeEnabled()
+    })
+    expect(server.calls.filter((c) => c.init?.method === 'PATCH')).toHaveLength(
+      patches,
+    )
+    expect(screen.queryByText('Relations could not be refreshed.')).toBeNull()
+  })
+
+  it('keeps committed POST state when refresh fails (input cleared)', async () => {
+    const server = createServer([[docT, docO, 'suggested']])
+    const first = renderPanel({ docId: 'doc-t' })
+    await waitFor(() => region(server.rows[0].id))
+
+    // The reload GET is deferred; the POST itself resolves immediately.
+    // doc-o2 has no relation yet — register it so the lookup can find it.
+    server.docs.set('doc-o2', docO2)
+    const getGate = server.gate('docId=doc-t')
+    fireEvent.change(input(), { target: { value: 'ext_o2' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Link' }))
+    // POST committed: input cleared even though the reload fails.
+    await waitFor(() => {
+      expect(screen.queryByDisplayValue('ext_o2')).toBeNull()
+    })
+    await act(async () => {
+      getGate.reject(new Error('refresh failed'))
+      await getGate.promise.catch(() => {})
+    })
+    expect(
+      await screen.findByText('Relations could not be refreshed.'),
+    ).toBeInTheDocument()
+    expect(screen.getByText('Linked.')).toBeInTheDocument()
+    expect(input()).toHaveValue('')
+
+    // A failed POST never clears the input.
+    first.unmount()
+    const server2 = createServer([[docT, docO, 'suggested']])
+    renderPanel({ docId: 'doc-t' })
+    await waitFor(() => region(server2.rows[0].id))
+    const postGate = server2.gate('/api/admin/relations')
+    fireEvent.change(input(), { target: { value: 'ext_o3' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Link' }))
+    await act(async () => {
+      postGate.reject(new Error('post failed'))
+      await postGate.promise.catch(() => {})
+    })
+    expect(input()).toHaveValue('ext_o3')
+  })
+
+  it('ignores old document mutation completion', async () => {
+    const docA = doc('doc-a', 'ext_a', 'A', 'en')
+    const docB = doc('doc-b', 'ext_b', 'B', 'es')
+    const server = createServer([
+      [docA, docO, 'suggested'],
+      [
+        docB,
+        docO,
+        'confirmed',
+        { source: 'human', confidence: null, signals: {} },
+      ],
+    ])
+    const patchGate = server.gate(String(server.rows[0].id))
+    const { rerender } = renderPanel({ docId: 'doc-a' })
+    await waitFor(() => region(server.rows[0].id))
+
+    fireEvent.click(
+      within(region(server.rows[0].id)).getByRole('button', {
+        name: 'Confirm pair',
+      }),
+    )
+    rerender(
+      <ChakraProvider>
+        <RelationsPanel docId='doc-b' />
+      </ChakraProvider>,
+    )
+    const bRow = await waitFor(() => region(server.rows[1].id))
+    const getsWithDocA = server.calls.filter(
+      (c) =>
+        String(c.url).includes('docId=doc-a') &&
+        (c.init?.method ?? 'GET') === 'GET',
+    ).length
+
+    await act(async () => {
+      patchGate.resolve({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            ok: true,
+            relation: server.rebuildRow({
+              ...server.rows[0],
+              status: 'confirmed',
+            }),
+          }),
+      })
+      await patchGate.promise
+    })
+    await act(async () => {}) // let any stale work settle
+    expect(screen.queryByText(/ext_a/)).not.toBeInTheDocument()
+    expect(within(bRow).getByText('confirmed')).toBeInTheDocument()
+    expect(within(bRow).getByRole('button', { name: 'Unlink' })).toBeEnabled()
+    expect(screen.queryByText('Pair confirmed.')).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('Could not load relations.'),
+    ).not.toBeInTheDocument()
+    // No stale reload for doc-a was issued after navigation.
+    const getsWithDocAAfter = server.calls.filter(
+      (c) =>
+        String(c.url).includes('docId=doc-a') &&
+        (c.init?.method ?? 'GET') === 'GET',
+    ).length
+    expect(getsWithDocAAfter).toBe(getsWithDocA)
+  })
+
+  it('ignores old document POST lookup completion', async () => {
+    const docA = doc('doc-a', 'ext_a', 'A', 'en')
+    const docB = doc('doc-b', 'ext_b', 'B', 'es')
+    const server = createServer([
+      [docA, docO, 'suggested'],
+      [
+        docB,
+        docO,
+        'confirmed',
+        { source: 'human', confidence: null, signals: {} },
+      ],
+    ])
+    const lookupGate = server.gate('/api/admin/documents?search=')
+    const { rerender } = renderPanel({ docId: 'doc-a' })
+    await waitFor(() => region(server.rows[0].id))
+
+    fireEvent.change(input(), { target: { value: 'ext_o' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Link' }))
+    rerender(
+      <ChakraProvider>
+        <RelationsPanel docId='doc-b' />
+      </ChakraProvider>,
+    )
+    const bRow = await waitFor(() => region(server.rows[1].id))
+    const postsBefore = server.calls.filter(
+      (c) => c.init?.method === 'POST',
+    ).length
+
+    await act(async () => {
+      lookupGate.resolve({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            ok: true,
+            items: [{ id: 'doc-o', externalId: 'ext_o' }],
+          }),
+      })
+      await lookupGate.promise
+    })
+    await act(async () => {})
+    expect(server.calls.filter((c) => c.init?.method === 'POST')).toHaveLength(
+      postsBefore,
+    )
+    expect(within(bRow).getByRole('button', { name: 'Unlink' })).toBeEnabled()
+    expect(screen.queryByText('Linked.')).not.toBeInTheDocument()
+
+    // Old POST rejection after navigation: no stale error.
+    const lookupGate2 = server.gate('/api/admin/documents?search=')
+    // (doc-b panel is current; submit there and abandon it via navigation back is
+    // not needed — reject the already-abandoned gate instead.)
+    await act(async () => {
+      lookupGate2.reject(new Error('old lookup failed'))
+      await lookupGate2.promise.catch(() => {})
+    })
+    expect(screen.queryByText('old lookup failed')).not.toBeInTheDocument()
+  })
+})

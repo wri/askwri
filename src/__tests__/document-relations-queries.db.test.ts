@@ -487,7 +487,7 @@ d('documentRelations review transitions (atomic audit)', () => {
       const originalQuery = EntityManager.prototype.query
       const spy = jest
         .spyOn(EntityManager.prototype, 'query')
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
         .mockImplementation(async function (this: any, sql: any, params?: any) {
           if (
             typeof sql === 'string' &&
@@ -528,7 +528,7 @@ d('documentRelations review transitions (atomic audit)', () => {
     })
     const spy = jest
       .spyOn(EntityManager.prototype, 'query')
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
       .mockImplementation(async function (this: any, sql: any, params?: any) {
         if (typeof sql === 'string' && sql.includes('FOR UPDATE')) {
           lockAttempts += 1
@@ -639,7 +639,7 @@ d('documentRelations manual pairs (atomic create and revival)', () => {
       kind === 'insert' ? 'INSERT INTO DOCUMENT_RELATIONS' : 'FOR UPDATE'
     const spy = jest
       .spyOn(EntityManager.prototype, 'query')
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+
       .mockImplementation(async function (this: any, sql: any, params?: any) {
         if (
           typeof sql === 'string' &&
@@ -664,20 +664,15 @@ d('documentRelations manual pairs (atomic create and revival)', () => {
    * fails — the Task 2 rollback-injection mechanic for single mutations. */
   function failingAuditSpy() {
     const originalQuery = EntityManager.prototype.query
-    return (
-      jest
-        .spyOn(EntityManager.prototype, 'query')
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        .mockImplementation(async function (this: any, sql: any, params?: any) {
-          if (
-            typeof sql === 'string' &&
-            sql.includes('INSERT INTO audit_log')
-          ) {
-            throw new Error('audit unavailable')
-          }
-          return originalQuery.call(this, sql, params)
-        })
-    )
+    return jest
+      .spyOn(EntityManager.prototype, 'query')
+
+      .mockImplementation(async function (this: any, sql: any, params?: any) {
+        if (typeof sql === 'string' && sql.includes('INSERT INTO audit_log')) {
+          throw new Error('audit unavailable')
+        }
+        return originalQuery.call(this, sql, params)
+      })
   }
 
   it('manual create audits the full resulting snapshot', async () => {

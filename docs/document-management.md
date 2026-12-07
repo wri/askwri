@@ -502,8 +502,48 @@ self-edges. Rejected rows persist as don't-re-suggest memory.
 
 Mirrors `document_tags`: the worker only INSERTs `source='system',
 status='suggested'` rows and never modifies human-touched rows. The app tier owns
-confirm/reject/flip/unlink/manual-create; every state change writes an `audit_log`
-row (`action='relation_review'`, `entity_type='document_relation'`).
+confirm/reject/flip/unlink/manual-create; every successful mutation writes its
+`audit_log` row (`action='relation_review'`, `entity_type='document_relation'`,
+`source='human'`, reviewer recorded in the before payload) in the SAME
+transaction as the state change, locking the relation row before reading its
+before-state. An audit failure rolls the mutation back; a failed request
+commits neither state nor a success audit.
+
+The full transition table, enforced at the write boundary
+(`src/db/queries/documentRelations.ts`):
+
+| Current status | Action | Result |
+|---|---|---|
+| suggested | confirm | confirmed |
+| suggested | reject | rejected |
+| suggested | flip | suggested, endpoints swapped |
+| confirmed | unlink | rejected (soft delete) |
+| confirmed | flip | confirmed, endpoints swapped |
+| rejected | confirm | confirmed (restore, displayed direction) |
+| rejected | flip | rejected, endpoints swapped |
+
+Any other combination is an `invalid_state` conflict (HTTP 409 with
+"This action is no longer available for the pair's current status. Refresh
+relations and try again."). Concurrent requests are evaluated against the
+locked, current state: exactly one wins; the loser gets the conflict and
+refreshes. Missing id is 404; unknown action 400.
+
+Provenance rules: review actions (confirm/reject/flip/unlink) preserve the
+row's `source`, `confidence`, and `signals` and stamp reviewer/time; manual
+revival (re-adding a rejected pair) sets `source='human'` while retaining id,
+`created_at`, and evidence. Rejected rows - whether from reject, unlink, or a
+stale suggestion - persist as don't-re-suggest memory and suppress worker
+re-suggestion in either direction; restoring is an explicit human override,
+not permission for the worker to retry. Flip never changes status.
+
+Unique-index conflicts stay typed 409s: `UQ_document_relations_pair`
+(`pair_exists` - "A relation for this pair already exists. Review it in this
+document's Relations panel.") and `UQ_document_relations_confirmed`
+(`already_confirmed` - "This translation already has a confirmed original.
+Open the translation's document page to review its Relations panel."). Manual
+creation resolves the pair under `FOR UPDATE` and, when a concurrent insert
+wins the pair index, retries once in a fresh transaction that re-locks and
+revives only if the row is still rejected.
 
 ### 12.3 Suggestion generation
 
@@ -553,19 +593,46 @@ gen-1 `eval:answer-retrieval` gate was deleted with the gen-1 answer eval.)
 
 ### 12.5 DMS surfaces
 
-- **Review queue** (`/admin/review`, "Translation suggestions" section): pending
-  suggestions with both docs side by side, the signals that fired, and confirm /
-  reject / flip-direction actions. Confirmed rows show Unlink.
-- **Document detail page** (`/admin/documents/[id]`): a RelationsPanel showing the
-  doc's relations, a manual-link form, and an orphan warning when the doc is the
-  original of a confirmed edge (withdrawing it also removes its translation).
+- **Review queue** (`/admin/review`, "Translation suggestions" section): the
+  global scope is unchanged - suggested suggestions with confirm / reject /
+  flip, confirmed rows with Unlink and flip. Rejected history and the
+  manual-link form stay out of the queue.
+- **Document detail page** (`/admin/documents/[id]`): RelationsPanel fetches
+  ONE document-filtered GET (`?docId=<uuid>`, all statuses, both endpoint
+  positions, `created_at DESC, id DESC`, no pagination) so a stored pair can
+  never become invisible by changing status. Every row shows explicit roles
+  (Original:/Translation:), both endpoints as links to their document pages,
+  a "- this document" marker, status badge, `Source:` (not "suggested by" -
+  system suggestions and human revival differ visibly), confidence/signals,
+  and reviewer/time when present. Rejected rows explain themselves ("Inactive.
+  This pair will not be suggested again automatically."; "Restore confirms the
+  pair in the direction shown above.") and offer Restore pair + flip. The
+  manual-link form's radio labels state the direction explicitly ("This
+  document is the translation; counterpart is the original" / "This document
+  is the original; counterpart is the translation") and map 1:1 onto the POST
+  fields; self-linking is rejected client- and server-side.
+- **Loading and errors:** initial load shows "Loading relations..."; failure
+  shows "Could not load relations." with Retry (never a fake empty state);
+  an empty document shows "No translation-pair relations for this document.".
+  A committed mutation whose reload failed keeps the returned state and its
+  success notice, shows "Relations could not be refreshed." with Retry, and
+  disables all writes until the retry succeeds. A 409 conflict shows the
+  server's message and refreshes so the conflicting row is visible; the row
+  and any entered input are retained. Loads are aborted and generation-guarded
+  per document, so a late response for a previous document changes nothing.
+- **Orphan warning:** appears only when this document is the ORIGINAL of at
+  least one confirmed relation (withdrawing it also removes its translation);
+  recomputed after every returned state and refresh.
 - **Corpus health:** `pendingRelationSuggestions` and `confirmedTranslationPairs`
   counts surface an unworked queue.
 
 ### 12.6 Ownership
 
 Worker (Python) inserts `source='system', status='suggested'` rows only. App tier
-(Node) owns confirm/reject/flip/unlink/manual-create and the review UI. Same
+(Node) owns confirm/reject/flip/unlink/manual-create and the review UI, via
+`src/db/queries/documentRelations.ts` behind the authenticated
+`/api/admin/relations` routes (GET list with validated `docId`/`status`
+filters; POST manual link; PATCH `confirm|reject|flip|unlink`). Same
 two-writer precedence as `document_tags`; the worker never touches human-reviewed
 rows.
 
