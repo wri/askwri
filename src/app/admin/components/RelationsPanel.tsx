@@ -189,10 +189,11 @@ export const RelationsPanel = ({ docId }: { docId?: string } = {}) => {
               <span>{r.original.title ?? r.original.externalId}</span>{' '}
               <span>({r.original.externalId})</span> ← original
             </div>
-            {r.status === 'suggested' && (
+            {(r.status === 'suggested' || r.status === 'confirmed') && (
               <button
                 type='button'
                 aria-label='Flip direction'
+                title='Switch original and translation'
                 className='admin-btn'
                 style={{ ...actionButton, margin: '4px 0' }}
                 disabled={busyId === r.id}

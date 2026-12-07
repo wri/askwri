@@ -228,4 +228,46 @@ d('documentRelations conflict cases (issue #325 review fix)', () => {
     const res = await createManualRelation(docA, docB, 'tester')
     expect(res).toEqual({ conflict: true, reason: 'already_confirmed' })
   })
+
+  it('createManual revives a rejected pair in the requested orientation (unlink dead end)', async () => {
+    // 2026-12-07: an admin unlinked a wrong-orientation manual pair; unlink is a
+    // soft delete (status=rejected) that no queue view shows, and the undirected
+    // pair index blocks re-creating the pair. A manual re-add must revive the
+    // rejected row in the orientation the admin now chooses.
+    const [ab] = await AppDataSource.query(
+      `INSERT INTO document_relations (document_id, related_document_id, source, status, signals)
+       VALUES ($1, $2, 'human', 'rejected', '{}') RETURNING id`,
+      [docA, docB],
+    )
+    createdRelIds.push(ab.id)
+
+    // Re-add with the orientation flipped — the correction she was trying to make.
+    const rel = await createManualRelation(docB, docA, 'tester')
+    if ('conflict' in rel) throw new Error('expected revive, got ' + rel.reason)
+    expect(rel.id).toBe(ab.id) // revived the same row, not a new one
+    expect(rel.documentId).toBe(docB)
+    expect(rel.relatedDocumentId).toBe(docA)
+    expect(rel.status).toBe('confirmed')
+    expect(rel.source).toBe('human')
+    expect(rel.reviewedBy).toBe('tester')
+  })
+
+  it('reviving a rejected pair onto a translation with another confirmed edge returns already_confirmed', async () => {
+    // Rejected A->B exists; B already has a confirmed original (C). Reviving
+    // the pair with B as the translation would give B two confirmed originals.
+    await AppDataSource.query(
+      `INSERT INTO document_relations (document_id, related_document_id, source, status, signals)
+       VALUES ($1, $2, 'human', 'rejected', '{}')`,
+      [docA, docB],
+    )
+    const [bc] = await AppDataSource.query(
+      `INSERT INTO document_relations (document_id, related_document_id, source, status, signals)
+       VALUES ($1, $2, 'human', 'confirmed', '{}') RETURNING id`,
+      [docB, docC],
+    )
+    createdRelIds.push(bc.id)
+
+    const res = await createManualRelation(docB, docA, 'tester')
+    expect(res).toEqual({ conflict: true, reason: 'already_confirmed' })
+  })
 })
