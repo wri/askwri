@@ -130,7 +130,7 @@ def build_questions(values: dict, provenance: dict | None,
         if _is_empty(value):
             text, criteria = _ABSENT[f].format(vocab=vocab), _ABSENT_CRITERIA
         else:
-            text = _PRESENT[f].format(v=str(value).strip(), vocab=vocab)
+            text = _PRESENT[f].format(v=redact_pii(str(value).strip()), vocab=vocab)
             criteria = _PRESENT_CRITERIA
         questions[f] = {"type": "noul", "instructions": text.strip(), "criteria": criteria}
     return questions, skipped

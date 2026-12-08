@@ -3935,6 +3935,22 @@ class TestJudgeStage:
         from worker.stages import STAGE_ORDER
         assert STAGE_ORDER[-2:] == ["publish", "judge"]
 
+    def test_nothing_to_judge_stays_for_a_person(self, stages_test_db, monkeypatch, judge_env):
+        # Every judged field vouched for by a person or WRI's catalogue: the judge must
+        # not stamp verified_by='judge' on a document it never read.
+        ms = {f: "human" for f in _JUDGE_FIELDS}
+        with psycopg.connect(stages_test_db) as conn:
+            doc_id = _insert_judge_document(conn, external_id="judge-alltrusted", metadata_source=ms)
+        calls = []
+        monkeypatch.setattr("worker.judge_client.ask", _fake_ask(calls=calls))
+
+        from worker.stages.judge import run
+        assert run(doc_id) is None
+
+        doc, rows, audits = _judge_state(stages_test_db, doc_id)
+        assert doc == ("needs_review", None)
+        assert calls == [] and rows == [] and audits == []
+
 
 class TestJudgeBacklog:
 

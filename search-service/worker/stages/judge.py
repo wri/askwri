@@ -76,6 +76,11 @@ def judge_document(conn, document_id, *, autopromote: bool) -> JudgeOutcome:
     fields = {f: {"skipped": source} for f, source in skipped.items()}
     model = settings.judge_model
     ps: dict[str, float] = {}
+    if not questions:
+        # Every judged field is human/external: there is nothing for the judge to
+        # verify, and promoting would stamp verified_by='judge' on a document no
+        # judge read. Leave it to a person.
+        return JudgeOutcome(external_id=external_id, skipped="nothing to judge")
     if questions:
         try:
             body = judge_client.ask(

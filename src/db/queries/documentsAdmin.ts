@@ -398,6 +398,7 @@ export async function setDocumentStatus(
   }
   doc.status = toStatus
   // A person promoting (or restoring) a document vouches for its metadata.
+  const wasJudgePromoted = doc.verifiedBy === 'judge'
   if (toStatus === 'searchable') doc.verifiedBy = 'human'
   // Transactional: mutation + audit committed atomically.
   await AppDataSource.transaction(async (em) => {
@@ -409,8 +410,12 @@ export async function setDocumentStatus(
         auditActor(identity).actorUserId,
         auditActor(identity).source,
         id,
-        { status: fromStatus },
-        { status: toStatus },
+        wasJudgePromoted
+          ? { status: fromStatus, verifiedBy: 'judge' }
+          : { status: fromStatus },
+        wasJudgePromoted
+          ? { status: toStatus, verifiedBy: 'human' }
+          : { status: toStatus },
       ],
     )
   })
@@ -434,9 +439,13 @@ export async function verifyDocument(
   }
   const { actorUserId, source } = auditActor(identity)
   await AppDataSource.transaction(async (em) => {
-    await em.query(`UPDATE documents SET verified_by = 'human' WHERE id = $1`, [
-      id,
-    ])
+    // Conditional on the marker still being 'judge': two concurrent Confirms then
+    // cannot both log a 'verify' audit row describing the same transition.
+    const updated: { id: string }[] = await em.query(
+      `UPDATE documents SET verified_by = 'human' WHERE id = $1 AND verified_by = 'judge' RETURNING id`,
+      [id],
+    )
+    if (updated.length === 0) return
     await em.query(
       `INSERT INTO audit_log (actor_user_id, source, action, entity_type, entity_id, before, after)
        VALUES ($1, $2, 'verify', 'document', $3, $4, $5)`,

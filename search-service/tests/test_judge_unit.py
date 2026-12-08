@@ -55,6 +55,14 @@ class TestJudgedScope:
         _, skipped = build_questions(_VALUES, {"doi": "human"}, None)
         assert skipped["doi"] == "human"
 
+    def test_a_value_carrying_an_email_is_redacted_in_the_question(self):
+        # The guardrail scans the whole request, questions included: an author list
+        # with a contact address in it must not reach OpenRouter raw.
+        questions, _ = build_questions(
+            {**_VALUES, "authors": "Hernandez, Mindy; mindy@wri.org"}, {}, None)
+        assert "mindy@wri.org" not in questions["authors"]["instructions"]
+        assert "[REDACTED]" in questions["authors"]["instructions"]
+
 
 class TestParseAnswers:
     def _body(self, answers):

@@ -178,6 +178,11 @@ def collect(models: list[str], out: Path) -> None:
     settings = get_settings()
     done = _done_keys(out)
     out.parent.mkdir(parents=True, exist_ok=True)
+    # A killed run can leave a partial final line; appending straight after it would
+    # glue the next record on and silently lose it on every resume.
+    if out.exists() and out.stat().st_size and not out.read_bytes().endswith(b"\n"):
+        with out.open("a") as fh:
+            fh.write("\n")
     with get_pool().connection() as conn, out.open("a") as fh:
         # shortcut: this isolation is per-transaction, so it lapses if a later edit
         # adds a mid-run commit() (each new transaction would not be read-only).
@@ -222,7 +227,7 @@ def collect(models: list[str], out: Path) -> None:
                     if (set_name, str(doc_id), model) in done:
                         continue
                     result = _judge(state, questions, model) if questions else \
-                        {"ps": {}, "score": 1.0, "served": model, "error": None}
+                        {"ps": {}, "score": None, "served": None, "error": "nothing to judge"}
                     fh.write(json.dumps({
                         "set": set_name, "document_id": str(doc_id), "model": model,
                         **result, "wrong": wrong, "doc_wrong": any(wrong.values()),
@@ -234,7 +239,7 @@ def collect(models: list[str], out: Path) -> None:
 
 def report(jsonl: Path, out_prefix: Path) -> dict:
     lines = _valid_lines(jsonl)
-    thresholds = [round(0.5 + i * 0.01, 2) for i in range(50)]
+    thresholds = [round(0.3 + i * 0.01, 2) for i in range(70)]
     result = {"error_budget": ERROR_BUDGET, "min_cleared": MIN_CLEARED, "models": {}}
     for model in sorted({line["model"] for line in lines}):
         cal = [line for line in lines if line["model"] == model and line["set"] == "calibration"]
@@ -253,11 +258,13 @@ def report(jsonl: Path, out_prefix: Path) -> dict:
                         "backlog_judged": len(judged_backlog),
                         "clearance": cleared / len(backlog) if backlog else 0.0}
         wrong_docs = sum(1 for c in cases if c["wrong"])
+        enough = wrong_docs >= MIN_WRONG_DOCS
         result["models"][model] = {
             "calibration_docs": len(cal),
             "calibration_errors": sum(1 for line in cal if line["error"]),
             "wrong_docs": wrong_docs,
-            "enough_labels": wrong_docs >= MIN_WRONG_DOCS,
+            "enough_labels": enough,
+            "recommended_provisional": not enough,
             "curve": rows,
             "recommended": rec,
             "field_reliability": field_reliability([line for line in cal if line["ps"]]),
@@ -287,7 +294,8 @@ def _markdown(result: dict) -> str:
                 f"({m['wrong_docs']} with a human correction; no verdict on {m['calibration_errors']})",
                 f"- Enough labels (>= {MIN_WRONG_DOCS} wrong docs): {'yes' if m['enough_labels'] else 'NO'}",
                 f"- Recommended threshold: {rec['t'] if rec else 'none meets the budget'}"
-                + (f" (clears {_pct(rec['clearance'])}, error {_pct(rec['error_rate'])})" if rec else ""),
+                + (f" (clears {_pct(rec['clearance'])}, error {_pct(rec['error_rate'])})" if rec else "")
+                + (" — provisional, labels insufficient" if m.get("recommended_provisional") else ""),
                 f"- Backlog forecast: would promote {fc['would_promote']} of "
                 f"{fc['backlog_documents']} backlog documents ({_pct(fc['clearance'])}); "
                 f"{fc['backlog_judged']} of {fc['backlog_documents']} judged"
