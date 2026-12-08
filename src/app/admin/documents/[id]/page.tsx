@@ -3,6 +3,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useParams, useRouter } from 'next/navigation'
 import { Box, Heading, Text } from '@chakra-ui/react'
+import {
+  getThemedColor,
+  getThemedSpacing,
+} from '@worldresources/wri-design-systems'
 import { adminFetch } from '../../lib/api'
 import { actionButton, dangerButton } from '../../lib/buttonStyles'
 import { PROVENANCE_BADGE } from '../../lib/provenance'
@@ -171,12 +175,46 @@ const historyWhen = (at: string) => {
   return new Date(at).toLocaleDateString()
 }
 
+type SaveState = 'idle' | 'saving' | 'saved' | 'error'
+
+const sameValue = (a: unknown, b: unknown) =>
+  String(a ?? '') === String(b ?? '')
+
+const validateMetadataValue = (key: string, value: unknown) => {
+  if (value == null || value === '') return null
+  const field = EDITABLE.find((item) => item.key === key)
+  if (field?.type === 'year') {
+    const year = Number(value)
+    if (!Number.isInteger(year) || year < 1900 || year > 2100)
+      return 'Year published must be an integer between 1900 and 2100.'
+  }
+  if (field?.type === 'date' && Number.isNaN(Date.parse(String(value))))
+    return 'Date published must be a valid date (YYYY-MM-DD).'
+  return null
+}
+
+const validateSummaryValue = (value: string) => {
+  if (!value.trim()) return 'Summary text must not be empty.'
+  if (value.length > 5000) return 'Summary text must not exceed 5000 chars.'
+  return null
+}
+
 const DocumentEditorPage = () => {
   const { id } = useParams<{ id: string }>()
   const router = useRouter()
   const [detail, setDetail] = useState<Detail | null>(null)
   const [form, setForm] = useState<Record<string, any>>({})
   const [summaryEdits, setSummaryEdits] = useState<Record<string, string>>({})
+  const [metadataSaveStates, setMetadataSaveStates] = useState<
+    Record<string, SaveState>
+  >({})
+  const [metadataErrors, setMetadataErrors] = useState<Record<string, string>>(
+    {},
+  )
+  const [summarySaveStates, setSummarySaveStates] = useState<
+    Record<string, SaveState>
+  >({})
+  const [summaryErrors, setSummaryErrors] = useState<Record<string, string>>({})
   const [allTags, setAllTags] = useState<
     { id: string; facet: string; valueId: string }[]
   >([])
@@ -195,12 +233,50 @@ const DocumentEditorPage = () => {
   const [busy, setBusy] = useState(false)
   const formDirty = useRef(false)
   const [dirty, setDirty] = useState(false)
+  const formRef = useRef<Record<string, any>>({})
+  const savedFormRef = useRef<Record<string, any>>({})
+  const summaryEditsRef = useRef<Record<string, string>>({})
+  const savedSummaryRef = useRef<Record<string, string>>({})
+  const metadataSaveQueueRef = useRef<Promise<void>>(Promise.resolve())
+  const summarySaveQueueRef = useRef<Promise<void>>(Promise.resolve())
+  const pendingMetadataSavesRef = useRef<
+    Record<
+      string,
+      { documentId: string; value: unknown; promise: Promise<boolean> }
+    >
+  >({})
+  const pendingSummarySavesRef = useRef<
+    Record<
+      string,
+      { documentId: string; value: string; promise: Promise<boolean> }
+    >
+  >({})
+  const metadataVersionsRef = useRef<Record<string, number>>({})
+  const summaryVersionsRef = useRef<Record<string, number>>({})
+  const currentDocumentIdRef = useRef(id)
   const [history, setHistory] = useState<{
     total: number
     entries: any[]
   } | null>(null)
   const [historyError, setHistoryError] = useState<string | null>(null)
   const historyFetched = useRef(false)
+
+  useEffect(() => {
+    currentDocumentIdRef.current = id
+  }, [id])
+
+  const syncDirtyState = useCallback(() => {
+    const metadataDirty = EDITABLE.some(
+      ({ key }) => !sameValue(formRef.current[key], savedFormRef.current[key]),
+    )
+    const summariesDirty = Object.keys(summaryEditsRef.current).some(
+      (key) =>
+        !sameValue(summaryEditsRef.current[key], savedSummaryRef.current[key]),
+    )
+    formDirty.current = metadataDirty
+    setDirty(metadataDirty || summariesDirty)
+    return metadataDirty || summariesDirty
+  }, [])
 
   const loadHistory = useCallback(
     async (limit = 20) => {
@@ -232,31 +308,52 @@ const DocumentEditorPage = () => {
   const load = useCallback(
     async (opts: { resetForm?: boolean } = {}) => {
       const body = await adminFetch<Detail>(`/api/admin/documents/${id}`)
+      if (currentDocumentIdRef.current !== id) return
       setDetail(body)
+      const loadedForm = Object.fromEntries(
+        EDITABLE.map(({ key }) => [key, body.document[key] ?? '']),
+      )
       if (opts.resetForm || !formDirty.current) {
-        setForm(
-          Object.fromEntries(
-            EDITABLE.map(({ key }) => [key, body.document[key] ?? '']),
-          ),
-        )
-        formDirty.current = false
-        setDirty(false)
+        formRef.current = loadedForm
+        savedFormRef.current = loadedForm
+        setForm(loadedForm)
+        setMetadataSaveStates({})
+        setMetadataErrors({})
       }
-      // Reset summary edits to the loaded values (only for keys not being edited)
-      setSummaryEdits((prev) => {
-        const next: Record<string, string> = {}
-        for (const s of body.summaries) {
-          const skey = `${s.language}::${s.kind}`
-          next[skey] = prev[skey] ?? s.text
+      const loadedSummaries = Object.fromEntries(
+        body.summaries.map((s) => [`${s.language}::${s.kind}`, s.text]),
+      )
+      const dirtySummaryKeys = Object.keys(summaryEditsRef.current).filter(
+        (key) =>
+          !sameValue(
+            summaryEditsRef.current[key],
+            savedSummaryRef.current[key],
+          ),
+      )
+      const summariesDirty = dirtySummaryKeys.length > 0
+      if (opts.resetForm || !summariesDirty) {
+        summaryEditsRef.current = loadedSummaries
+        savedSummaryRef.current = loadedSummaries
+        setSummaryEdits(loadedSummaries)
+        setSummarySaveStates({})
+        setSummaryErrors({})
+      } else {
+        const nextSummaries = { ...loadedSummaries }
+        for (const key of dirtySummaryKeys) {
+          if (key in loadedSummaries) {
+            nextSummaries[key] = summaryEditsRef.current[key]
+          }
         }
-        return next
-      })
+        summaryEditsRef.current = nextSummaries
+        savedSummaryRef.current = loadedSummaries
+        setSummaryEdits(nextSummaries)
+      }
+      syncDirtyState()
     },
-    [id],
+    [id, syncDirtyState],
   )
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     load({ resetForm: true }).catch((err: any) => setError(err.message))
     adminFetch<{ tags: any[] }>('/api/admin/tags')
       .then((b) => setAllTags(b.tags))
@@ -281,7 +378,7 @@ const DocumentEditorPage = () => {
       .catch(() => setMe({}))
   }, [load])
 
-  // Warn on tab close/refresh while there are unsaved metadata edits.
+  // Warn on tab close/refresh while an edit is still unsaved.
   useEffect(() => {
     if (!dirty) return
     const handler = (e: BeforeUnloadEvent) => {
@@ -292,56 +389,303 @@ const DocumentEditorPage = () => {
     return () => window.removeEventListener('beforeunload', handler)
   }, [dirty])
 
-  const saveMetadata = async () => {
-    setBusy(true)
-    try {
-      setError(null)
-      setNotice(null)
-      const patch: Record<string, any> = {}
-      for (const { key, type } of EDITABLE) {
-        const raw = form[key]
-        patch[key] =
-          raw === ''
-            ? null
-            : type === 'number' || type === 'year'
-              ? Number(raw)
-              : raw
+  const saveMetadataField = useCallback(
+    (
+      key: string,
+      targetId = id,
+      value: unknown = formRef.current[key],
+    ): Promise<boolean> => {
+      const pending = pendingMetadataSavesRef.current[key]
+      const hasPendingForTarget = pending?.documentId === targetId
+      if (hasPendingForTarget && sameValue(value, pending.value)) {
+        return pending.promise
       }
-      const body = await adminFetch<{ updated: string[] }>(
-        `/api/admin/documents/${id}`,
-        {
-          method: 'PATCH',
-          body: JSON.stringify(patch),
-        },
-      )
-      setNotice(`Saved (${body.updated.length} field(s) changed).`)
-      await load({ resetForm: true })
-    } catch (err: any) {
-      setError(err.message)
-    } finally {
-      setBusy(false)
-    }
+
+      if (!hasPendingForTarget && sameValue(value, savedFormRef.current[key])) {
+        setMetadataErrors((prev) => {
+          const next = { ...prev }
+          delete next[key]
+          return next
+        })
+        setMetadataSaveStates((prev) => ({ ...prev, [key]: 'idle' }))
+        syncDirtyState()
+        return Promise.resolve(true)
+      }
+
+      const validationError = validateMetadataValue(key, value)
+      if (validationError) {
+        setMetadataErrors((prev) => ({ ...prev, [key]: validationError }))
+        setMetadataSaveStates((prev) => ({ ...prev, [key]: 'idle' }))
+        syncDirtyState()
+        return Promise.resolve(false)
+      }
+
+      const version = (metadataVersionsRef.current[key] ?? 0) + 1
+      metadataVersionsRef.current[key] = version
+      setMetadataErrors((prev) => {
+        const next = { ...prev }
+        delete next[key]
+        return next
+      })
+      setMetadataSaveStates((prev) => ({ ...prev, [key]: 'saving' }))
+      setDirty(true)
+
+      const field = EDITABLE.find((item) => item.key === key)
+      const patchValue =
+        value === ''
+          ? null
+          : field?.type === 'number' || field?.type === 'year'
+            ? Number(value)
+            : value
+
+      const request = metadataSaveQueueRef.current
+        .then(async () => {
+          await adminFetch(`/api/admin/documents/${targetId}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ [key]: patchValue }),
+          })
+          if (currentDocumentIdRef.current === targetId) {
+            const previousTitleEn = savedFormRef.current.titleEn
+            const hasTitleEnDraft = !sameValue(
+              formRef.current.titleEn,
+              previousTitleEn,
+            )
+            savedFormRef.current = {
+              ...savedFormRef.current,
+              [key]: value,
+            }
+            if (key === 'title' && savedFormRef.current.language === 'en') {
+              savedFormRef.current.titleEn = value
+              if (!hasTitleEnDraft) {
+                formRef.current = { ...formRef.current, titleEn: value }
+                setForm(formRef.current)
+              }
+            }
+            if (metadataVersionsRef.current[key] === version) {
+              setMetadataSaveStates((prev) => ({ ...prev, [key]: 'saved' }))
+            }
+            syncDirtyState()
+          }
+          return true
+        })
+        .catch((err: unknown) => {
+          if (
+            pendingMetadataSavesRef.current[key]?.promise === trackedRequest
+          ) {
+            delete pendingMetadataSavesRef.current[key]
+          }
+          if (
+            currentDocumentIdRef.current === targetId &&
+            metadataVersionsRef.current[key] === version
+          ) {
+            setMetadataErrors((prev) => ({
+              ...prev,
+              [key]:
+                err instanceof Error ? err.message : 'Unable to save field.',
+            }))
+            setMetadataSaveStates((prev) => ({ ...prev, [key]: 'error' }))
+            syncDirtyState()
+          }
+          return false
+        })
+      const trackedRequest = request.finally(() => {
+        if (pendingMetadataSavesRef.current[key]?.promise === trackedRequest) {
+          delete pendingMetadataSavesRef.current[key]
+        }
+      })
+      pendingMetadataSavesRef.current[key] = {
+        documentId: targetId,
+        value,
+        promise: trackedRequest,
+      }
+      metadataSaveQueueRef.current = trackedRequest.then(() => undefined)
+      return trackedRequest
+    },
+    [id, syncDirtyState],
+  )
+
+  const saveSummary = useCallback(
+    (
+      language: string,
+      kind: string,
+      targetId = id,
+      text = summaryEditsRef.current[`${language}::${kind}`],
+    ): Promise<boolean> => {
+      const skey = `${language}::${kind}`
+      if (text == null) return Promise.resolve(true)
+      const pending = pendingSummarySavesRef.current[skey]
+      const hasPendingForTarget = pending?.documentId === targetId
+      if (hasPendingForTarget && sameValue(text, pending.value)) {
+        return pending.promise
+      }
+      if (
+        !hasPendingForTarget &&
+        sameValue(text, savedSummaryRef.current[skey])
+      ) {
+        setSummaryErrors((prev) => {
+          const next = { ...prev }
+          delete next[skey]
+          return next
+        })
+        setSummarySaveStates((prev) => ({ ...prev, [skey]: 'idle' }))
+        syncDirtyState()
+        return Promise.resolve(true)
+      }
+      const validationError = validateSummaryValue(text)
+      if (validationError) {
+        setSummaryErrors((prev) => ({ ...prev, [skey]: validationError }))
+        setSummarySaveStates((prev) => ({ ...prev, [skey]: 'idle' }))
+        syncDirtyState()
+        return Promise.resolve(false)
+      }
+
+      const version = (summaryVersionsRef.current[skey] ?? 0) + 1
+      summaryVersionsRef.current[skey] = version
+      setSummaryErrors((prev) => {
+        const next = { ...prev }
+        delete next[skey]
+        return next
+      })
+      setSummarySaveStates((prev) => ({ ...prev, [skey]: 'saving' }))
+      setDirty(true)
+
+      const request = summarySaveQueueRef.current
+        .then(async () => {
+          await adminFetch(`/api/admin/documents/${targetId}/summaries`, {
+            method: 'PATCH',
+            body: JSON.stringify({ language, kind, text }),
+          })
+          if (currentDocumentIdRef.current === targetId) {
+            savedSummaryRef.current = {
+              ...savedSummaryRef.current,
+              [skey]: text,
+            }
+            setDetail((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    summaries: prev.summaries.map((summary) =>
+                      `${summary.language}::${summary.kind}` === skey
+                        ? { ...summary, source: 'human' }
+                        : summary,
+                    ),
+                  }
+                : prev,
+            )
+            if (summaryVersionsRef.current[skey] === version) {
+              setSummarySaveStates((prev) => ({ ...prev, [skey]: 'saved' }))
+            }
+            syncDirtyState()
+          }
+          return true
+        })
+        .catch((err: unknown) => {
+          if (
+            pendingSummarySavesRef.current[skey]?.promise === trackedRequest
+          ) {
+            delete pendingSummarySavesRef.current[skey]
+          }
+          if (
+            currentDocumentIdRef.current === targetId &&
+            summaryVersionsRef.current[skey] === version
+          ) {
+            setSummaryErrors((prev) => ({
+              ...prev,
+              [skey]:
+                err instanceof Error ? err.message : 'Unable to save summary.',
+            }))
+            setSummarySaveStates((prev) => ({ ...prev, [skey]: 'error' }))
+            syncDirtyState()
+          }
+          return false
+        })
+      const trackedRequest = request.finally(() => {
+        if (pendingSummarySavesRef.current[skey]?.promise === trackedRequest) {
+          delete pendingSummarySavesRef.current[skey]
+        }
+      })
+      pendingSummarySavesRef.current[skey] = {
+        documentId: targetId,
+        value: text,
+        promise: trackedRequest,
+      }
+      summarySaveQueueRef.current = trackedRequest.then(() => undefined)
+      return trackedRequest
+    },
+    [id, syncDirtyState],
+  )
+
+  const flushPendingEdits = useCallback(
+    async (targetId = id) => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        let valid = true
+        const requests: Promise<boolean>[] = []
+        for (const { key } of EDITABLE) {
+          const value = formRef.current[key]
+          if (sameValue(value, savedFormRef.current[key])) continue
+          const validationError = validateMetadataValue(key, value)
+          if (validationError) {
+            setMetadataErrors((prev) => ({
+              ...prev,
+              [key]: validationError,
+            }))
+            setMetadataSaveStates((prev) => ({ ...prev, [key]: 'idle' }))
+            valid = false
+            continue
+          }
+          requests.push(saveMetadataField(key, targetId, value))
+        }
+        for (const [skey, text] of Object.entries(summaryEditsRef.current)) {
+          if (sameValue(text, savedSummaryRef.current[skey])) continue
+          const [language, kind] = skey.split('::')
+          const validationError = validateSummaryValue(text)
+          if (validationError) {
+            setSummaryErrors((prev) => ({
+              ...prev,
+              [skey]: validationError,
+            }))
+            setSummarySaveStates((prev) => ({ ...prev, [skey]: 'idle' }))
+            valid = false
+            continue
+          }
+          requests.push(saveSummary(language, kind, targetId, text))
+        }
+        const results = await Promise.all(requests)
+        await Promise.all([
+          metadataSaveQueueRef.current,
+          summarySaveQueueRef.current,
+        ])
+        if (!valid || results.some((result) => !result)) return false
+        if (!syncDirtyState()) return true
+      }
+      return false
+    },
+    [id, saveMetadataField, saveSummary, syncDirtyState],
+  )
+
+  const updateMetadataField = (key: string, value: unknown) => {
+    formRef.current = { ...formRef.current, [key]: value }
+    setForm(formRef.current)
+    formDirty.current = true
+    setDirty(true)
+    setMetadataErrors((prev) => {
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+    setMetadataSaveStates((prev) => ({ ...prev, [key]: 'idle' }))
   }
 
-  const saveSummary = async (language: string, kind: string) => {
-    const skey = `${language}::${kind}`
-    const text = summaryEdits[skey]
-    if (text == null) return
-    setBusy(true)
-    try {
-      setError(null)
-      setNotice(null)
-      await adminFetch(`/api/admin/documents/${id}/summaries`, {
-        method: 'PATCH',
-        body: JSON.stringify({ language, kind, text }),
-      })
-      setNotice(`Summary ${language}/${kind} saved.`)
-      await load()
-    } catch (err: any) {
-      setError(err.message)
-    } finally {
-      setBusy(false)
-    }
+  const updateSummaryField = (skey: string, value: string) => {
+    summaryEditsRef.current = { ...summaryEditsRef.current, [skey]: value }
+    setSummaryEdits(summaryEditsRef.current)
+    setDirty(true)
+    setSummaryErrors((prev) => {
+      const next = { ...prev }
+      delete next[skey]
+      return next
+    })
+    setSummarySaveStates((prev) => ({ ...prev, [skey]: 'idle' }))
   }
 
   const decideTag = async (
@@ -428,6 +772,10 @@ const DocumentEditorPage = () => {
     try {
       setError(null)
       setNotice(null)
+      if (status === 'searchable' && !(await flushPendingEdits(id))) {
+        setError('Fix invalid fields or retry failed saves before promoting.')
+        return
+      }
       await adminFetch(`/api/admin/documents/${id}/status`, {
         method: 'POST',
         body: JSON.stringify({ status }),
@@ -446,6 +794,12 @@ const DocumentEditorPage = () => {
     try {
       setError(null)
       setNotice(null)
+      if (!(await flushPendingEdits(id))) {
+        setError(
+          'Fix invalid fields or retry failed saves before re-ingesting.',
+        )
+        return
+      }
       await adminFetch(`/api/admin/documents/${id}/reingest`, {
         method: 'POST',
       })
@@ -556,9 +910,9 @@ const DocumentEditorPage = () => {
       <ReviewBar
         documentId={id}
         documentStatus={doc?.status}
+        onBeforeLeave={() => flushPendingEdits(id)}
         onChanged={() =>
-          // Plain load(): the formDirty gate inside load() preserves unsaved
-          // edits and resets the form otherwise.
+          // Plain load(): the dirty-state gate preserves any unsaved edits.
           load().catch((err: any) => setError(err.message))
         }
       />
@@ -581,10 +935,11 @@ const DocumentEditorPage = () => {
         </div>
       )}
       <Text style={{ marginBottom: 16, color: '#555' }}>
-        Edit this document&apos;s metadata, summaries, tags, and lifecycle.
-        Fields you save here are marked &ldquo;edited by a person&rdquo; and are
-        never overwritten by CSV imports or by the AI when the document is
-        re-ingested. Saving takes effect immediately.
+        Edit this document&apos;s metadata, summaries, tags, and lifecycle. Text
+        edits save when you leave the field; dropdowns and tag changes save
+        immediately. Saved edits are marked &ldquo;edited by a person&rdquo; and
+        are never overwritten by CSV imports or by the AI when the document is
+        re-ingested.
       </Text>
 
       <Flash
@@ -751,131 +1106,174 @@ const DocumentEditorPage = () => {
             </Heading>
             <table style={{ borderCollapse: 'collapse', width: '100%' }}>
               <tbody>
-                {EDITABLE.map(({ key, label, type, help }) => (
-                  <tr key={key}>
-                    <td style={{ ...cell, width: 200, fontWeight: 500 }}>
-                      <Tooltip help={help}>{label}</Tooltip>
-                    </td>
-                    <td style={cell}>
-                      {type === 'select' ? (
-                        <select
-                          aria-label={label}
-                          value={form[key] ?? ''}
-                          onChange={(e) => {
-                            formDirty.current = true
-                            setDirty(true)
-                            setForm((f) => ({ ...f, [key]: e.target.value }))
-                          }}
-                          style={{ fontFamily: 'inherit', fontSize: 'inherit' }}
-                        >
-                          <option value=''>—</option>
-                          {form[key] &&
-                            !LANGUAGES.some((l) => l.code === form[key]) && (
-                              <option value={form[key]}>
-                                {form[key]} (unsupported)
-                              </option>
-                            )}
-                          {LANGUAGES.map((l) => (
-                            <option key={l.code} value={l.code}>
-                              {l.name} ({l.code})
-                            </option>
-                          ))}
-                        </select>
-                      ) : type === 'year' || type === 'values' ? (
-                        <select
-                          aria-label={label}
-                          value={form[key] ?? ''}
-                          onChange={(e) => {
-                            formDirty.current = true
-                            setDirty(true)
-                            setForm((f) => ({ ...f, [key]: e.target.value }))
-                          }}
-                          style={{ fontFamily: 'inherit', fontSize: 'inherit' }}
-                        >
-                          <option value=''>—</option>
-                          {/* The stored value always stays selectable, even when
-                          it is outside the year range or absent from the corpus
-                          vocabulary — opening an editor must never silently
-                          rewrite a field. */}
-                          {optionsFor(type, key, form[key]).map((opt) => (
-                            <option key={opt.value} value={opt.value}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </select>
-                      ) : type === 'textarea' ? (
-                        <textarea
-                          value={form[key] ?? ''}
-                          onChange={(e) => {
-                            formDirty.current = true
-                            setDirty(true)
-                            setForm((f) => ({ ...f, [key]: e.target.value }))
-                          }}
-                          rows={3}
-                          style={{
-                            width: '100%',
-                            fontFamily: 'inherit',
-                            fontSize: 'inherit',
-                          }}
-                        />
-                      ) : (
-                        <input
-                          type={
-                            type === 'number'
-                              ? 'number'
-                              : type === 'date'
-                                ? 'date'
-                                : 'text'
-                          }
-                          value={form[key] ?? ''}
-                          onChange={(e) => {
-                            formDirty.current = true
-                            setDirty(true)
-                            setForm((f) => ({ ...f, [key]: e.target.value }))
-                          }}
-                          style={{
-                            width: '100%',
-                            fontFamily: 'inherit',
-                            fontSize: 'inherit',
-                          }}
-                        />
-                      )}
-                    </td>
-                    <td style={{ ...cell, width: 90 }}>
-                      {(() => {
-                        const src =
-                          doc?.metadataSource?.[PROVENANCE_KEY[key] ?? key]
-                        const badge = src ? PROVENANCE_BADGE[src] : null
-                        return badge ? (
-                          <span
-                            title={PROVENANCE_LABEL[src] ?? src}
+                {EDITABLE.map(({ key, label, type, help }) => {
+                  const validationError = metadataErrors[key]
+                  const saveState = metadataSaveStates[key]
+                  const errorId = `metadata-${key}-error`
+                  const saveField = (value: string) => {
+                    updateMetadataField(key, value)
+                    void saveMetadataField(key, id, value)
+                  }
+                  return (
+                    <tr key={key}>
+                      <td style={{ ...cell, width: 200, fontWeight: 500 }}>
+                        <Tooltip help={help}>{label}</Tooltip>
+                      </td>
+                      <td style={cell}>
+                        {type === 'select' ? (
+                          <select
+                            aria-label={label}
+                            aria-invalid={Boolean(validationError)}
+                            aria-describedby={
+                              validationError ? errorId : undefined
+                            }
+                            value={form[key] ?? ''}
+                            onChange={(e) => saveField(e.target.value)}
                             style={{
-                              background: badge.bg,
-                              color: badge.color,
-                              borderRadius: 4,
-                              padding: '2px 6px',
-                              fontSize: 11,
-                              fontWeight: 600,
-                              cursor: 'help',
+                              fontFamily: 'inherit',
+                              fontSize: 'inherit',
                             }}
                           >
-                            {badge.text}
+                            <option value=''>—</option>
+                            {form[key] &&
+                              !LANGUAGES.some((l) => l.code === form[key]) && (
+                                <option value={form[key]}>
+                                  {form[key]} (unsupported)
+                                </option>
+                              )}
+                            {LANGUAGES.map((l) => (
+                              <option key={l.code} value={l.code}>
+                                {l.name} ({l.code})
+                              </option>
+                            ))}
+                          </select>
+                        ) : type === 'year' || type === 'values' ? (
+                          <select
+                            aria-label={label}
+                            aria-invalid={Boolean(validationError)}
+                            aria-describedby={
+                              validationError ? errorId : undefined
+                            }
+                            value={form[key] ?? ''}
+                            onChange={(e) => saveField(e.target.value)}
+                            style={{
+                              fontFamily: 'inherit',
+                              fontSize: 'inherit',
+                            }}
+                          >
+                            <option value=''>—</option>
+                            {/* The stored value always stays selectable, even when
+                            it is outside the year range or absent from the corpus
+                            vocabulary — opening an editor must never silently
+                            rewrite a field. */}
+                            {optionsFor(type, key, form[key]).map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        ) : type === 'textarea' ? (
+                          <textarea
+                            aria-label={label}
+                            aria-invalid={Boolean(validationError)}
+                            aria-describedby={
+                              validationError ? errorId : undefined
+                            }
+                            value={form[key] ?? ''}
+                            onChange={(e) =>
+                              updateMetadataField(key, e.target.value)
+                            }
+                            onBlur={() => void saveMetadataField(key, id)}
+                            rows={3}
+                            style={{
+                              width: '100%',
+                              fontFamily: 'inherit',
+                              fontSize: 'inherit',
+                            }}
+                          />
+                        ) : (
+                          <input
+                            aria-label={label}
+                            aria-invalid={Boolean(validationError)}
+                            aria-describedby={
+                              validationError ? errorId : undefined
+                            }
+                            type={
+                              type === 'number'
+                                ? 'number'
+                                : type === 'date'
+                                  ? 'date'
+                                  : 'text'
+                            }
+                            value={form[key] ?? ''}
+                            onChange={(e) =>
+                              updateMetadataField(key, e.target.value)
+                            }
+                            onBlur={() => void saveMetadataField(key, id)}
+                            style={{
+                              width: '100%',
+                              fontFamily: 'inherit',
+                              fontSize: 'inherit',
+                            }}
+                          />
+                        )}
+                        {validationError && (
+                          <div id={errorId} role='alert'>
+                            {validationError}
+                          </div>
+                        )}
+                        {saveState === 'saving' && (
+                          <span role='status'>Saving…</span>
+                        )}
+                        {saveState === 'saved' && (
+                          <span
+                            role='status'
+                            style={{
+                              marginLeft: getThemedSpacing(200),
+                              color: getThemedColor('success', 900),
+                            }}
+                          >
+                            Saved
                           </span>
-                        ) : null
-                      })()}
-                    </td>
-                  </tr>
-                ))}
+                        )}
+                        {saveState === 'error' && (
+                          <button
+                            type='button'
+                            className='admin-btn'
+                            onClick={() => void saveMetadataField(key, id)}
+                          >
+                            Couldn&apos;t save – retry
+                          </button>
+                        )}
+                      </td>
+                      <td style={{ ...cell, width: 90 }}>
+                        {(() => {
+                          const src =
+                            doc?.metadataSource?.[PROVENANCE_KEY[key] ?? key]
+                          const badge = src ? PROVENANCE_BADGE[src] : null
+                          return badge ? (
+                            <span
+                              title={PROVENANCE_LABEL[src] ?? src}
+                              style={{
+                                background: badge.bg,
+                                color: badge.color,
+                                borderRadius: 4,
+                                padding: '2px 6px',
+                                fontSize: 11,
+                                fontWeight: 600,
+                                cursor: 'help',
+                              }}
+                            >
+                              {badge.text}
+                            </span>
+                          ) : null
+                        })()}
+                      </td>
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
-            <button
-              onClick={saveMetadata}
-              disabled={busy}
-              className='admin-btn'
-              style={{ ...actionButton, marginTop: 8, padding: '6px 16px' }}
-            >
-              {dirty ? 'Save (unsaved changes)' : 'Save'}
-            </button>
           </section>
 
           {/* Tags panel */}
@@ -1030,8 +1428,8 @@ const DocumentEditorPage = () => {
             <Text style={{ marginBottom: 12, color: '#555', fontSize: 13 }}>
               Each document carries a long and a short summary, in its own
               language and in English. &ldquo;generated&rdquo; summaries were
-              written by the AI and are refreshed on re-ingest; once you save an
-              edit, the summary is yours and the AI never overwrites it.
+              written by the AI and are refreshed on re-ingest; once an edit
+              saves, the summary is yours and the AI never overwrites it.
             </Text>
             {(!detail || detail.summaries.length === 0) && (
               <Text>No summaries.</Text>
@@ -1053,13 +1451,14 @@ const DocumentEditorPage = () => {
                   </Text>
                   <textarea
                     data-summary-key={skey}
-                    value={summaryEdits[skey] ?? s.text}
-                    onChange={(e) =>
-                      setSummaryEdits((prev) => ({
-                        ...prev,
-                        [skey]: e.target.value,
-                      }))
+                    aria-label={`${s.language} ${s.kind} summary`}
+                    aria-invalid={Boolean(summaryErrors[skey])}
+                    aria-describedby={
+                      summaryErrors[skey] ? `summary-${skey}-error` : undefined
                     }
+                    value={summaryEdits[skey] ?? s.text}
+                    onChange={(e) => updateSummaryField(skey, e.target.value)}
+                    onBlur={() => void saveSummary(s.language, s.kind, id)}
                     rows={4}
                     style={{
                       width: '100%',
@@ -1070,18 +1469,34 @@ const DocumentEditorPage = () => {
                       borderRadius: 4,
                     }}
                   />
-                  <button
-                    onClick={() => saveSummary(s.language, s.kind)}
-                    disabled={busy || summaryEdits[skey] === s.text}
-                    className='admin-btn'
-                    style={{
-                      ...actionButton,
-                      marginTop: 4,
-                      padding: '4px 12px',
-                    }}
-                  >
-                    Save {s.language}/{s.kind}
-                  </button>
+                  {summaryErrors[skey] && (
+                    <div id={`summary-${skey}-error`} role='alert'>
+                      {summaryErrors[skey]}
+                    </div>
+                  )}
+                  {summarySaveStates[skey] === 'saving' && (
+                    <span role='status'>Saving…</span>
+                  )}
+                  {summarySaveStates[skey] === 'saved' && (
+                    <span
+                      role='status'
+                      style={{
+                        marginLeft: getThemedSpacing(200),
+                        color: getThemedColor('success', 900),
+                      }}
+                    >
+                      Saved
+                    </span>
+                  )}
+                  {summarySaveStates[skey] === 'error' && (
+                    <button
+                      type='button'
+                      className='admin-btn'
+                      onClick={() => void saveSummary(s.language, s.kind, id)}
+                    >
+                      Couldn&apos;t save – retry
+                    </button>
+                  )}
                 </div>
               )
             })}

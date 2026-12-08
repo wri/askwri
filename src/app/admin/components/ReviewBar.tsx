@@ -19,10 +19,12 @@ interface QueueRef {
 export const ReviewBar = ({
   documentId,
   documentStatus,
+  onBeforeLeave,
   onChanged,
 }: {
   documentId: string
   documentStatus: string | undefined
+  onBeforeLeave?: () => Promise<boolean>
   onChanged: () => void
 }) => {
   const router = useRouter()
@@ -45,15 +47,33 @@ export const ReviewBar = ({
     queue && idx >= 0 && idx < queue.length - 1 ? queue[idx + 1].id : null
   const prevId = queue && idx > 0 ? queue[idx - 1].id : null
 
-  const advance = useCallback(() => {
-    if (nextId) router.push(`/admin/documents/${nextId}`)
-    else onChanged() // last doc: stay, refresh the editor's stale detail
-  }, [nextId, router, onChanged])
+  const canLeave = useCallback(async () => {
+    if (!onBeforeLeave) return true
+    const canProceed = await onBeforeLeave()
+    if (!canProceed)
+      setError('Save or correct the unsaved edits before continuing.')
+    return canProceed
+  }, [onBeforeLeave])
+
+  const advance = useCallback(
+    async (checkPendingEdits = true) => {
+      if (nextId) {
+        if (checkPendingEdits && !(await canLeave())) return
+        router.push(`/admin/documents/${nextId}`)
+      } else onChanged() // last doc: stay, refresh the editor's stale detail
+    },
+    [canLeave, nextId, router, onChanged],
+  )
+
+  const navigateTo = async (targetId: string) => {
+    if (await canLeave()) router.push(`/admin/documents/${targetId}`)
+  }
 
   const act = async (action: 'promote' | 'reingest') => {
     setBusy(true)
     setError(null)
     try {
+      if (!(await canLeave())) return
       if (action === 'promote') {
         await adminFetch(`/api/admin/documents/${documentId}/status`, {
           method: 'POST',
@@ -64,7 +84,7 @@ export const ReviewBar = ({
           method: 'POST',
         })
       }
-      advance() // success is authoritative — advance regardless of queue staleness
+      await advance(false) // success is authoritative — advance regardless of queue staleness
     } catch (err: any) {
       setError(err.message)
     } finally {
@@ -105,10 +125,7 @@ export const ReviewBar = ({
       <div style={barStyle} data-testid='review-bar'>
         <span>No longer in the review queue.</span>
         {queue.length > 0 && (
-          <button
-            style={btn}
-            onClick={() => router.push(`/admin/documents/${queue[0].id}`)}
-          >
+          <button style={btn} onClick={() => void navigateTo(queue[0].id)}>
             Next →
           </button>
         )}
@@ -126,7 +143,7 @@ export const ReviewBar = ({
         <button
           style={btn}
           disabled={busy || !prevId}
-          onClick={() => prevId && router.push(`/admin/documents/${prevId}`)}
+          onClick={() => prevId && void navigateTo(prevId)}
         >
           ← Prev
         </button>
@@ -150,7 +167,11 @@ export const ReviewBar = ({
         >
           Re-ingest
         </button>
-        <button style={btn} disabled={busy || !nextId} onClick={advance}>
+        <button
+          style={btn}
+          disabled={busy || !nextId}
+          onClick={() => void advance()}
+        >
           Skip →
         </button>
       </span>
