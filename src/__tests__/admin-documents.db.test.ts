@@ -1077,6 +1077,62 @@ d('verified_by (metadata judge)', () => {
     expect(await verifiedBy()).toBeNull()
   })
 
+  it('a judge-promoted withdraw keeps the marker and audits no flip', async () => {
+    const [row] = await AppDataSource.query(
+      `INSERT INTO documents (external_id, s3_key, title, status, verified_by)
+       VALUES ($1, $2, 'Judged', 'searchable', 'judge') RETURNING id`,
+      [`judge_wd_${Date.now()}`, `documents/judge_wd_${Date.now()}.pdf`],
+    )
+    try {
+      await setDocumentStatus(row.id, 'withdrawn', identity)
+      const [doc] = await AppDataSource.query(
+        `SELECT verified_by FROM documents WHERE id = $1`,
+        [row.id],
+      )
+      expect(doc.verified_by).toBe('judge')
+      const [audit] = await AppDataSource.query(
+        `SELECT before, after FROM audit_log
+         WHERE entity_id = $1 AND action = 'lifecycle' ORDER BY at DESC LIMIT 1`,
+        [row.id],
+      )
+      expect(audit.after).toEqual({ status: 'withdrawn' })
+    } finally {
+      await AppDataSource.query(`DELETE FROM audit_log WHERE entity_id = $1`, [
+        row.id,
+      ])
+      await AppDataSource.query(`DELETE FROM documents WHERE id = $1`, [row.id])
+    }
+  })
+
+  it('restoring a judge-promoted document audits the marker flip', async () => {
+    const [row] = await AppDataSource.query(
+      `INSERT INTO documents (external_id, s3_key, title, status, verified_by)
+       VALUES ($1, $2, 'Judged', 'searchable', 'judge') RETURNING id`,
+      [`judge_rs_${Date.now()}`, `documents/judge_rs_${Date.now()}.pdf`],
+    )
+    try {
+      await setDocumentStatus(row.id, 'withdrawn', identity)
+      await setDocumentStatus(row.id, 'searchable', identity)
+      const [doc] = await AppDataSource.query(
+        `SELECT verified_by FROM documents WHERE id = $1`,
+        [row.id],
+      )
+      expect(doc.verified_by).toBe('human')
+      const [audit] = await AppDataSource.query(
+        `SELECT before, after FROM audit_log
+         WHERE entity_id = $1 AND action = 'lifecycle' ORDER BY at DESC LIMIT 1`,
+        [row.id],
+      )
+      expect(audit.before).toEqual({ status: 'withdrawn', verifiedBy: 'judge' })
+      expect(audit.after).toEqual({ status: 'searchable', verifiedBy: 'human' })
+    } finally {
+      await AppDataSource.query(`DELETE FROM audit_log WHERE entity_id = $1`, [
+        row.id,
+      ])
+      await AppDataSource.query(`DELETE FROM documents WHERE id = $1`, [row.id])
+    }
+  })
+
   it('a human promote records human', async () => {
     await AppDataSource.query(
       `UPDATE documents SET status = 'needs_review', verified_by = NULL WHERE id = $1`,

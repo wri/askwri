@@ -398,7 +398,10 @@ export async function setDocumentStatus(
   }
   doc.status = toStatus
   // A person promoting (or restoring) a document vouches for its metadata.
-  const wasJudgePromoted = doc.verifiedBy === 'judge'
+  // Only a move to searchable clears the marker; a withdraw leaves it alone, so the
+  // audit must describe the flip only when it actually happens.
+  const verifiedByChanged =
+    doc.verifiedBy === 'judge' && toStatus === 'searchable'
   if (toStatus === 'searchable') doc.verifiedBy = 'human'
   // Transactional: mutation + audit committed atomically.
   await AppDataSource.transaction(async (em) => {
@@ -410,10 +413,10 @@ export async function setDocumentStatus(
         auditActor(identity).actorUserId,
         auditActor(identity).source,
         id,
-        wasJudgePromoted
+        verifiedByChanged
           ? { status: fromStatus, verifiedBy: 'judge' }
           : { status: fromStatus },
-        wasJudgePromoted
+        verifiedByChanged
           ? { status: toStatus, verifiedBy: 'human' }
           : { status: toStatus },
       ],

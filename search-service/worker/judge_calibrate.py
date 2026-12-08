@@ -227,7 +227,8 @@ def collect(models: list[str], out: Path) -> None:
                     if (set_name, str(doc_id), model) in done:
                         continue
                     result = _judge(state, questions, model) if questions else \
-                        {"ps": {}, "score": None, "served": None, "error": "nothing to judge"}
+                        {"ps": {}, "score": None, "served": None, "error": None,
+                         "skipped": "nothing to judge"}
                     fh.write(json.dumps({
                         "set": set_name, "document_id": str(doc_id), "model": model,
                         **result, "wrong": wrong, "doc_wrong": any(wrong.values()),
