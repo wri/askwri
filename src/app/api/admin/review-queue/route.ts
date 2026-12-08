@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { initializeDatabase } from '../../../../db/data-source'
-import { getReviewQueue } from '../../../../db/queries/reviewQueue'
+import {
+  getJudgePromoted,
+  getReviewQueue,
+} from '../../../../db/queries/reviewQueue'
 import { requireIdentity } from '../../../../lib/auth/identity'
 import { internalError } from '../../../../lib/api-error'
 
@@ -12,7 +15,9 @@ export async function GET(req: NextRequest) {
   if (response) return response
   try {
     await initializeDatabase()
-    const items = await getReviewQueue()
+    const view = req.nextUrl.searchParams.get('view')
+    const items =
+      view === 'judge' ? await getJudgePromoted() : await getReviewQueue()
     return NextResponse.json({ ok: true, items })
   } catch (err) {
     return internalError(err)
