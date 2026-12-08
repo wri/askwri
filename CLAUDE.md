@@ -139,7 +139,9 @@ deploy-day reference.
 | `.env.test.local` | Jest only — `NODE_ENV=test` makes Next.js skip `.env.local` |
 | `search-service/.env.local` | pydantic Settings (`app/config.py`) AND `app/env.py` → `os.environ` (boto3 reads the process env, not Settings) |
 
-S3 locally = MinIO (`AWS_ENDPOINT_URL=http://localhost:9000`, console :9001).
+S3 locally = MinIO (`AWS_ENDPOINT_URL=http://localhost:9002`, console :9001).
+Host port 9002, not 9000: under WSL2 a Windows process can hold 9000 and
+docker silently drops the binding.
 Testing the worker's S3 intake lane requires `INTAKE_LOCAL_DIR` to be UNSET.
 Worker e2e PDFs: generate with `scripts.make_canary_pdf` (content-hash dedup
 rejects re-dropped identical files).

@@ -34,7 +34,12 @@ services:
       MINIO_ROOT_USER: local-askwri
       MINIO_ROOT_PASSWORD: local-askwri-secret
     ports:
-      - '127.0.0.1:9000:9000' # S3 API
+      # Host port 9002, not 9000: under WSL2 a Windows process can hold
+      # 127.0.0.1:9000, which makes Docker silently drop the binding (the
+      # container starts "healthy" but nothing is published). The container
+      # port stays 9000 so the healthcheck and the bootstrap's mc seed are
+      # unaffected. AWS_ENDPOINT_URL in the .env.local files must use 9002.
+      - '127.0.0.1:9002:9000' # S3 API
       - '127.0.0.1:9001:9001' # web console
     volumes:
       - askwri-minio-data:/data
