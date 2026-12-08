@@ -66,7 +66,8 @@ SESSION_SECRET=local-dev-session-secret-0123456789abcdef
 CATALOG_SOURCE=postgres
 SEARCH_SERVICE_URL=http://127.0.0.1:8000
 # S3 -> local MinIO (docker-compose.local.yml). Console: http://localhost:9001
-AWS_ENDPOINT_URL=http://localhost:9000
+# Host port 9002 (not 9000 — a Windows process can hold 9000 under WSL2).
+AWS_ENDPOINT_URL=http://localhost:9002
 AWS_ACCESS_KEY_ID=local-askwri
 AWS_SECRET_ACCESS_KEY=local-askwri-secret
 AWS_REGION=us-east-2
@@ -107,8 +108,9 @@ REQUIRE_DB_TESTS=1
 # fails outright with no OPENAI_API_KEY). Relative to search-service/.
 DOCUMENTS_LOCAL_DIR=./data
 CACHE_DIR=./data/cache
-# S3 -> local MinIO (docker-compose.local.yml)
-AWS_ENDPOINT_URL=http://localhost:9000
+# S3 -> local MinIO (docker-compose.local.yml). Host port 9002 (not 9000 —
+# a Windows process can hold 9000 under WSL2).
+AWS_ENDPOINT_URL=http://localhost:9002
 AWS_ACCESS_KEY_ID=local-askwri
 AWS_SECRET_ACCESS_KEY=local-askwri-secret
 AWS_REGION=us-east-2
