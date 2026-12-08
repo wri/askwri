@@ -1,7 +1,12 @@
-"""Calibration pure functions: label reconstruction, curve, recommendation."""
+"""Calibration: label reconstruction, curve, recommendation, report, resume."""
+import json
 from datetime import datetime, timedelta, timezone
 
-from worker.judge_calibrate import AuditRow, curve, field_reliability, recommend, reconstruct
+import pytest
+
+from worker.judge import JudgeUnavailable
+from worker.judge_calibrate import (AuditRow, _done_keys, _judge, curve, field_reliability,
+                                    recommend, reconstruct, report)
 
 T0 = datetime(2026, 12, 1, tzinfo=timezone.utc)
 
@@ -107,3 +112,42 @@ class TestFieldReliability:
         rel = field_reliability(lines)
         assert rel["authors"]["0.9-1.0"] == {"n": 2, "wrong": 1}
         assert rel["authors"]["0.1-0.2"] == {"n": 1, "wrong": 1}
+
+
+def _line(set_name, doc_id, ps, score, doc_wrong=False):
+    """One collect output line, shaped like worker.judge_calibrate.collect's."""
+    return {"set": set_name, "document_id": str(doc_id), "model": "m", "ps": ps,
+            "score": score, "served": "m" if score is not None else None,
+            "error": None if score is not None else "no verdict",
+            "wrong": {}, "doc_wrong": doc_wrong}
+
+
+class TestReport:
+    def test_stop_rule_divides_by_the_whole_backlog(self, tmp_path):
+        calibration = [_line("calibration", i, {"authors": 0.95}, 0.95) for i in range(20)]
+        backlog = ([_line("backlog", 100 + i, {"authors": 0.95}, 0.95) for i in range(2)]
+                   + [_line("backlog", 200 + i, {}, None) for i in range(6)])
+        jsonl = tmp_path / "collect.jsonl"
+        jsonl.write_text("".join(json.dumps(line) + "\n" for line in calibration + backlog))
+        forecast = report(jsonl, tmp_path / "cal")["models"]["m"]["forecast"]
+        assert forecast["would_promote"] == 2
+        assert forecast["backlog_judged"] == 2
+        assert forecast["backlog_documents"] == 8
+        assert forecast["clearance"] == 0.25
+
+
+class TestResume:
+    def test_partial_trailing_line_is_skipped(self, tmp_path):
+        out = tmp_path / "collect.jsonl"
+        out.write_text(json.dumps(_line("backlog", 1, {}, 1.0)) + "\n" + '{"set": "backlog", "docu')
+        assert _done_keys(out) == {("backlog", "1", "m")}
+
+    def test_missing_key_aborts_instead_of_recording(self, monkeypatch):
+        from worker import judge_client
+
+        def boom(*args, **kwargs):
+            raise JudgeUnavailable("OPENROUTER_API_KEY not set")
+
+        monkeypatch.setattr(judge_client, "ask", boom)
+        with pytest.raises(JudgeUnavailable):
+            _judge({}, {"authors": {}}, "m")

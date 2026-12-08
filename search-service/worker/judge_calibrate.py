@@ -26,7 +26,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from worker.judge import FIELDS, JudgeError, build_questions, doc_score, parse_answers
+from worker.judge import (FIELDS, JudgeError, JudgeUnavailable, build_questions, doc_score,
+                          parse_answers)
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +139,10 @@ def _done_keys(out: Path) -> set:
         return set()
     keys = set()
     for raw in out.read_text().splitlines():
-        line = json.loads(raw)
+        try:
+            line = json.loads(raw)
+        except ValueError:
+            continue        # a killed process can leave a partial last line
         keys.add((line["set"], line["document_id"], line["model"]))
     return keys
 
@@ -149,6 +153,8 @@ def _judge(state, questions, model):
         body = judge_client.ask(state, questions, model=model)
         ps = parse_answers(body, list(questions))
         return {"ps": ps, "score": doc_score(ps), "served": body["model"], "error": None}
+    except JudgeUnavailable:
+        raise           # no key: abort the run instead of pinning every row to no-verdict
     except JudgeError as exc:
         return {"ps": {}, "score": None, "served": None, "error": str(exc)[:300]}
 
@@ -162,7 +168,9 @@ def collect(models: list[str], out: Path) -> None:
     done = _done_keys(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     with get_pool().connection() as conn, out.open("a") as fh:
-        conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+        # shortcut: this isolation is per-transaction, so it lapses if a later edit
+        # adds a mid-run commit() (each new transaction would not be read-only).
+        conn.execute("SET TRANSACTION READ ONLY")
         vocab = _office_vocabulary(conn)
         calibration_ids = [r[0] for r in conn.execute(
             """SELECT DISTINCT entity_id FROM audit_log
@@ -227,9 +235,12 @@ def report(jsonl: Path, out_prefix: Path) -> dict:
         forecast = None
         if rec:
             cleared = sum(1 for line in judged_backlog if line["score"] >= rec["t"])
+            # The stop rule is about the whole backlog: dividing by the judged
+            # survivors would let an unanswered chunk inflate the clearance.
             forecast = {"threshold": rec["t"], "would_promote": cleared,
+                        "backlog_documents": len(backlog),
                         "backlog_judged": len(judged_backlog),
-                        "clearance": cleared / len(judged_backlog) if judged_backlog else 0.0}
+                        "clearance": cleared / len(backlog) if backlog else 0.0}
         wrong_docs = sum(1 for c in cases if c["wrong"])
         result["models"][model] = {
             "calibration_docs": len(cal),
@@ -266,8 +277,10 @@ def _markdown(result: dict) -> str:
                 f"- Enough labels (>= {MIN_WRONG_DOCS} wrong docs): {'yes' if m['enough_labels'] else 'NO'}",
                 f"- Recommended threshold: {rec['t'] if rec else 'none meets the budget'}"
                 + (f" (clears {_pct(rec['clearance'])}, error {_pct(rec['error_rate'])})" if rec else ""),
-                f"- Backlog forecast: {fc['would_promote']} of {fc['backlog_judged']} "
-                f"({_pct(fc['clearance'])})" if fc else "- Backlog forecast: —",
+                f"- Backlog forecast: would promote {fc['would_promote']} of "
+                f"{fc['backlog_documents']} backlog documents ({_pct(fc['clearance'])}); "
+                f"{fc['backlog_judged']} of {fc['backlog_documents']} judged"
+                if fc else "- Backlog forecast: —",
                 f"- Stop rule (>= {_pct(MIN_BACKLOG_CLEARANCE)} of backlog): "
                 f"{'PASS' if m['passes_stop_rule'] else 'FAIL'}", "",
                 "| T | cleared | clearance | errors | error rate |", "|---|---|---|---|---|"]
