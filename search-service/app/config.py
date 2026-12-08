@@ -211,8 +211,8 @@ class Settings(BaseSettings):
     # same WRI key as the parser (openrouter_api_key). Pinned, never an alias:
     # judge_threshold is calibrated against this exact model
     # (worker/judge_calibrate.py, evaluation/judge/).
-    judge_model: str = "typesafe/jev-1.14"
-    judge_threshold: float = 0.7      # replaced by the calibrated value in plan Task 9
+    judge_model: str = "cloudflare/clef-flash"   # calibrated: evaluation/judge/calibration-2026-12-08.md
+    judge_threshold: float = 0.7                 # calibrated: same report
     judge_autopromote: bool = True    # False: score and record, never promote
     judge_text_chars: int = 12000     # same window the extractor reads (parse.py)
     judge_timeout_s: float = 60.0

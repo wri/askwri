@@ -5,15 +5,21 @@ Pure functions. Transport: worker/judge_client.py. DB side and the pipeline
 stage: worker/stages/judge.py. Design:
 docs/superpowers/specs/2026-12-08-metadata-judge-autopromote-design.md
 
-One Noul per field, phrased so a high probability means "this value is right".
-The document's score is the WEAKEST field's probability: one doubtful field
-keeps the document in review, and the verdict names that field.
+One Noul per judged field (JUDGE_FIELDS), phrased so a high probability means
+"this value is right". The document's score is the WEAKEST field's probability:
+one doubtful field keeps the document in review, and the verdict names that field.
 """
 import re
 
 # The fields the extractor writes (parse.py _EXTRACT_FIELDS), in that order.
 FIELDS = ["title", "title_en", "authors", "doi", "year_published",
           "article_type", "wri_primary_office"]
+
+# The fields the judge asks about. The rest are recorded as not judged: they are
+# classifications the model cannot verify from 12k characters (office ~78% accurate
+# in the October System One research), and they are what the spot-check list is for.
+JUDGE_FIELDS = ["title", "title_en", "authors", "doi"]
+NOT_JUDGED = [f for f in FIELDS if f not in JUDGE_FIELDS]
 
 # Provenance the judge never second-guesses: a person or WRI's catalog set it.
 TRUSTED_SOURCES = {"human", "external"}
@@ -113,6 +119,9 @@ def build_questions(values: dict, provenance: dict | None,
     vocab = ("WRI's offices are: " + "; ".join(sorted(office_vocab)) + ".") if office_vocab else ""
     questions, skipped = {}, {}
     for f in FIELDS:
+        if f in NOT_JUDGED:
+            skipped[f] = "not judged"
+            continue
         source = (provenance or {}).get(f)
         if source in TRUSTED_SOURCES:
             skipped[f] = source

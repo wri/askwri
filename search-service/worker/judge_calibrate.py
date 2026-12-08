@@ -89,6 +89,12 @@ def reconstruct(current: dict, provenance: dict, audit: list[AuditRow]) -> dict 
     return {"values": values, "wrong": wrong}
 
 
+def judged_wrong(wrong: dict, questions: dict) -> dict:
+    """The wrong-labels for the fields actually asked. A person's correction to a
+    field the judge was not asked about is not a judge error."""
+    return {f: v for f, v in wrong.items() if f in questions}
+
+
 def curve(cases: list[dict], thresholds) -> list[dict]:
     """cases: {"score": float|None, "wrong": bool}. None scores count in the
     denominator of nothing (no verdict = not cleared, not judged)."""
@@ -207,7 +213,7 @@ def collect(models: list[str], out: Path) -> None:
                     # Judge exactly the fields that were LLM output at review time.
                     questions, _ = build_questions(case["values"], {}, vocab)
                     questions = {f: q for f, q in questions.items() if f in case["values"]}
-                    wrong = case["wrong"]
+                    wrong = judged_wrong(case["wrong"], questions)
                 else:
                     questions, _ = build_questions(current, provenance, vocab)
                     wrong = {}

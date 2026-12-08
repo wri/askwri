@@ -3,7 +3,7 @@ No database, no network."""
 import pytest
 
 from worker.judge import (
-    FIELDS, JudgeError, build_questions, doc_score, parse_answers, redact_pii, weakest_field,
+    JudgeError, build_questions, doc_score, parse_answers, redact_pii, weakest_field,
 )
 
 _VALUES = {
@@ -18,15 +18,13 @@ _VALUES = {
 
 
 class TestBuildQuestions:
-    def test_one_noul_per_field_with_value_in_instructions(self):
-        questions, skipped = build_questions(_VALUES, {}, None)
-        assert list(questions) == FIELDS
-        assert skipped == {}
+    def test_one_noul_per_asked_field_with_value_in_instructions(self):
+        questions, _ = build_questions(_VALUES, {}, None)
         for f, q in questions.items():
             assert q["type"] == "noul"
             assert set(q["criteria"]) == {"true", "false"}
         assert "Hernandez, Mindy; Xu, Shengyin" in questions["authors"]["instructions"]
-        assert "2021" in questions["year_published"]["instructions"]
+        assert "10.46830/wriwp.20.00148" in questions["doi"]["instructions"]
 
     def test_empty_value_asks_the_absence_question(self):
         values = {**_VALUES, "doi": None, "authors": "  "}
@@ -39,15 +37,23 @@ class TestBuildQuestions:
             _VALUES, {"authors": "human", "doi": "external", "title": "llm"}, None)
         assert "authors" not in questions and "doi" not in questions
         assert "title" in questions
-        assert skipped == {"authors": "human", "doi": "external"}
-
-    def test_office_vocabulary_is_listed(self):
-        questions, _ = build_questions(_VALUES, {}, {"WRI India", "WRI Global"})
-        assert "WRI Global; WRI India" in questions["wri_primary_office"]["instructions"]
+        assert skipped["authors"] == "human" and skipped["doi"] == "external"
 
     def test_braces_in_a_value_are_not_format_fields(self):
         questions, _ = build_questions({**_VALUES, "title": "A {weird} title"}, {}, None)
         assert "A {weird} title" in questions["title"]["instructions"]
+
+
+class TestJudgedScope:
+    def test_only_the_four_verifiable_fields_are_asked(self):
+        questions, skipped = build_questions(_VALUES, {}, None)
+        assert list(questions) == ["title", "title_en", "authors", "doi"]
+        assert skipped == {"year_published": "not judged", "article_type": "not judged",
+                           "wri_primary_office": "not judged"}
+
+    def test_fetched_fields_keep_their_provenance_reason(self):
+        _, skipped = build_questions(_VALUES, {"doi": "human"}, None)
+        assert skipped["doi"] == "human"
 
 
 class TestParseAnswers:

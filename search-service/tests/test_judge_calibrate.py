@@ -4,9 +4,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from worker.judge import JudgeUnavailable
+from worker.judge import JudgeUnavailable, build_questions
 from worker.judge_calibrate import (AuditRow, _done_keys, _judge, curve, field_reliability,
-                                    recommend, reconstruct, report)
+                                    judged_wrong, recommend, reconstruct, report)
 
 T0 = datetime(2026, 12, 1, tzinfo=timezone.utc)
 
@@ -79,6 +79,19 @@ class TestReconstruct:
     def test_external_fields_are_excluded(self):
         case = reconstruct(CURRENT, {"doi": "external"}, [_promote(10)])
         assert "doi" not in case["values"] and "doi" not in case["wrong"]
+
+
+class TestJudgedLabels:
+    def test_a_correction_to_an_unjudged_field_is_not_a_judge_error(self):
+        case = reconstruct(CURRENT, {}, [
+            _extract(0, article_type="Working Paper"),
+            _edit(5, {"articleType": "Working Paper"}, {"articleType": "Report"}),
+            _promote(10)])
+        assert case["wrong"]["article_type"] is True, "reconstruct labels all seven"
+        questions, _ = build_questions(case["values"], {}, None)
+        wrong = judged_wrong(case["wrong"], questions)
+        assert "article_type" not in wrong and wrong["title"] is False
+        assert not any(wrong.values())
 
 
 class TestCurve:

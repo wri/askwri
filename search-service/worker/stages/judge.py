@@ -3,7 +3,7 @@
 Runs after publish, for documents publish left at needs_review with a clean
 parse (extraction_confidence >= 0.7: a poor parse is always left for a person;
 publish already ends the pipeline for those). One OpenRouter Decisions call
-asks a System One model one Noul per extracted field (worker/judge.py);
+asks a System One model one Noul per judged field (worker/judge.py);
 score = the weakest field's probability. At or above settings.judge_threshold
 (and with judge_autopromote on) the document goes searchable with
 verified_by='judge', audited as source='judge', and the search service's
