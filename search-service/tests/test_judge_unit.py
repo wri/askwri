@@ -228,3 +228,19 @@ class TestRedactPii:
         text = ("Business Air Travel and Climate (2021). DOI 10.46830/wriwp.20.00148. "
                 "Hernandez, Mindy; Xu, Shengyin. Pages 2019, 2020, 2021 are cited.")
         assert redact_pii(text) == text
+
+    @pytest.mark.parametrize("phone", [
+        "+44 (0)20 7910 9999", "+91 (11) 4056 2720", "+1 202-729-7777",
+        "(202) 729-7777", "2025550123",
+    ])
+    def test_hides_a_phone_number(self, phone):
+        assert redact_pii(f"call {phone} today") == "call [REDACTED] today"
+
+    def test_keeps_years_ranges_and_dois(self):
+        text = "2019-2020, pp. 2019 2020 2021, DOI 10.46830/wriwp.20.00148"
+        assert redact_pii(text) == text
+
+    def test_redacts_an_isbn_too(self):
+        # Deliberate: the card pattern is deliberately broad because a missed
+        # card-like run blocks the whole document, while an ISBN is not a judged field.
+        assert redact_pii("ISBN 978-1-56973-923-5") == "ISBN [REDACTED]"

@@ -25,13 +25,24 @@ _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 # 13-19 digits, with optional single spaces/hyphens: card numbers, and long ids.
+# Broad on purpose: a missed card-like run blocks the whole document (403, no
+# verdict), while eating an ISBN or an id costs context only.
 _CARD_RE = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")
+# Phone numbers, two shapes the guardrail flags: an international/parenthesised
+# number with separators (an optional single-digit trunk group, "+44 (0)20 …",
+# is part of it), and a bare run of 10-13 digits. Years, page ranges and DOIs
+# match neither form.
+_PHONE_RE = re.compile(
+    r"(?<![\d.])(?:\+\d{1,3}[ .-]?(?:\(\d{1,4}\)[ .-]?)?|\(\d{2,4}\)[ .-]?)"
+    r"\d{2,4}(?:[ .-]?\d{2,4}){1,3}(?![\d.])"
+    r"|(?<![\d.])\d{10,13}(?![\d.])"
+)
 
 
 def redact_pii(text: str) -> str:
     """Replace the spans the guardrail blocks. Metadata the judge reads survives:
     a DOI's periods, years, page ranges and author lists are left untouched."""
-    for pattern in (_EMAIL_RE, _IP_RE, _SSN_RE, _CARD_RE):
+    for pattern in (_EMAIL_RE, _IP_RE, _SSN_RE, _CARD_RE, _PHONE_RE):
         text = pattern.sub("[REDACTED]", text)
     return text
 
