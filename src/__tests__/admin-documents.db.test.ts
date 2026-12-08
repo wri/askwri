@@ -1029,7 +1029,9 @@ d('verified_by (metadata judge)', () => {
     jid = row.id
   })
   afterEach(async () => {
-    await AppDataSource.query(`DELETE FROM audit_log WHERE entity_id = $1`, [jid])
+    await AppDataSource.query(`DELETE FROM audit_log WHERE entity_id = $1`, [
+      jid,
+    ])
     await AppDataSource.query(`DELETE FROM documents WHERE id = $1`, [jid])
   })
   const verifiedBy = async () =>

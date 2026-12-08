@@ -16,11 +16,17 @@ export async function POST(
   try {
     const { id } = await params
     if (!isUuid(id))
-      return NextResponse.json({ ok: false, error: 'not found' }, { status: 404 })
+      return NextResponse.json(
+        { ok: false, error: 'not found' },
+        { status: 404 },
+      )
     await initializeDatabase()
     const result = await verifyDocument(id, identity!)
     if (!result)
-      return NextResponse.json({ ok: false, error: 'not found' }, { status: 404 })
+      return NextResponse.json(
+        { ok: false, error: 'not found' },
+        { status: 404 },
+      )
     if ('error' in result)
       return NextResponse.json(
         { ok: false, error: result.error },

@@ -94,9 +94,10 @@ d('getReviewQueue (DB integration)', () => {
       expect(lowItem.judge!.score).toBeCloseTo(0.75)
       expect(lowItem.promotedAt).toBeTruthy()
     } finally {
-      await AppDataSource.query(`DELETE FROM documents WHERE id = ANY($1::uuid[])`, [
-        [high, low],
-      ])
+      await AppDataSource.query(
+        `DELETE FROM documents WHERE id = ANY($1::uuid[])`,
+        [[high, low]],
+      )
     }
   })
 })
