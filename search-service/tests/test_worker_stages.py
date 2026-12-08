@@ -3933,3 +3933,59 @@ class TestJudgeStage:
     def test_judge_is_the_last_stage(self):
         from worker.stages import STAGE_ORDER
         assert STAGE_ORDER[-2:] == ["publish", "judge"]
+
+
+class TestJudgeBacklog:
+
+    @staticmethod
+    def _ask_by_order(scores):
+        it = iter(scores)
+
+        def ask(state, questions, model=None):
+            p = next(it)
+            return {"model": "typesafe/jev-1.14",
+                    "answers": {f: {"type": "noul", "noul": p} for f in questions}}
+        return ask
+
+    def test_dry_run_reports_but_writes_nothing(self, stages_test_db, monkeypatch, judge_env):
+        with psycopg.connect(stages_test_db) as conn:
+            passing = _insert_judge_document(conn, external_id="bl-pass")
+            held = _insert_judge_document(conn, external_id="bl-held")
+        monkeypatch.setattr("worker.judge_client.ask", self._ask_by_order([0.95, 0.3]))
+
+        from worker.judge_backlog import judge_backlog
+        counts = judge_backlog(apply=False)
+
+        assert counts == {"promoted": 1, "held": 1}
+        for doc_id in (passing, held):
+            doc, rows, audits = _judge_state(stages_test_db, doc_id)
+            assert doc[0] == "needs_review" and rows == [] and audits == []
+        assert judge_env == [], "a dry run never triggers /reindex"
+
+    def test_apply_promotes_and_reindexes_once(self, stages_test_db, monkeypatch, judge_env):
+        with psycopg.connect(stages_test_db) as conn:
+            a = _insert_judge_document(conn, external_id="bl-a")
+            b = _insert_judge_document(conn, external_id="bl-b")
+            c = _insert_judge_document(conn, external_id="bl-c")
+        monkeypatch.setattr("worker.judge_client.ask", self._ask_by_order([0.95, 0.9, 0.2]))
+
+        from worker.judge_backlog import judge_backlog
+        counts = judge_backlog(apply=True)
+
+        assert counts == {"promoted": 2, "held": 1}
+        assert _judge_state(stages_test_db, a)[0] == ("searchable", "judge")
+        assert _judge_state(stages_test_db, b)[0] == ("searchable", "judge")
+        assert _judge_state(stages_test_db, c)[0] == ("needs_review", None)
+        assert len(judge_env) == 1, "one /reindex for the whole run"
+
+    def test_ids_narrow_the_run(self, stages_test_db, monkeypatch, judge_env):
+        with psycopg.connect(stages_test_db) as conn:
+            a = _insert_judge_document(conn, external_id="bl-only")
+            _insert_judge_document(conn, external_id="bl-other")
+        calls = []
+        monkeypatch.setattr("worker.judge_client.ask", _fake_ask(calls=calls))
+
+        from worker.judge_backlog import judge_backlog
+        counts = judge_backlog(apply=True, ids=[str(a)])
+
+        assert counts == {"promoted": 1} and len(calls) == 1
