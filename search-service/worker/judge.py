@@ -1,0 +1,120 @@
+"""Metadata judge: what to ask a System One model about a document's extracted
+metadata, how to read its answers, and how to reduce them to one score.
+
+Pure functions. Transport: worker/judge_client.py. DB side and the pipeline
+stage: worker/stages/judge.py. Design:
+docs/superpowers/specs/2026-12-08-metadata-judge-autopromote-design.md
+
+One Noul per field, phrased so a high probability means "this value is right".
+The document's score is the WEAKEST field's probability: one doubtful field
+keeps the document in review, and the verdict names that field.
+"""
+
+# The fields the extractor writes (parse.py _EXTRACT_FIELDS), in that order.
+FIELDS = ["title", "title_en", "authors", "doi", "year_published",
+          "article_type", "wri_primary_office"]
+
+# Provenance the judge never second-guesses: a person or WRI's catalog set it.
+TRUSTED_SOURCES = {"human", "external"}
+
+
+class JudgeError(RuntimeError):
+    """No verdict: the call failed or the answer was unusable. Recorded."""
+
+
+class JudgeUnavailable(JudgeError):
+    """The judge is not configured here (no key). Not recorded as a judgment."""
+
+
+_PRESENT = {
+    "title": "Is `{v}` the title of the document in `document_text`, as printed "
+             "on it? A subtitle joined after a colon counts as part of the title.",
+    "title_en": "Is `{v}` the English title of the document in `document_text`: "
+                "its own English title if it prints one, otherwise an accurate "
+                "English translation of its title?",
+    "authors": "Is `{v}` the complete author list of the document in "
+               "`document_text`: the people and organizations credited as its "
+               "authors, separated by semicolons?",
+    "doi": "Is `{v}` the DOI of the document in `document_text` itself, not the "
+           "DOI of a work it cites?",
+    "year_published": "Is {v} the year the document in `document_text` was "
+                      "published, not a year of its data, events, or cited works?",
+    "article_type": "Is `{v}` an accurate publication type for the document in "
+                    "`document_text`? Types are labels such as Working Paper, "
+                    "Report, Article, Technical Note, Practice Note.",
+    "wri_primary_office": "Is `{v}` the WRI geographic office primarily "
+                          "responsible for the document in `document_text`? {vocab}",
+}
+_ABSENT = {
+    "title": "Does the document in `document_text` print no title at all?",
+    "title_en": "Does the document in `document_text` print no title at all?",
+    "authors": "Does the document in `document_text` credit no authors at all?",
+    "doi": "Does the document in `document_text` state no DOI for itself?",
+    "year_published": "Does the document in `document_text` give no way to tell "
+                      "the year it was published?",
+    "article_type": "Does the document in `document_text` give no indication of "
+                    "its publication type?",
+    "wri_primary_office": "Does the document in `document_text` give no basis to "
+                          "assign it a WRI geographic office? {vocab}",
+}
+_PRESENT_CRITERIA = {
+    "true": "The value is correct for this document.",
+    "false": "The value is wrong, incomplete, or belongs to something else.",
+}
+_ABSENT_CRITERIA = {
+    "true": "Correct: the document does not state it.",
+    "false": "Wrong: the document does state it.",
+}
+
+
+def _is_empty(value) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def build_questions(values: dict, provenance: dict | None,
+                    office_vocab: set[str] | None) -> tuple[dict, dict]:
+    """Return (questions keyed by field, {skipped field: its provenance})."""
+    vocab = ("WRI's offices are: " + "; ".join(sorted(office_vocab)) + ".") if office_vocab else ""
+    questions, skipped = {}, {}
+    for f in FIELDS:
+        source = (provenance or {}).get(f)
+        if source in TRUSTED_SOURCES:
+            skipped[f] = source
+            continue
+        value = values.get(f)
+        if _is_empty(value):
+            text, criteria = _ABSENT[f].format(vocab=vocab), _ABSENT_CRITERIA
+        else:
+            text = _PRESENT[f].format(v=str(value).strip(), vocab=vocab)
+            criteria = _PRESENT_CRITERIA
+        questions[f] = {"type": "noul", "instructions": text.strip(), "criteria": criteria}
+    return questions, skipped
+
+
+def parse_answers(body, asked: list[str]) -> dict[str, float]:
+    """Field -> P(value correct). Raises JudgeError on anything unexpected."""
+    answers = body.get("answers") if isinstance(body, dict) else None
+    if not isinstance(answers, dict):
+        raise JudgeError("response has no answers object")
+    out = {}
+    for f in asked:
+        answer = answers.get(f)
+        if not isinstance(answer, dict):
+            raise JudgeError(f"no answer for {f}")
+        if answer.get("type") == "refusal":
+            raise JudgeError(f"model refused {f}")
+        p = answer.get("noul")
+        if (answer.get("type") != "noul" or isinstance(p, bool)
+                or not isinstance(p, (int, float)) or not 0.0 <= p <= 1.0):
+            raise JudgeError(f"malformed answer for {f}: {answer!r}"[:200])
+        out[f] = float(p)
+    return out
+
+
+def doc_score(ps: dict[str, float]) -> float:
+    """The weakest field decides. Nothing asked (every field trusted) scores 1.0."""
+    return min(ps.values()) if ps else 1.0
+
+
+def weakest_field(ps: dict[str, float]) -> str | None:
+    return min(ps, key=ps.get) if ps else None
