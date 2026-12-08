@@ -1,0 +1,109 @@
+"""Calibration pure functions: label reconstruction, curve, recommendation."""
+from datetime import datetime, timedelta, timezone
+
+from worker.judge_calibrate import AuditRow, curve, field_reliability, recommend, reconstruct
+
+T0 = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+
+def _at(minutes):
+    return T0 + timedelta(minutes=minutes)
+
+
+def _extract(minutes, **after):
+    return AuditRow("system", "update", _at(minutes), {k: None for k in after}, after)
+
+
+def _edit(minutes, before, after):
+    return AuditRow("human", "update", _at(minutes), before, after)
+
+
+def _promote(minutes):
+    return AuditRow("human", "lifecycle", _at(minutes),
+                    {"status": "needs_review"}, {"status": "searchable"})
+
+
+CURRENT = {"title": "T", "title_en": "T", "authors": "Hernandez, Mindy", "doi": None,
+           "year_published": 2021, "article_type": "Working Paper", "wri_primary_office": "WRI Global"}
+
+
+class TestReconstruct:
+    def test_never_promoted_is_not_a_case(self):
+        assert reconstruct(CURRENT, {}, [_extract(0, title="T")]) is None
+
+    def test_untouched_llm_field_is_right(self):
+        case = reconstruct(CURRENT, {"authors": "llm"},
+                           [_extract(0, authors="Hernandez, Mindy"), _promote(10)])
+        assert case["values"]["authors"] == "Hernandez, Mindy"
+        assert case["wrong"]["authors"] is False
+
+    def test_human_correction_before_promotion_is_wrong(self):
+        case = reconstruct(CURRENT, {"authors": "human"}, [
+            _extract(0, authors="Hernandez, M."),
+            _edit(5, {"authors": "Hernandez, M."}, {"authors": "Hernandez, Mindy"}),
+            _promote(10)])
+        assert case["values"]["authors"] == "Hernandez, M."
+        assert case["wrong"]["authors"] is True
+
+    def test_camel_case_keys_map_to_columns(self):
+        case = reconstruct(CURRENT, {"year_published": "human"}, [
+            _extract(0, year_published=2020),
+            _edit(5, {"yearPublished": 2020}, {"yearPublished": 2021}),
+            _promote(10)])
+        assert case["values"]["year_published"] == 2020
+        assert case["wrong"]["year_published"] is True
+
+    def test_empty_field_a_human_filled_is_wrong(self):
+        case = reconstruct({**CURRENT, "doi": "10.1/x"}, {"doi": "human"}, [
+            _edit(5, {"doi": None}, {"doi": "10.1/x"}), _promote(10)])
+        assert case["values"]["doi"] is None
+        assert case["wrong"]["doi"] is True
+
+    def test_edit_to_the_same_value_is_not_wrong(self):
+        case = reconstruct(CURRENT, {"title": "human"}, [
+            _extract(0, title="T"), _edit(5, {"title": "T "}, {"title": "T"}), _promote(10)])
+        assert case["wrong"]["title"] is False
+
+    def test_edit_after_promotion_does_not_count(self):
+        case = reconstruct(CURRENT, {"authors": "human"}, [
+            _extract(0, authors="Hernandez, M."), _promote(10),
+            _edit(20, {"authors": "Hernandez, M."}, {"authors": "Hernandez, Mindy"})])
+        assert case["values"]["authors"] == "Hernandez, M."
+        assert case["wrong"]["authors"] is False
+
+    def test_external_fields_are_excluded(self):
+        case = reconstruct(CURRENT, {"doi": "external"}, [_promote(10)])
+        assert "doi" not in case["values"] and "doi" not in case["wrong"]
+
+
+class TestCurve:
+    CASES = [{"score": 0.95, "wrong": False}, {"score": 0.9, "wrong": True},
+             {"score": 0.8, "wrong": False}, {"score": 0.4, "wrong": True},
+             {"score": None, "wrong": False}]
+
+    def test_clearance_and_error_per_threshold(self):
+        rows = {r["t"]: r for r in curve(self.CASES, [0.5, 0.85, 0.99])}
+        assert rows[0.5] == {"t": 0.5, "cleared": 3, "clearance": 0.75, "errors": 1,
+                             "error_rate": 1 / 3}
+        assert rows[0.85]["cleared"] == 2 and rows[0.85]["error_rate"] == 0.5
+        assert rows[0.99]["cleared"] == 0 and rows[0.99]["error_rate"] is None
+
+    def test_recommend_lowest_threshold_within_budget(self):
+        rows = [{"t": 0.6, "cleared": 50, "error_rate": 0.2},
+                {"t": 0.7, "cleared": 40, "error_rate": 0.09},
+                {"t": 0.8, "cleared": 30, "error_rate": 0.05}]
+        assert recommend(rows, budget=0.10, min_cleared=20)["t"] == 0.7
+
+    def test_recommend_needs_enough_cleared(self):
+        rows = [{"t": 0.9, "cleared": 5, "error_rate": 0.0}]
+        assert recommend(rows, budget=0.10, min_cleared=20) is None
+
+
+class TestFieldReliability:
+    def test_buckets_by_probability(self):
+        lines = [{"ps": {"authors": 0.95}, "wrong": {"authors": False}},
+                 {"ps": {"authors": 0.92}, "wrong": {"authors": True}},
+                 {"ps": {"authors": 0.15}, "wrong": {"authors": True}}]
+        rel = field_reliability(lines)
+        assert rel["authors"]["0.9-1.0"] == {"n": 2, "wrong": 1}
+        assert rel["authors"]["0.1-0.2"] == {"n": 1, "wrong": 1}
