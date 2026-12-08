@@ -4,6 +4,7 @@ import {
   waitFor,
   fireEvent,
   within,
+  act,
 } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import DocumentEditorPage from '@/app/admin/documents/[id]/page'
@@ -258,12 +259,43 @@ describe('DocumentEditorPage', () => {
       // The summaries panel should have editable textareas (not just read-only divs)
       expect(screen.getByText('Summaries')).toBeInTheDocument()
     })
-    // There should be a "Save summaries" button or textarea elements within summaries
     await waitFor(() => {
       const summaryTextareas = document.querySelectorAll(
         'textarea[data-summary-key]',
       )
       expect(summaryTextareas.length).toBeGreaterThan(0)
+    })
+    expect(
+      screen.queryByRole('button', { name: /^Save/ }),
+    ).not.toBeInTheDocument()
+  })
+
+  it('saves summary text on blur without a Save button', async () => {
+    const fetchMock = setupFetchMock()
+    render(
+      <ChakraProvider>
+        <DocumentEditorPage />
+      </ChakraProvider>,
+    )
+    const summary = await screen.findByLabelText('en long summary')
+    fetchMock.mockClear()
+    fireEvent.change(summary, { target: { value: 'Updated summary text.' } })
+    expect(
+      fetchMock.mock.calls.some(([, init]: any[]) => init?.method === 'PATCH'),
+    ).toBe(false)
+
+    fireEvent.blur(summary)
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(
+        ([url, init]: any[]) =>
+          String(url).endsWith('/summaries') && init?.method === 'PATCH',
+      )
+      expect(call).toBeDefined()
+      expect(JSON.parse(call![1].body as string)).toEqual({
+        language: 'en',
+        kind: 'long',
+        text: 'Updated summary text.',
+      })
     })
   })
 
@@ -432,6 +464,239 @@ describe('DocumentEditorPage', () => {
       // The document's own value survives as the sole option; no page error.
       await waitFor(() => expect(select).toHaveValue('Report'))
       expect(screen.queryByText('boom')).not.toBeInTheDocument()
+    })
+  })
+
+  describe('metadata autosave', () => {
+    it('saves dropdown selections immediately', async () => {
+      const fetchMock = setupFetchMock()
+      render(
+        <ChakraProvider>
+          <DocumentEditorPage />
+        </ChakraProvider>,
+      )
+      const language = await screen.findByLabelText('Language')
+      fetchMock.mockClear()
+
+      fireEvent.change(language, { target: { value: 'es' } })
+
+      await waitFor(() => {
+        const patch = fetchMock.mock.calls.find(
+          ([, init]: any[]) => init?.method === 'PATCH',
+        )
+        expect(patch).toBeDefined()
+        expect(JSON.parse(patch![1].body as string)).toEqual({ language: 'es' })
+      })
+    })
+
+    it('saves the latest dropdown value if it changes during an in-flight save', async () => {
+      const fetchMock = setupFetchMock()
+      let resolvePatch!: (response: any) => void
+      const original = fetchMock.getMockImplementation()!
+      fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+        if (
+          url === '/api/admin/documents/test-doc-id-123' &&
+          init?.method === 'PATCH' &&
+          !resolvePatch
+        ) {
+          return new Promise((resolve) => {
+            resolvePatch = resolve
+          }) as any
+        }
+        return original(url, init)
+      })
+      render(
+        <ChakraProvider>
+          <DocumentEditorPage />
+        </ChakraProvider>,
+      )
+      const language = await screen.findByLabelText('Language')
+      fetchMock.mockClear()
+      fireEvent.change(language, { target: { value: 'es' } })
+      await waitFor(() => expect(resolvePatch).toBeDefined())
+      fireEvent.change(language, { target: { value: 'en' } })
+
+      await act(async () => {
+        resolvePatch({
+          ok: true,
+          json: () => Promise.resolve({ ok: true, updated: ['language'] }),
+        })
+      })
+      await waitFor(() => {
+        const patches = fetchMock.mock.calls.filter(
+          ([, init]: any[]) => init?.method === 'PATCH',
+        )
+        expect(patches).toHaveLength(2)
+        expect(
+          patches.map(([, init]: any[]) => JSON.parse(init.body as string)),
+        ).toEqual([{ language: 'es' }, { language: 'en' }])
+      })
+    })
+
+    it('shows invalid years inline and does not send them to the API', async () => {
+      const fetchMock = setupFetchMock()
+      render(
+        <ChakraProvider>
+          <DocumentEditorPage />
+        </ChakraProvider>,
+      )
+      const year = (await screen.findByLabelText(
+        'Year published',
+      )) as HTMLSelectElement
+      const invalidOption = document.createElement('option')
+      invalidOption.value = '1800'
+      year.append(invalidOption)
+      fetchMock.mockClear()
+
+      fireEvent.change(year, { target: { value: '1800' } })
+
+      expect(
+        await screen.findByText(
+          'Year published must be an integer between 1900 and 2100.',
+        ),
+      ).toBeInTheDocument()
+      expect(
+        fetchMock.mock.calls.some(
+          ([, init]: any[]) => init?.method === 'PATCH',
+        ),
+      ).toBe(false)
+    })
+
+    it('shows failed saves inline and retries when requested', async () => {
+      const fetchMock = setupFetchMock()
+      const original = fetchMock.getMockImplementation()!
+      let failedOnce = false
+      fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+        if (
+          url === '/api/admin/documents/test-doc-id-123' &&
+          init?.method === 'PATCH' &&
+          !failedOnce
+        ) {
+          failedOnce = true
+          return Promise.resolve({
+            ok: false,
+            status: 500,
+            json: () => Promise.resolve({ ok: false, error: 'save failed' }),
+          } as any)
+        }
+        return original(url, init)
+      })
+      render(
+        <ChakraProvider>
+          <DocumentEditorPage />
+        </ChakraProvider>,
+      )
+      const title = await screen.findByLabelText('Title')
+      fetchMock.mockClear()
+      fireEvent.change(title, { target: { value: 'Edited title' } })
+      fireEvent.blur(title)
+
+      expect(await screen.findByText('save failed')).toBeInTheDocument()
+      fireEvent.click(
+        screen.getByRole('button', { name: /couldn.t save.*retry/i }),
+      )
+      expect(await screen.findByText('Saved')).toBeInTheDocument()
+      expect(failedOnce).toBe(true)
+    })
+
+    it('waits for the latest metadata save before Promote', async () => {
+      const fetchMock = setupFetchMock({ status: 'needs_review' }, [
+        { id: 'test-doc-id-123', status: 'needs_review' },
+      ])
+      let resolvePatch!: (response: any) => void
+      const original = fetchMock.getMockImplementation()!
+      fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+        if (
+          url === '/api/admin/documents/test-doc-id-123' &&
+          init?.method === 'PATCH'
+        ) {
+          return new Promise((resolve) => {
+            resolvePatch = resolve
+          }) as any
+        }
+        return original(url, init)
+      })
+      render(
+        <ChakraProvider>
+          <DocumentEditorPage />
+        </ChakraProvider>,
+      )
+      const title = await screen.findByLabelText('Title')
+      fireEvent.change(title, { target: { value: 'Latest title' } })
+      fireEvent.click(
+        within(await screen.findByTestId('review-bar')).getByText('Promote'),
+      )
+
+      await waitFor(() => expect(resolvePatch).toBeDefined())
+      expect(
+        fetchMock.mock.calls.some(([url]: any[]) =>
+          String(url).endsWith('/status'),
+        ),
+      ).toBe(false)
+
+      await act(async () => {
+        resolvePatch({
+          ok: true,
+          json: () => Promise.resolve({ ok: true, updated: ['title'] }),
+        })
+      })
+      await waitFor(() =>
+        expect(
+          fetchMock.mock.calls.some(([url]: any[]) =>
+            String(url).endsWith('/status'),
+          ),
+        ).toBe(true),
+      )
+      const patch = fetchMock.mock.calls.find(
+        ([, init]: any[]) => init?.method === 'PATCH',
+      )
+      expect(JSON.parse(patch![1].body as string)).toEqual({
+        title: 'Latest title',
+      })
+    })
+
+    it('saves pending edits before navigating to another review document', async () => {
+      const fetchMock = setupFetchMock({ status: 'needs_review' }, [
+        { id: 'test-doc-id-123', status: 'needs_review' },
+        { id: 'next-doc-id-456', status: 'needs_review' },
+      ])
+      let resolvePatch!: (response: any) => void
+      const original = fetchMock.getMockImplementation()!
+      fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+        if (
+          url === '/api/admin/documents/test-doc-id-123' &&
+          init?.method === 'PATCH'
+        ) {
+          return new Promise((resolve) => {
+            resolvePatch = resolve
+          }) as any
+        }
+        return original(url, init)
+      })
+      render(
+        <ChakraProvider>
+          <DocumentEditorPage />
+        </ChakraProvider>,
+      )
+      const title = await screen.findByLabelText('Title')
+      fireEvent.change(title, { target: { value: 'Pending title' } })
+      fireEvent.click(
+        within(await screen.findByTestId('review-bar')).getByText('Skip →'),
+      )
+
+      await waitFor(() => expect(resolvePatch).toBeDefined())
+      expect(mockRouterPush).not.toHaveBeenCalled()
+      await act(async () => {
+        resolvePatch({
+          ok: true,
+          json: () => Promise.resolve({ ok: true, updated: ['title'] }),
+        })
+      })
+      await waitFor(() =>
+        expect(mockRouterPush).toHaveBeenCalledWith(
+          '/admin/documents/next-doc-id-456',
+        ),
+      )
     })
   })
 
@@ -645,7 +910,9 @@ describe('DocumentEditorPage', () => {
     const bar = within(await screen.findByTestId('review-bar'))
     expect(bar.getByText('No longer in the review queue.')).toBeInTheDocument()
     fireEvent.click(bar.getByText('Next →'))
-    expect(mockRouterPush).toHaveBeenCalledWith('/admin/documents/other-1')
+    await waitFor(() =>
+      expect(mockRouterPush).toHaveBeenCalledWith('/admin/documents/other-1'),
+    )
   })
 
   it('Re-ingest from the bar POSTs /reingest and advances to the next doc', async () => {
@@ -847,7 +1114,8 @@ describe('DocumentEditorPage', () => {
     expect(screen.queryByText(/jane · updated title/)).not.toBeInTheDocument()
   })
 
-  it('marks the Save button dirty after an edit and clears it after save', async () => {
+  it('saves text metadata on blur and removes the metadata Save button', async () => {
+    const fetchMock = setupFetchMock()
     render(
       <ChakraProvider>
         <DocumentEditorPage />
@@ -855,23 +1123,26 @@ describe('DocumentEditorPage', () => {
     )
     await waitFor(() => expect(screen.getByText('Authors')).toBeInTheDocument())
 
-    // Save starts clean.
-    expect(screen.getByRole('button', { name: 'Save' })).toBeInTheDocument()
-
-    // Edit the URL field → dirty.
-    const url = screen.getByDisplayValue('https://example.com/test')
+    fetchMock.mockClear()
+    const url = screen.getByLabelText('URL')
     fireEvent.change(url, { target: { value: 'https://example.com/edited' } })
     expect(
-      screen.getByRole('button', { name: 'Save (unsaved changes)' }),
-    ).toBeInTheDocument()
+      fetchMock.mock.calls.some(([, init]: any[]) => init?.method === 'PATCH'),
+    ).toBe(false)
 
-    // Save → load({resetForm:true}) clears dirty.
-    fireEvent.click(
-      screen.getByRole('button', { name: 'Save (unsaved changes)' }),
-    )
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Save' })).toBeInTheDocument(),
-    )
+    fireEvent.blur(url)
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(
+        ([, init]: any[]) => init?.method === 'PATCH',
+      )
+      expect(call).toBeDefined()
+      expect(JSON.parse(call![1].body as string)).toEqual({
+        url: 'https://example.com/edited',
+      })
+    })
+    expect(
+      screen.queryByRole('button', { name: /^Save/ }),
+    ).not.toBeInTheDocument()
   })
 
   it('registers a beforeunload handler only while dirty', async () => {
