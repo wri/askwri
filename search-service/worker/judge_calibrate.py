@@ -134,17 +134,22 @@ _DOC_SQL = """SELECT title, title_en, authors, doi, year_published, article_type
               FROM documents d WHERE id = %s"""
 
 
+def _valid_lines(path: Path) -> list[dict]:
+    """Parsed lines; a killed collect can leave a fragment with no newline, and the
+    resumed run then appends onto it, so one line may not parse."""
+    out = []
+    for raw in path.read_text().splitlines():
+        try:
+            out.append(json.loads(raw))
+        except ValueError:
+            continue
+    return out
+
+
 def _done_keys(out: Path) -> set:
     if not out.exists():
         return set()
-    keys = set()
-    for raw in out.read_text().splitlines():
-        try:
-            line = json.loads(raw)
-        except ValueError:
-            continue        # a killed process can leave a partial last line
-        keys.add((line["set"], line["document_id"], line["model"]))
-    return keys
+    return {(line["set"], line["document_id"], line["model"]) for line in _valid_lines(out)}
 
 
 def _judge(state, questions, model):
@@ -222,7 +227,7 @@ def collect(models: list[str], out: Path) -> None:
 # --- report (offline) -------------------------------------------------------
 
 def report(jsonl: Path, out_prefix: Path) -> dict:
-    lines = [json.loads(raw) for raw in jsonl.read_text().splitlines()]
+    lines = _valid_lines(jsonl)
     thresholds = [round(0.5 + i * 0.01, 2) for i in range(50)]
     result = {"error_budget": ERROR_BUDGET, "min_cleared": MIN_CLEARED, "models": {}}
     for model in sorted({line["model"] for line in lines}):

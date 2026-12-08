@@ -135,6 +135,15 @@ class TestReport:
         assert forecast["backlog_documents"] == 8
         assert forecast["clearance"] == 0.25
 
+    def test_fragment_line_does_not_lose_the_report(self, tmp_path):
+        calibration = [_line("calibration", i, {"authors": 0.95}, 0.95) for i in range(20)]
+        jsonl = tmp_path / "collect.jsonl"
+        jsonl.write_text("".join(json.dumps(line) + "\n" for line in calibration)
+                         + '{"set": "calibration", "docu')
+        model = report(jsonl, tmp_path / "cal")["models"]["m"]
+        assert model["calibration_docs"] == 20
+        assert model["recommended"] is not None
+
 
 class TestResume:
     def test_partial_trailing_line_is_skipped(self, tmp_path):
