@@ -26,7 +26,7 @@ from app.db import get_pool
 from worker import judge_client
 from worker.judge import (
     FIELDS, JudgeError, JudgeUnavailable, build_questions, doc_score,
-    parse_answers, weakest_field,
+    parse_answers, redact_pii, weakest_field,
 )
 from worker.stages import stage
 from worker.stages.parse import _office_vocabulary
@@ -79,7 +79,7 @@ def judge_document(conn, document_id, *, autopromote: bool) -> JudgeOutcome:
     if questions:
         try:
             body = judge_client.ask(
-                {"document_text": text_row[0][: settings.judge_text_chars]}, questions)
+                {"document_text": redact_pii(text_row[0][: settings.judge_text_chars])}, questions)
             ps = parse_answers(body, list(questions))
             model = body["model"]
         except JudgeUnavailable as exc:

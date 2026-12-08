@@ -3,7 +3,7 @@ No database, no network."""
 import pytest
 
 from worker.judge import (
-    FIELDS, JudgeError, build_questions, doc_score, parse_answers, weakest_field,
+    FIELDS, JudgeError, build_questions, doc_score, parse_answers, redact_pii, weakest_field,
 )
 
 _VALUES = {
@@ -208,3 +208,23 @@ class TestJudgeClient:
         with pytest.raises(JudgeUnavailable):
             judge_client.ask({}, {})
         get_settings.cache_clear()
+
+
+class TestRedactPii:
+    def test_hides_an_email(self):
+        assert redact_pii("Contact: a.b@wri.org for details") == "Contact: [REDACTED] for details"
+
+    def test_hides_an_ip_address(self):
+        assert redact_pii("server 10.0.0.12 answered") == "server [REDACTED] answered"
+
+    def test_hides_an_ssn_shaped_run(self):
+        assert redact_pii("id 123-45-6789 on file") == "id [REDACTED] on file"
+
+    @pytest.mark.parametrize("card", ["4111111111111111", "4111 1111 1111 1111", "4111-1111-1111-1111"])
+    def test_hides_a_card_like_run(self, card):
+        assert redact_pii(f"card {card} end") == "card [REDACTED] end"
+
+    def test_keeps_metadata_the_judge_reads(self):
+        text = ("Business Air Travel and Climate (2021). DOI 10.46830/wriwp.20.00148. "
+                "Hernandez, Mindy; Xu, Shengyin. Pages 2019, 2020, 2021 are cited.")
+        assert redact_pii(text) == text

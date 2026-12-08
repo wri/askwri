@@ -9,6 +9,7 @@ One Noul per field, phrased so a high probability means "this value is right".
 The document's score is the WEAKEST field's probability: one doubtful field
 keeps the document in review, and the verdict names that field.
 """
+import re
 
 # The fields the extractor writes (parse.py _EXTRACT_FIELDS), in that order.
 FIELDS = ["title", "title_en", "authors", "doi", "year_published",
@@ -16,6 +17,23 @@ FIELDS = ["title", "title_en", "authors", "doi", "year_published",
 
 # Provenance the judge never second-guesses: a person or WRI's catalog set it.
 TRUSTED_SOURCES = {"human", "external"}
+
+# OpenRouter's Sensitive Info Guardrail blocks (403) any request whose state carries
+# an email, phone, card-like digit run or IP address. None of those spans matter to a
+# metadata verdict, so they are replaced before the call.
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+# 13-19 digits, with optional single spaces/hyphens: card numbers, and long ids.
+_CARD_RE = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")
+
+
+def redact_pii(text: str) -> str:
+    """Replace the spans the guardrail blocks. Metadata the judge reads survives:
+    a DOI's periods, years, page ranges and author lists are left untouched."""
+    for pattern in (_EMAIL_RE, _IP_RE, _SSN_RE, _CARD_RE):
+        text = pattern.sub("[REDACTED]", text)
+    return text
 
 
 class JudgeError(RuntimeError):

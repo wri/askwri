@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path
 
 from worker.judge import (FIELDS, JudgeError, JudgeUnavailable, build_questions, doc_score,
-                          parse_answers)
+                          parse_answers, redact_pii)
 
 logger = logging.getLogger(__name__)
 
@@ -211,7 +211,7 @@ def collect(models: list[str], out: Path) -> None:
                 else:
                     questions, _ = build_questions(current, provenance, vocab)
                     wrong = {}
-                state = {"document_text": row[8][: settings.judge_text_chars]}
+                state = {"document_text": redact_pii(row[8][: settings.judge_text_chars])}
                 for model in models:
                     if (set_name, str(doc_id), model) in done:
                         continue
