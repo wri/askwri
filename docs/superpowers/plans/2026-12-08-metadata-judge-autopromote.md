@@ -2888,8 +2888,9 @@ State: `const [judged, setJudged] = useState<JudgePromotedItem[]>([])`. In `load
       </Heading>
       <Text style={{ fontSize: 13, color: '#595959', marginBottom: 8 }}>
         These went live automatically because the metadata judge was confident
-        every extracted field is right. Lowest scores first: open one, check its
-        fields, and press Confirm (or correct a field) to mark it human-checked.
+        about the four fields it checks (title, English title, authors, DOI).
+        Lowest scores first: open one, check its fields, and press Confirm (or
+        correct a field) to mark it human-checked.
       </Text>
       {judged.length === 0 ? (
         <Text style={{ color: '#555', marginBottom: 24 }}>
@@ -3164,15 +3165,16 @@ git commit -m "feat(judge): editor shows per-field judge probabilities and Confi
       PDF text (parse), detect the language, write summaries, suggest tags
       (classify), index the document for search (embed), a quality gate
       (publish) that records an extraction-confidence score, and a metadata
-      check (judge). The judge is a decision model that checks each extracted
-      field (title, English title, authors, DOI, year, type and office) against
-      the document&apos;s own text. When it is confident every field is right,
-      the document goes live automatically and is listed on the Review page
-      under &quot;Judge-promoted, not human-checked&quot; for a spot-check.
-      Otherwise it waits in needs_review for a person, and so does any document
-      whose text extracted poorly. Fields a person has set by hand are never
-      second-guessed by the judge. If a stage fails it retries automatically
-      before the document is marked error.
+      check (judge). The judge is a decision model that checks four extracted
+      fields against the document&apos;s own text: title, English title, authors
+      and DOI. When it is confident all four are right, the document goes live
+      automatically and is listed on the Review page under
+      &quot;Judge-promoted, not human-checked&quot; for a spot-check. Otherwise it
+      waits in needs_review for a person, and so does any document whose text
+      extracted poorly. The judge does not check publication year, document type
+      or office — those are classifications, left to a person — and it never
+      second-guesses a field a person has set by hand. If a stage fails it
+      retries automatically before the document is marked error.
     </p>
 ```
 
@@ -3194,8 +3196,10 @@ git commit -m "feat(judge): editor shows per-field judge probabilities and Confi
       The metadata judge promoted it. It is listed on the Review page under
       &quot;Judge-promoted, not human-checked&quot;, weakest scores first. Open
       it, check the fields, and press Confirm, or correct a field (saving an
-      edit also marks it checked). To take it out of search, Withdraw it as
-      usual. URL and publication date are not extracted from the PDF, so a
+      edit also marks it checked). The judge checked the title, English title,
+      authors and DOI only — publication year, document type and office are
+      worth a look while you are there. To take it out of search, Withdraw it
+      as usual. URL and publication date are not extracted from the PDF, so a
       judge-promoted document may still need them filled in.
     </p>
 ```
@@ -3206,7 +3210,7 @@ git commit -m "feat(judge): editor shows per-field judge probabilities and Confi
   needs_review: {
     color: '#8a5a15',
     bg: '#fdf3e0',
-    help: 'Waiting for a person: the metadata judge was not confident every extracted field is right, or the PDF text extracted poorly. Not publicly searchable until someone promotes it.',
+    help: 'Waiting for a person: the metadata judge was not confident the title, English title, authors and DOI are right, or the PDF text extracted poorly. Not publicly searchable until someone promotes it.',
   },
   searchable: {
     color: '#0A6640',
@@ -3285,7 +3289,8 @@ results in `evaluation/judge/`. Backfill: `python -m worker.judge_backlog
 
 publish never promotes a NEW document (issue #310): it lands at needs_review.
 The next stage, judge (worker/stages/judge.py), may promote it when the
-metadata judge is confident every extracted field is right; otherwise only a
+metadata judge is confident about the four fields it checks (title, English
+title, authors, DOI); otherwise only a
 human promote (admin UI → /api/admin/documents/[id]/status, which also
 triggers /reindex) makes it searchable.
 ```
