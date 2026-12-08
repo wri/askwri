@@ -47,7 +47,7 @@ Per design §20 lean-core cut:
 
 ## 3. Schema — Phase 0's 11 tables
 
-Phase 0 migration history (TypeORM raw-SQL under `src/db/migrations/`): `1781280000000` (initial 11 tables), `1781290000000` (`corpus_order` column + index), `1781300000000` (open-job unique index + FK cascade), `1781310000000` (keyword-lane tables), `1781320000000` (authors/url/date_published columns, title/summary data fixes, content-hash dedup index, drops dead `abstract`), `1781330000000` (`metadata_source` provenance), `1781340000000` (`metadata_source` key normalization). That is not the whole set — 27 migrations exist; run `ls src/db/migrations/` for the authoritative list. Tables added after Phase 0 are covered where they are used rather than here: keyword lane `keyword_vocab`/`keyword_corpus_stats` (§5), `document_relations` (§12), and the topic-taxonomy set `tag_aliases`/`tag_embeddings`/`reclassify_jobs` plus the `tags` extensions (`parent_tag_id`, `description`, `needs_reembed`, migration `1787160000000`) in [admin-guide.md](admin-guide.md) §2.1. `search_vocab` (migration `1787480000000`) is query-expansion support — Python-owned, retrieval workstream, not DMS metadata.
+Phase 0 migration history (TypeORM raw-SQL under `src/db/migrations/`): `1781280000000` (initial 11 tables), `1781290000000` (`corpus_order` column + index), `1781300000000` (open-job unique index + FK cascade), `1781310000000` (keyword-lane tables), `1781320000000` (authors/url/date_published columns, title/summary data fixes, content-hash dedup index, drops dead `abstract`), `1781330000000` (`metadata_source` provenance), `1781340000000` (`metadata_source` key normalization). That is not the whole set — 29 migrations exist; run `ls src/db/migrations/` for the authoritative list. Tables added after Phase 0 are covered where they are used rather than here: keyword lane `keyword_vocab`/`keyword_corpus_stats` (§5), `document_relations` (§12), and the topic-taxonomy set `tag_aliases`/`tag_embeddings`/`reclassify_jobs` plus the `tags` extensions (`parent_tag_id`, `description`, `needs_reembed`, migration `1787160000000`) in [admin-guide.md](admin-guide.md) §2.1. `search_vocab` (migration `1787480000000`) is query-expansion support — Python-owned, retrieval workstream, not DMS metadata.
 
 ### Write ownership rule
 
@@ -205,7 +205,7 @@ The original Phase 1 prediction in this section was partially wrong. Actual outc
 
 ### 10.1 Overview
 
-Phase 1 ships a persistent ingestion worker (`search-service/worker/`) that drives every new document through a six-stage pipeline: parse → language → summarize → classify → embed → publish. Two intake paths feed it: S3/local file drop and a CSV import API.
+Phase 1 ships a persistent ingestion worker (`search-service/worker/`) that drives every new document through a seven-stage pipeline: parse → language → summarize → classify → embed → publish → judge (`STAGE_ORDER` in `search-service/worker/stages/__init__.py`). Two intake paths feed it: S3/local file drop and a CSV import API.
 
 ### 10.2 Intake paths
 
@@ -765,7 +765,7 @@ contain is written as NULL rather than becoming a new dropdown option
 | Surface | Contents | Use it when |
 |---|---|---|
 | catalog `meta.dms` | 16 keys, §5 | any research-UI field — this is the authoritative one |
-| `documents` (admin detail) | all 22 columns | admin/ops work, exports |
+| `documents` (admin detail) | all 23 columns | admin/ops work, exports |
 | `/query` result `metadata` | `node_metadata`, §13.6 | citation rendering only — never for catalog fields |
 | catalog `meta.metadata` | raw `source_metadata.metadata` JSON string | back-compat only |
 

@@ -72,9 +72,8 @@ metadata extraction, summaries, tagging). `OPENAI_API_KEY` in
 `search-service/.env` or `search-service/.env.local` covers it (the bootstrap
 does not write it).
 Postgres state expected: all migrations applied — currently through
-`1781340000000` (sparse lane, authors/url/date columns, metadata-provenance
-`metadata_source` + key normalization) — and the sparse backfill run (see §7
-reset recipes if your db predates this).
+`1796688000000` (metadata judge; `src/db/migrations/` is the live list) — and the
+sparse backfill run (see §7 reset recipes if your db predates this).
 
 Cannot be tested locally (deploy-only surface):
 
@@ -123,9 +122,9 @@ and the merge process use:
 
 | Command                    | What it covers                                                                                                | Expected                               |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
-| `npm test`                 | app tier (Jest, jsdom; DB suites run via `.env.test.local`)                                                   | 33 suites / 260 tests passed, 0 failed |
-| `npm run test:db`          | the `*.db.test.ts` suites only, serialized with `--runInBand` (they share the docker pg and race in parallel) | 14 suites / 99 tests                   |
-| `npm run test:python`      | search-service + worker; DB-gated suites create **scratch databases** (`askwri_*_test`) and never touch `qa`  | 140 pass, 1 skipped                    |
+| `npm test`                 | app tier (Jest, jsdom; DB suites run via `.env.test.local`)                                                   | green, 0 failed                        |
+| `npm run test:db`          | the `*.db.test.ts` suites only, serialized with `--runInBand` (they share the docker pg and race in parallel) | green, 0 failed                        |
+| `npm run test:python`      | search-service + worker; DB-gated suites create **scratch databases** (`askwri_*_test`) and never touch `qa`  | green, 1 skipped                       |
 | `npm run lint`             | eslint                                                                                                        | clean                                  |
 | `npx next build --webpack` | prod build (**not** plain `next build` — Turbopack panics on the `search-service/venv` symlink)               | green                                  |
 
