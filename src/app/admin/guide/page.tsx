@@ -134,11 +134,12 @@ const GuidePage = () => (
     </h2>
     <p style={{ marginBottom: 8 }}>
       <strong>Review queue</strong> — documents the pipeline flagged for human
-      review, usually because the PDF text didn&apos;t extract cleanly. A
-      corpus-health panel at the top shows worker status, counts by status and
-      language, and documents missing a required rendition. Promote moves a
-      document to searchable; Re-ingest re-queues it for another pass through
-      the pipeline.
+      review, because the metadata judge was not confident about the extracted
+      fields or the PDF text didn&apos;t extract cleanly, plus judge-promoted
+      documents waiting for a spot-check. A corpus-health panel at the top shows
+      worker status, counts by status and language, and documents missing a
+      required rendition. Promote moves a document to searchable; Re-ingest
+      re-queues it for another pass through the pipeline.
     </p>
     <p style={{ marginBottom: 8 }}>
       <strong>Documents</strong> — the full catalog. Filter by status, language,
@@ -267,13 +268,20 @@ const GuidePage = () => (
       The ingestion pipeline &amp; re-ingest
     </h2>
     <p style={{ marginBottom: 8 }}>
-      Once a PDF is uploaded, the worker moves it through six stages: read the
+      Once a PDF is uploaded, the worker moves it through seven stages: read the
       PDF text (parse), detect the language, write summaries, suggest tags
-      (classify), index the document for search (embed), and a final quality
-      gate (publish) that records an extraction-confidence score. Every document
-      then waits in needs_review — nothing goes live until a person reviews and
-      promotes it. If a stage fails it retries automatically before the document
-      is marked error.
+      (classify), index the document for search (embed), a quality gate
+      (publish) that records an extraction-confidence score, and a metadata
+      check (judge). The judge is a decision model that checks four extracted
+      fields against the document&apos;s own text: title, English title, authors
+      and DOI. When it is confident all four are right, the document goes live
+      automatically and is listed on the Review page under &quot;Judge-promoted,
+      not human-checked&quot; for a spot-check. Otherwise it waits in
+      needs_review for a person, and so does any document whose text extracted
+      poorly. The judge does not check publication year, document type or office
+      — those are classifications, left to a person — and it never
+      second-guesses a field a person has set by hand. If a stage fails it
+      retries automatically before the document is marked error.
     </p>
     <p>
       Re-ingesting a document runs it through this pipeline again. AI-written
@@ -334,10 +342,25 @@ const GuidePage = () => (
       <strong>What does confidence mean?</strong>
     </p>
     <p style={{ marginBottom: 12 }}>
-      Extraction confidence is a score from 0 to 1 for how cleanly the PDF text
-      was extracted. All documents wait in needs_review for a human check before
-      they go live; a score below 0.7 is a signal to look extra closely at the
-      extracted text and metadata.
+      There are two scores. Extraction confidence (0 to 1) is how cleanly the
+      PDF text was extracted; below 0.7 the document always waits in
+      needs_review for a person. The judge score (0 to 1) is the metadata
+      judge&apos;s probability that the weakest extracted field is correct; at
+      or above its threshold the document is promoted automatically. A
+      document&apos;s page shows the judge&apos;s probability for every field.
+    </p>
+    <p style={{ marginBottom: 4 }}>
+      <strong>A document went live without anyone promoting it.</strong>
+    </p>
+    <p style={{ marginBottom: 12 }}>
+      The metadata judge promoted it. It is listed on the Review page under
+      &quot;Judge-promoted, not human-checked&quot;, weakest scores first. Open
+      it, check the fields, and press Confirm, or correct a field (saving an
+      edit also marks it checked). The judge checked the title, English title,
+      authors and DOI only — publication year, document type and office are
+      worth a look while you are there. To take it out of search, Withdraw it as
+      usual. URL and publication date are not extracted from the PDF, so a
+      judge-promoted document may still need them filled in.
     </p>
     <p style={{ marginBottom: 4 }}>
       <strong>Who can do what?</strong>

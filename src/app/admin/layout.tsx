@@ -9,7 +9,7 @@ const NAV = [
   {
     href: '/admin/review',
     label: 'Review queue',
-    help: 'Documents flagged for human review (low extraction confidence or worker errors). Promote to make them searchable, or re-ingest to retry.',
+    help: 'Documents waiting for a person (the metadata judge was not confident, the PDF parsed poorly, or the worker failed), plus judge-promoted documents to spot-check. Promote to make them searchable, or re-ingest to retry.',
   },
   {
     href: '/admin/documents',
@@ -29,7 +29,7 @@ const NAV = [
   {
     href: '/admin/upload',
     label: 'Upload',
-    help: 'Upload PDFs to the intake queue. The ingestion worker registers and processes them (parse → language → summarize → classify → embed → publish).',
+    help: 'Upload PDFs to the intake queue. The ingestion worker registers and processes them (parse → language → summarize → classify → embed → publish → judge).',
   },
   {
     href: '/admin/guide',

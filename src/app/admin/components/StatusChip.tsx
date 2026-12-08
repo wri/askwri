@@ -22,12 +22,12 @@ export const STATUS_META: Record<
   needs_review: {
     color: '#8a5a15',
     bg: '#fdf3e0',
-    help: 'Waiting for human review — every ingested document lands here. Not publicly searchable until a person reviews and promotes it.',
+    help: 'Waiting for a person: the metadata judge was not confident the title, English title, authors and DOI are right, or the PDF text extracted poorly. Not publicly searchable until someone promotes it.',
   },
   searchable: {
     color: '#0A6640',
     bg: '#e4f2ea',
-    help: 'Live in the public search corpus — users can find and read it.',
+    help: 'Live in the public search corpus — users can find and read it. Promoted by a person, or automatically by the metadata judge (see the Review page).',
   },
   withdrawn: {
     color: '#C11101',

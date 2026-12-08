@@ -321,7 +321,7 @@ const UploadPage = () => {
     <Box>
       <Heading size='lg' style={{ marginBottom: 8 }}>
         Upload PDFs to intake{' '}
-        <Tooltip help='Uploaded PDFs are placed in the S3 intake/ queue. The ingestion worker (a separate process) polls every ~10s, computes a content hash for dedup, registers a draft documents row, and drives the file through parse → language → summarize → classify → embed → publish. If the worker is not running, files sit in intake/ unprocessed — check the worker status panel below.'>
+        <Tooltip help='Uploaded PDFs are placed in the S3 intake/ queue. The ingestion worker (a separate process) polls every ~10s, computes a content hash for dedup, registers a draft documents row, and drives the file through parse → language → summarize → classify → embed → publish → judge. If the worker is not running, files sit in intake/ unprocessed — check the worker status panel below.'>
           How does upload work?
         </Tooltip>
       </Heading>
