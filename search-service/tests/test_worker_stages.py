@@ -3720,3 +3720,216 @@ class TestParseLLMExtraction:
         assert title == self._FAKE_EXTRACTION["title"], "extraction still wrote the column"
         assert status == "processing", "stage advanced normally despite audit failure"
         assert n == 0, "the failed audit write left no row"
+
+# ---------------------------------------------------------------------------
+# --- judge stage ---
+# ---------------------------------------------------------------------------
+
+_JUDGE_FIELDS = {
+    "title": "Business Air Travel and Climate",
+    "title_en": "Business Air Travel and Climate",
+    "authors": "Hernandez, Mindy; Xu, Shengyin",
+    "doi": "10.46830/wriwp.20.00148",
+    "year_published": 2021,
+    "article_type": "Working Paper",
+    "wri_primary_office": "WRI Global",
+}
+
+
+def _insert_judge_document(conn, *, external_id, status="needs_review",
+                           extraction_confidence=1.0, metadata_source=None, text="Cover page text."):
+    """A documents row with all seven extracted fields set (provenance 'llm'
+    unless overridden) plus its document_texts row; returns the id."""
+    ms = metadata_source if metadata_source is not None else {f: "llm" for f in _JUDGE_FIELDS}
+    row = conn.execute(
+        """INSERT INTO documents
+               (external_id, s3_key, status, extraction_confidence, metadata_source,
+                title, title_en, authors, doi, year_published, article_type, wri_primary_office)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+        (external_id, f"documents/{external_id}.pdf", status, extraction_confidence, Jsonb(ms),
+         *_JUDGE_FIELDS.values()),
+    ).fetchone()
+    if text is not None:
+        conn.execute(
+            """INSERT INTO document_texts (document_id, full_text, char_count, page_boundaries)
+               VALUES (%s, %s, %s, %s)""",
+            (row[0], text, len(text), Jsonb([{"page": 1, "end_pos": len(text)}])),
+        )
+    conn.commit()
+    return row[0]
+
+
+def _fake_ask(ps=None, calls=None, served="typesafe/jev-1.14", raises=None):
+    """Stand-in for worker.judge_client.ask: every asked field gets ps[field]
+    (default 0.95)."""
+    def ask(state, questions, model=None):
+        if calls is not None:
+            calls.append({"state": state, "questions": questions})
+        if raises is not None:
+            raise raises
+        return {"model": served, "answers": {
+            f: {"type": "noul", "noul": (ps or {}).get(f, 0.95)} for f in questions}}
+    return ask
+
+
+@pytest.fixture
+def judge_env(monkeypatch):
+    monkeypatch.setenv("JUDGE_THRESHOLD", "0.7")
+    monkeypatch.setenv("JUDGE_AUTOPROMOTE", "true")
+    monkeypatch.delenv("SEARCH_SERVICE_URL", raising=False)
+    from app.config import get_settings
+    get_settings.cache_clear()
+    reindexed = []
+    monkeypatch.setattr("worker.stages.judge._refresh_passage_context",
+                        lambda external_id: reindexed.append(external_id))
+    return reindexed
+
+
+def _judge_state(db_url, doc_id):
+    with psycopg.connect(db_url) as conn:
+        doc = conn.execute("SELECT status, verified_by FROM documents WHERE id=%s",
+                           (doc_id,)).fetchone()
+        rows = conn.execute(
+            """SELECT score, threshold, promoted, error, fields, model
+               FROM metadata_judgments WHERE document_id=%s ORDER BY created_at""",
+            (doc_id,)).fetchall()
+        audits = conn.execute(
+            """SELECT source, action, before, after FROM audit_log
+               WHERE entity_id=%s AND source='judge'""", (doc_id,)).fetchall()
+    return doc, rows, audits
+
+
+class TestJudgeStage:
+
+    def test_confident_doc_is_promoted_and_marked(self, stages_test_db, monkeypatch, judge_env):
+        with psycopg.connect(stages_test_db) as conn:
+            doc_id = _insert_judge_document(conn, external_id="judge-pass")
+        calls = []
+        monkeypatch.setattr("worker.judge_client.ask", _fake_ask(calls=calls))
+
+        from worker.stages.judge import run
+        assert run(doc_id) is None
+
+        doc, rows, audits = _judge_state(stages_test_db, doc_id)
+        assert doc == ("searchable", "judge")
+        assert len(rows) == 1
+        score, threshold, promoted, error, fields, model = rows[0]
+        assert float(score) == 0.95 and float(threshold) == 0.7 and promoted is True
+        assert error is None and model == "typesafe/jev-1.14"
+        assert fields["authors"] == {"value": "Hernandez, Mindy; Xu, Shengyin", "p": 0.95}
+        assert len(audits) == 1
+        assert audits[0][1] == "lifecycle"
+        assert audits[0][2] == {"status": "needs_review"}
+        assert audits[0][3]["status"] == "searchable" and audits[0][3]["score"] == 0.95
+        assert judge_env == ["judge-pass"], "promotion refreshes the passage context"
+        assert calls[0]["state"] == {"document_text": "Cover page text."}
+
+    def test_one_weak_field_holds_the_doc(self, stages_test_db, monkeypatch, judge_env):
+        with psycopg.connect(stages_test_db) as conn:
+            doc_id = _insert_judge_document(conn, external_id="judge-weak")
+        monkeypatch.setattr("worker.judge_client.ask", _fake_ask(ps={"authors": 0.41}))
+
+        from worker.stages.judge import run
+        run(doc_id)
+
+        doc, rows, audits = _judge_state(stages_test_db, doc_id)
+        assert doc == ("needs_review", None)
+        assert float(rows[0][0]) == 0.41 and rows[0][2] is False
+        assert audits == [] and judge_env == []
+
+    def test_score_equal_to_threshold_promotes(self, stages_test_db, monkeypatch, judge_env):
+        with psycopg.connect(stages_test_db) as conn:
+            doc_id = _insert_judge_document(conn, external_id="judge-edge")
+        monkeypatch.setattr("worker.judge_client.ask", _fake_ask(ps={"doi": 0.7}))
+
+        from worker.stages.judge import run
+        run(doc_id)
+
+        assert _judge_state(stages_test_db, doc_id)[0][0] == "searchable"
+
+    def test_autopromote_off_records_only(self, stages_test_db, monkeypatch, judge_env):
+        monkeypatch.setenv("JUDGE_AUTOPROMOTE", "false")
+        from app.config import get_settings
+        get_settings.cache_clear()
+        with psycopg.connect(stages_test_db) as conn:
+            doc_id = _insert_judge_document(conn, external_id="judge-off")
+        monkeypatch.setattr("worker.judge_client.ask", _fake_ask())
+
+        from worker.stages.judge import run
+        run(doc_id)
+
+        doc, rows, _ = _judge_state(stages_test_db, doc_id)
+        assert doc[0] == "needs_review"
+        assert float(rows[0][0]) == 0.95 and rows[0][2] is False
+
+    def test_trusted_fields_are_not_asked(self, stages_test_db, monkeypatch, judge_env):
+        ms = {f: "llm" for f in _JUDGE_FIELDS} | {"authors": "human", "doi": "external"}
+        with psycopg.connect(stages_test_db) as conn:
+            doc_id = _insert_judge_document(conn, external_id="judge-trusted", metadata_source=ms)
+        calls = []
+        monkeypatch.setattr("worker.judge_client.ask", _fake_ask(calls=calls))
+
+        from worker.stages.judge import run
+        run(doc_id)
+
+        assert "authors" not in calls[0]["questions"] and "doi" not in calls[0]["questions"]
+        fields = _judge_state(stages_test_db, doc_id)[1][0][4]
+        assert fields["authors"] == {"skipped": "human"}
+        assert fields["doi"] == {"skipped": "external"}
+
+    def test_api_error_holds_and_records(self, stages_test_db, monkeypatch, judge_env):
+        from worker.judge import JudgeError
+        with psycopg.connect(stages_test_db) as conn:
+            doc_id = _insert_judge_document(conn, external_id="judge-err")
+        monkeypatch.setattr("worker.judge_client.ask",
+                            _fake_ask(raises=JudgeError("OpenRouter HTTP 403: budget")))
+
+        from worker.stages.judge import run
+        assert run(doc_id) is None, "a judge failure never fails the job"
+
+        doc, rows, _ = _judge_state(stages_test_db, doc_id)
+        assert doc[0] == "needs_review"
+        assert rows[0][0] is None and rows[0][2] is False
+        assert rows[0][3] == "OpenRouter HTTP 403: budget"
+
+    def test_unavailable_writes_nothing(self, stages_test_db, monkeypatch, judge_env):
+        from worker.judge import JudgeUnavailable
+        with psycopg.connect(stages_test_db) as conn:
+            doc_id = _insert_judge_document(conn, external_id="judge-nokey")
+        monkeypatch.setattr("worker.judge_client.ask",
+                            _fake_ask(raises=JudgeUnavailable("OPENROUTER_API_KEY not set")))
+
+        from worker.stages.judge import run
+        run(doc_id)
+
+        doc, rows, _ = _judge_state(stages_test_db, doc_id)
+        assert doc[0] == "needs_review" and rows == []
+
+    @pytest.mark.parametrize("status", ["searchable", "withdrawn", "processing"])
+    def test_only_needs_review_is_judged(self, stages_test_db, monkeypatch, judge_env, status):
+        with psycopg.connect(stages_test_db) as conn:
+            doc_id = _insert_judge_document(conn, external_id=f"judge-{status}", status=status)
+        calls = []
+        monkeypatch.setattr("worker.judge_client.ask", _fake_ask(calls=calls))
+
+        from worker.stages.judge import run
+        run(doc_id)
+
+        doc, rows, _ = _judge_state(stages_test_db, doc_id)
+        assert doc[0] == status and rows == [] and calls == []
+
+    def test_poor_parse_is_left_for_a_person(self, stages_test_db, monkeypatch, judge_env):
+        with psycopg.connect(stages_test_db) as conn:
+            doc_id = _insert_judge_document(conn, external_id="judge-lowconf",
+                                            extraction_confidence=0.5)
+        calls = []
+        monkeypatch.setattr("worker.judge_client.ask", _fake_ask(calls=calls))
+
+        from worker.stages.judge import run
+        run(doc_id)
+
+        assert calls == [] and _judge_state(stages_test_db, doc_id)[1] == []
+
+    def test_judge_is_the_last_stage(self):
+        from worker.stages import STAGE_ORDER
+        assert STAGE_ORDER[-2:] == ["publish", "judge"]

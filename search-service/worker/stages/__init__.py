@@ -6,7 +6,7 @@ from psycopg.types.json import Jsonb
 
 logger = logging.getLogger(__name__)
 
-STAGE_ORDER = ["parse", "language", "summarize", "classify", "embed", "publish"]
+STAGE_ORDER = ["parse", "language", "summarize", "classify", "embed", "publish", "judge"]
 
 _REGISTRY: Dict[str, Callable] = {}
 
@@ -25,7 +25,7 @@ def run_stage(name: str, document_id) -> str | None:
     pulling LLM/S3 deps (keeps queue unit tests hermetic).
     """
     if name not in _REGISTRY:
-        from worker.stages import parse, language, summarize, classify, embed, publish  # noqa: F401
+        from worker.stages import parse, language, summarize, classify, embed, publish, judge  # noqa: F401
     return _REGISTRY[name](document_id)
 
 
