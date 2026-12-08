@@ -16,9 +16,6 @@ Prior decisions this spec bounds:
 - 2026-10-01 MCP surface design §5: "No per-person identity, by decision." Unchanged for
   MCP. This spec adds per-person identity to the web app only.
 
-The product vision (`docs/AskWRI-Product-Vision-2026-2028.docx`) assumes identity for H1/H2
-features: the judgment loop from named experts, permalinks, dossiers, workspaces. This
-spec is the foundation those build on. Beyond attribution, nothing consumes identity yet.
 
 ## Decisions
 
