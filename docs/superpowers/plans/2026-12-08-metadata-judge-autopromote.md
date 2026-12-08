@@ -1925,6 +1925,328 @@ git commit -m "eval(judge): calibrate on production's human-reviewed docs; set t
 
 ---
 
+### Task 9a: Redact PII from judge prompts (found by the Task 9 gate)
+
+The 2026-12-08 collection hit OpenRouter's Sensitive Info Guardrail: 46 of the 140
+calibration documents and 30 of the backlog documents attempted were rejected with
+`403 Request blocked by content filter: [EMAIL|PHONE|CREDIT_CARD|IP_ADDRESS]`. The
+guardrail is account-wide and blocks in the request path, so those documents would be
+unjudgeable in the shipped pipeline too, not just in calibration. Redacting the spans
+from the prompt before sending fixes both, and keeps PII out of the request: nothing
+the judge decides (title, authors, DOI, year, type, office) lives in an email address,
+an IP, an SSN or a card-like digit run.
+
+This is a deliberate departure from the documented state (`first 12,000 characters of
+full_text`, spec §3.3): the state is still that window, with PII spans replaced by
+`[REDACTED]`.
+
+Phone numbers are NOT redacted in this task: the detectors overlap (a phone pattern
+greedy enough to pass OpenRouter also eats years and page ranges), so the probe in
+Step 5 measures what is left and a follow-up task adds only what is still needed.
+
+**Files:**
+- Modify: `search-service/worker/judge.py` (patterns + `redact_pii`)
+- Modify: `search-service/worker/stages/judge.py` (build the state through it)
+- Modify: `search-service/worker/judge_calibrate.py` (build the state through it)
+- Test: `search-service/tests/test_judge_unit.py`
+
+- [ ] **Step 1: Write the failing tests** (append to `search-service/tests/test_judge_unit.py`)
+
+```python
+class TestRedactPii:
+    def test_hides_an_email(self):
+        assert redact_pii("Contact: a.b@wri.org for details") == "Contact: [REDACTED] for details"
+
+    def test_hides_an_ip_address(self):
+        assert redact_pii("server 10.0.0.12 answered") == "server [REDACTED] answered"
+
+    def test_hides_an_ssn_shaped_run(self):
+        assert redact_pii("id 123-45-6789 on file") == "id [REDACTED] on file"
+
+    @pytest.mark.parametrize("card", ["4111111111111111", "4111 1111 1111 1111", "4111-1111-1111-1111"])
+    def test_hides_a_card_like_run(self, card):
+        assert redact_pii(f"card {card} end") == "card [REDACTED] end"
+
+    def test_keeps_metadata_the_judge_reads(self):
+        text = ("Business Air Travel and Climate (2021). DOI 10.46830/wriwp.20.00148. "
+                "Hernandez, Mindy; Xu, Shengyin. Pages 2019, 2020, 2021 are cited.")
+        assert redact_pii(text) == text
+```
+
+Add `redact_pii` to the module's imports at the top of the test file.
+
+- [ ] **Step 2: Run to confirm failure**
+
+```bash
+cd search-service
+```
+```bash
+./venv/bin/python -m pytest tests/test_judge_unit.py -k RedactPii -v
+```
+Expected: FAIL — `ImportError: cannot import name 'redact_pii'`.
+
+- [ ] **Step 3: Implement in `search-service/worker/judge.py`** (after `TRUSTED_SOURCES`)
+
+```python
+# OpenRouter's Sensitive Info Guardrail blocks (403) any request whose state carries
+# an email, phone, card-like digit run or IP address. None of those spans matter to a
+# metadata verdict, so they are replaced before the call.
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+# 13-19 digits, with optional single spaces/hyphens: card numbers, and long ids.
+_CARD_RE = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")
+
+
+def redact_pii(text: str) -> str:
+    """Replace the spans the guardrail blocks. Metadata the judge reads survives:
+    a DOI's periods, years, page ranges and author lists are left untouched."""
+    for pattern in (_EMAIL_RE, _IP_RE, _SSN_RE, _CARD_RE):
+        text = pattern.sub("[REDACTED]", text)
+    return text
+```
+
+Add `import re` to the module's imports (it has none today).
+
+- [ ] **Step 4: Use it where the state is built**
+
+`search-service/worker/stages/judge.py`:
+
+```python
+            body = judge_client.ask(
+                {"document_text": redact_pii(text_row[0][: settings.judge_text_chars])}, questions)
+```
+
+`search-service/worker/judge_calibrate.py`:
+
+```python
+                state = {"document_text": redact_pii(row[8][: settings.judge_text_chars])}
+```
+
+Both import `redact_pii` from `worker.judge`.
+
+- [ ] **Step 5: Probe the documents that were blocked, against production (read-only)**
+
+Write a scratch script (NOT committed) under
+`.superpowers/sdd/2026-12-08-metadata-judge-autopromote/probe.py` that, for up to 8
+document ids whose recorded error mentions `content filter`:
+reads `document_texts.full_text` with `SET TRANSACTION READ ONLY`, builds the same
+state the stage would (redacted, same window), sends ONE Decisions call with
+`typesafe/jev-1.14`, and prints only `<uuid> ok` or `<uuid> error <label>` — never
+document text, never the key.
+
+```bash
+./scripts/with-remote-env.sh production ./scripts/with-worker-key.sh production bash -c 'cd search-service && ./venv/bin/python ../.superpowers/sdd/2026-12-08-metadata-judge-autopromote/probe.py'
+```
+
+Expected: every probed document returns `ok`. If any still returns `error [PHONE]`,
+report it — do not add a phone pattern on a guess.
+
+- [ ] **Step 6: Run the tests**
+
+```bash
+./venv/bin/python -m pytest tests/test_judge_unit.py -v
+```
+Expected: all PASS, including the new `TestRedactPii`.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add search-service/worker/judge.py search-service/worker/stages/judge.py search-service/worker/judge_calibrate.py search-service/tests/test_judge_unit.py
+```
+```bash
+git commit -m "fix(judge): redact PII from the judge's state, the OpenRouter guardrail blocks it" -m "Pi-Session: 01a254b7-dc64-7531-b421-747e7482e9af"
+```
+
+---
+
+### Task 9b: Narrow the judge to the fields it can verify, and set the shipped settings
+
+The 2026-12-08 collection (`evaluation/judge/calibration-baseline-2026-12-08.md`) shows
+the per-field reality: `doi` separates almost perfectly (mean p 0.01 when a human corrected
+it, 0.97 when not), `title`/`title_en` nearly as well, while `wri_primary_office` barely
+separates (0.33 vs 0.58), `article_type` and `authors`/`year_published` separate weakly.
+With all seven fields in the score, no threshold clears 20% of the calibration set inside
+the 10% error budget for either model (best: clef-flash 22.7% at T=0.70).
+
+**Decision (user, 2026-12-08):** ship the narrow judge. It asks `title`, `title_en`,
+`authors`, `doi` and records the other three as not judged. At T=0.70 with
+`cloudflare/clef-flash` that is 7% of promoted documents with a wrong judged field and
+57% of the backlog promoted (293 of 517); dropping `authors` too would be 2% and 64%.
+The 10% error budget now applies to the judged fields; `year_published`,
+`article_type` and `wri_primary_office` are unchecked by design and are what the
+spot-check list exists for.
+
+**Files:**
+- Modify: `search-service/worker/judge.py` (`JUDGE_FIELDS`, `NOT_JUDGED`, `build_questions`)
+- Modify: `search-service/worker/judge_calibrate.py` (label set follows the judged fields)
+- Modify: `search-service/app/config.py` (`judge_model`, `judge_threshold`)
+- Test: `search-service/tests/test_judge_unit.py`, `search-service/tests/test_judge_calibrate.py`
+
+- [ ] **Step 1: Scope constants in `worker/judge.py`** (after `FIELDS`)
+
+```python
+# The fields the judge asks about. The rest are recorded as not judged: they are
+# classifications the model cannot verify from 12k characters (office ~78% accurate
+# in the October System One research), and they are what the spot-check list is for.
+JUDGE_FIELDS = ["title", "title_en", "authors", "doi"]
+NOT_JUDGED = [f for f in FIELDS if f not in JUDGE_FIELDS]
+```
+
+- [ ] **Step 2: Skip them in `build_questions`** — replace the loop head and trust check in
+`build_questions` so a not-judged field is skipped before the trust check, and
+`parse_answers`'s caller is unchanged:
+
+```python
+    for f in FIELDS:
+        if f in NOT_JUDGED:
+            skipped[f] = "not judged"
+            continue
+        source = (provenance or {}).get(f)
+        if source in TRUSTED_SOURCES:
+            skipped[f] = source
+            continue
+```
+
+- [ ] **Step 3: Tests** (append to `tests/test_judge_unit.py`)
+
+```python
+class TestJudgedScope:
+    def test_only_the_four_verifiable_fields_are_asked(self):
+        questions, skipped = build_questions(_VALUES, {}, None)
+        assert list(questions) == ["title", "title_en", "authors", "doi"]
+        assert skipped == {"year_published": "not judged", "article_type": "not judged",
+                           "wri_primary_office": "not judged"}
+
+    def test_fetched_fields_keep_their_provenance_reason(self):
+        _, skipped = build_questions(_VALUES, {"doi": "human"}, None)
+        assert skipped["doi"] == "human"
+```
+
+- [ ] **Step 4: Calibration labels follow the judged fields** — in
+`worker/judge_calibrate.py`, `reconstruct` returns `wrong` for every field in `FIELDS`,
+and `collect` writes `doc_wrong = any(wrong.values())`, which would score unjudged fields
+against the budget. Import `JUDGE_FIELDS` and, in `collect`, restrict the labels to the
+fields actually asked:
+
+```python
+                    wrong = {f: v for f, v in case["wrong"].items() if f in questions}
+```
+
+and in `report`, leave `field_reliability` as it is (it already only sees judged fields).
+Add a test asserting a document whose only correction is `article_type` is not counted as
+wrong.
+
+- [ ] **Step 5: Ship settings** in `search-service/app/config.py`
+
+```python
+    judge_model: str = "cloudflare/clef-flash"   # calibrated: evaluation/judge/calibration-2026-12-08.md
+    judge_threshold: float = 0.7                 # calibrated: same report
+```
+
+- [ ] **Step 6: Run the tests**
+
+```bash
+cd search-service
+```
+```bash
+./venv/bin/python -m pytest tests/test_judge_unit.py tests/test_judge_calibrate.py -v
+```
+```bash
+./venv/bin/python -m pytest tests/test_worker_stages.py -k Judge -v
+```
+Expected: all PASS. The stage tests pin `JUDGE_THRESHOLD=0.7` and do not care which fields
+are asked, but `test_trusted_fields_are_not_asked` must still see two skipped reasons.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add search-service/worker/judge.py search-service/worker/judge_calibrate.py search-service/app/config.py search-service/tests/test_judge_unit.py search-service/tests/test_judge_calibrate.py
+```
+```bash
+git commit -m "feat(judge): judge only the fields the model can verify; ship clef-flash at 0.7" -m "Pi-Session: 01a254b7-dc64-7531-b421-747e7482e9af"
+```
+
+---
+
+### Task 9c: Re-collect and record the shipped configuration's numbers
+
+- [ ] **Step 1: Fresh collection** (the old file's scores were measured on seven fields and
+without redaction; do not mix them)
+
+```bash
+./scripts/with-remote-env.sh production ./scripts/with-worker-key.sh production bash -c 'cd search-service && ./venv/bin/python -m worker.judge_calibrate collect --models cloudflare/clef-flash --out ../evaluation/judge/collect-2026-12-08-final.jsonl'
+```
+Expected: `calibration set 140 docs, backlog 517 docs` (counts move as production ingests).
+Takes 10-20 minutes. A 402/403 *budget* error means stop; a `content filter` error means the
+redaction missed a span — report it, do not rerun blindly.
+
+- [ ] **Step 2: Report and check**
+
+```bash
+./venv/bin/python -m worker.judge_calibrate report ../evaluation/judge/collect-2026-12-08-final.jsonl --out ../evaluation/judge/calibration-2026-12-08
+```
+Expected: recommended threshold 0.70 (or 0.65/0.75 — take what the curve says), doc-level
+error inside 10%, backlog clearance >= 20%, stop rule PASS. If the error rate is above 10%,
+stop and report the curve.
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add evaluation/judge search-service/app/config.py
+```
+```bash
+git commit -m "eval(judge): calibrate the narrow judge on production; record the shipped numbers" -m "Pi-Session: 01a254b7-dc64-7531-b421-747e7482e9af"
+```
+
+---
+
+### Task 12b: A CSV import clears the judge marker
+
+A metadata import writes fields as `metadata_source='external'` (`importDocuments.ts:770-780`)
+and never touches `verified_by`, so a person who corrects a judge-promoted document through
+the catalogue import leaves it sitting in "Judge-promoted, not human-checked" forever. A
+bulk import is a human edit: it clears the marker like any other.
+
+**Files:**
+- Modify: `src/db/queries/importDocuments.ts` (both update branches)
+- Test: `src/__tests__/import-documents.db.test.ts`
+
+- [ ] **Step 1: Failing test** — import an overwrite row (flat path) against a document with
+`verified_by='judge'` and assert `verified_by` is `'human'` afterwards; and the same for the
+fill-only-empty legacy path. Reuse the file's existing fixtures and helpers.
+
+- [ ] **Step 2: Implement** — in both places an existing document's fields are written
+(`docRepo.update({ id: existing.id }, updates)` at `importDocuments.ts:767` and `:849`), set
+the marker when the update carries real changes:
+
+```ts
+        // A person editing a judge-promoted document has now checked it.
+        if (existing.verifiedBy === 'judge') updates.verifiedBy = 'human'
+```
+
+Place it immediately before each `update` call, inside the same `if` that guarantees at
+least one field changed (both branches already have that guard: `hasRealChanges` for the
+flat path, `action === 'updated'` for the legacy path).
+
+- [ ] **Step 3: Run**
+
+```bash
+npm run test:db -- import-documents
+```
+Expected: PASS, new and existing.
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add src/db/queries/importDocuments.ts src/__tests__/import-documents.db.test.ts
+```
+```bash
+git commit -m "fix(judge): a catalogue CSV import clears the judge-promoted marker" -m "Pi-Session: 01a254b7-dc64-7531-b421-747e7482e9af"
+```
+
+---
+
 ### Task 10: `src/lib/judge.ts` — shared types and helpers
 
 **Files:**
