@@ -347,7 +347,8 @@ const GuidePage = () => (
       needs_review for a person. The judge score (0 to 1) is the metadata
       judge&apos;s probability that the weakest extracted field is correct; at
       or above its threshold the document is promoted automatically. A
-      document&apos;s page shows the judge&apos;s probability for every field.
+      document&apos;s page shows the judge&apos;s probability for each field it
+      checked.
     </p>
     <p style={{ marginBottom: 4 }}>
       <strong>A document went live without anyone promoting it.</strong>

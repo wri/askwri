@@ -22,7 +22,7 @@ export const STATUS_META: Record<
   needs_review: {
     color: '#8a5a15',
     bg: '#fdf3e0',
-    help: 'Waiting for a person: the metadata judge was not confident the title, English title, authors and DOI are right, or the PDF text extracted poorly. Not publicly searchable until someone promotes it.',
+    help: 'Waiting for a person: the metadata judge was not confident the title, English title, authors and DOI are right, the PDF text extracted poorly, or no judge verdict was reached. Not publicly searchable until someone promotes it.',
   },
   searchable: {
     color: '#0A6640',
