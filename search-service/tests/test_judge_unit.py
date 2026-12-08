@@ -90,3 +90,114 @@ class TestScore:
     def test_nothing_asked_scores_one(self):
         assert doc_score({}) == 1.0
         assert weakest_field({}) is None
+
+# --- transport -------------------------------------------------------------
+
+class _Resp:
+    def __init__(self, status, body=None, text_body=False):
+        self.status_code = status
+        self._body = body
+        self._text_body = text_body
+
+    def json(self):
+        if self._text_body:
+            raise ValueError("not json")
+        return self._body
+
+
+@pytest.fixture
+def client_env(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setenv("JUDGE_MODEL", "typesafe/jev-1.14")
+    from app.config import get_settings
+    get_settings.cache_clear()
+    monkeypatch.setattr("worker.judge_client.time.sleep", lambda s: None)
+    yield
+    get_settings.cache_clear()
+
+
+def _patch_post(monkeypatch, responses):
+    calls = []
+
+    def post(url, headers, json, timeout):
+        calls.append({"url": url, "headers": headers, "json": json})
+        r = responses.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+    monkeypatch.setattr("worker.judge_client.requests.post", post)
+    return calls
+
+
+_OK = {"model": "typesafe/jev-1.14", "answers": {"title": {"type": "noul", "noul": 0.9}}}
+
+
+class TestJudgeClient:
+    def test_posts_model_state_questions_and_returns_body(self, client_env, monkeypatch):
+        from worker import judge_client
+        calls = _patch_post(monkeypatch, [_Resp(200, _OK)])
+        body = judge_client.ask({"document_text": "x"}, {"title": {"type": "noul"}})
+        assert body == _OK
+        assert calls[0]["url"] == "https://openrouter.ai/api/alpha/decisions"
+        assert calls[0]["headers"]["Authorization"] == "Bearer test-key"
+        assert calls[0]["json"] == {"model": "typesafe/jev-1.14",
+                                    "state": {"document_text": "x"},
+                                    "questions": {"title": {"type": "noul"}}}
+
+    def test_model_override(self, client_env, monkeypatch):
+        from worker import judge_client
+        calls = _patch_post(monkeypatch, [_Resp(200, {**_OK, "model": "cloudflare/clef-flash"})])
+        judge_client.ask({}, {}, model="cloudflare/clef-flash")
+        assert calls[0]["json"]["model"] == "cloudflare/clef-flash"
+
+    def test_dated_variant_of_the_pinned_model_is_accepted(self, client_env, monkeypatch):
+        from worker import judge_client
+        _patch_post(monkeypatch, [_Resp(200, {**_OK, "model": "typesafe/jev-1.14-20261014"})])
+        assert judge_client.ask({}, {})["model"] == "typesafe/jev-1.14-20261014"
+
+    def test_other_model_served_is_an_error(self, client_env, monkeypatch):
+        from worker import judge_client
+        from worker.judge import JudgeError
+        _patch_post(monkeypatch, [_Resp(200, {**_OK, "model": "typesafe/jev-1.13"})])
+        with pytest.raises(JudgeError, match="served"):
+            judge_client.ask({}, {})
+
+    def test_403_is_fatal_without_retry(self, client_env, monkeypatch):
+        from worker import judge_client
+        from worker.judge import JudgeError
+        calls = _patch_post(monkeypatch, [
+            _Resp(403, {"error": {"code": 403, "message": "Workspace monthly budget exceeded"}})])
+        with pytest.raises(JudgeError, match="HTTP 403: Workspace monthly budget exceeded"):
+            judge_client.ask({}, {})
+        assert len(calls) == 1
+
+    def test_429_is_retried_once(self, client_env, monkeypatch):
+        from worker import judge_client
+        calls = _patch_post(monkeypatch, [_Resp(429, {}), _Resp(200, _OK)])
+        assert judge_client.ask({}, {}) == _OK
+        assert len(calls) == 2
+
+    def test_two_retryable_failures_give_up(self, client_env, monkeypatch):
+        import requests
+        from worker import judge_client
+        from worker.judge import JudgeError
+        _patch_post(monkeypatch, [requests.ConnectionError("down"), _Resp(502, {})])
+        with pytest.raises(JudgeError, match="HTTP 502"):
+            judge_client.ask({}, {})
+
+    def test_non_json_body_is_an_error(self, client_env, monkeypatch):
+        from worker import judge_client
+        from worker.judge import JudgeError
+        _patch_post(monkeypatch, [_Resp(200, text_body=True)])
+        with pytest.raises(JudgeError, match="non-JSON"):
+            judge_client.ask({}, {})
+
+    def test_missing_key_is_unavailable(self, monkeypatch):
+        monkeypatch.setenv("OPENROUTER_API_KEY", "")
+        from app.config import get_settings
+        get_settings.cache_clear()
+        from worker import judge_client
+        from worker.judge import JudgeUnavailable
+        with pytest.raises(JudgeUnavailable):
+            judge_client.ask({}, {})
+        get_settings.cache_clear()
