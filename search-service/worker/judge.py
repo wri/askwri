@@ -28,14 +28,17 @@ _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 # Broad on purpose: a missed card-like run blocks the whole document (403, no
 # verdict), while eating an ISBN or an id costs context only.
 _CARD_RE = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")
-# Phone numbers, two shapes the guardrail flags: an international/parenthesised
+# Phone numbers, three shapes the guardrail flags: an international/parenthesised
 # number with separators (an optional single-digit trunk group, "+44 (0)20 …",
-# is part of it), and a bare run of 10-13 digits. Years, page ranges and DOIs
-# match neither form.
+# is part of it), a bare run of 10-13 digits, and North-American 3-3-4 with an
+# optional leading country digit. Years, page ranges (4-4) and DOIs match none of
+# them; a country prefix wider than one digit is deliberately left alone, because
+# a pattern loose enough to take "44 207 910 9999" also takes page ranges.
 _PHONE_RE = re.compile(
     r"(?<![\d.])(?:\+\d{1,3}[ .-]?(?:\(\d{1,4}\)[ .-]?)?|\(\d{2,4}\)[ .-]?)"
     r"\d{2,4}(?:[ .-]?\d{2,4}){1,3}(?![\d.])"
     r"|(?<![\d.])\d{10,13}(?![\d.])"
+    r"|(?<![\d.])(?:1[ .-])?\d{3}[ .-]\d{3}[ .-]\d{4}(?!\d)"
 )
 
 

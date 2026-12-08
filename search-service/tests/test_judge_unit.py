@@ -244,3 +244,10 @@ class TestRedactPii:
         # Deliberate: the card pattern is deliberately broad because a missed
         # card-like run blocks the whole document, while an ISBN is not a judged field.
         assert redact_pii("ISBN 978-1-56973-923-5") == "ISBN [REDACTED]"
+
+    @pytest.mark.parametrize("phone", ["202-729-7777", "1-202-729-7777", "202.729.7777", "1 202 729 7777"])
+    def test_hides_a_north_american_number(self, phone):
+        assert redact_pii(f"tel {phone}.") == "tel [REDACTED]."
+
+    def test_keeps_a_year_range(self):
+        assert redact_pii("published 2019-2020") == "published 2019-2020"
