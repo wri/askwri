@@ -41,6 +41,18 @@ _FIXTURE_PDF = Path(__file__).parent / "fixtures" / "sample.pdf"
 # Helpers
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def _hermetic_judge(monkeypatch):
+    """The judge stage calls OpenRouter's Decisions API; pipeline tests never
+    leave the machine. JudgeUnavailable = 'not configured here': the stage
+    records nothing and the job still ends done."""
+    from worker.judge import JudgeUnavailable
+
+    def _no_judge(*args, **kwargs):
+        raise JudgeUnavailable("judge stubbed out in pipeline tests")
+    monkeypatch.setattr("worker.judge_client.ask", _no_judge)
+
+
 def _reset_app_state(db_url: str) -> None:
     """Point app settings + connection pool at db_url."""
     os.environ["DATABASE_URL"] = db_url
@@ -343,7 +355,7 @@ class TestWorkerPipeline:
                 f"corpus_order values not contiguous: {orders}"
             )
 
-            # --- ingestion_jobs: exactly one job, status=done, stage=publish, attempts=0 ---
+            # --- ingestion_jobs: exactly one job, status=done, stage=judge, attempts=0 ---
             job_rows = conn.execute(
                 "SELECT status, stage, attempts FROM ingestion_jobs WHERE document_id = %s",
                 (doc_id,),
@@ -351,7 +363,7 @@ class TestWorkerPipeline:
             assert len(job_rows) == 1, f"Expected exactly 1 ingestion_jobs row, got {len(job_rows)}"
             job_status, job_stage, job_attempts = job_rows[0]
             assert job_status == "done", f"Expected job status='done', got '{job_status}'"
-            assert job_stage == "publish", f"Expected job stage='publish', got '{job_stage}'"
+            assert job_stage == "judge", f"Expected job stage='judge', got '{job_stage}'"
             assert job_attempts == 0, f"Expected job attempts=0, got {job_attempts}"
 
             # --- audit_log: intake 'registered' row present ---
@@ -471,7 +483,7 @@ class TestWorkerPipeline:
             ).fetchone()
             assert job is not None
             assert job[0] == "done"
-            assert job[1] == "publish"
+            assert job[1] == "judge"
 
     def test_multiple_files_uploaded_then_processed(self, pipeline_test_db, monkeypatch, tmp_path):
         """Two files dropped into intake are both processed to needs_review by the

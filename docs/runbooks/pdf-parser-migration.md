@@ -89,7 +89,7 @@ aws sts get-caller-identity --query '{Account:Account,Arn:Arn}' --output json
 
 Expected: the intended working branch and organization AWS account. Account/role identifiers are internal metadata; redact them before external sharing.
 
-**Release trap:** code pushes to `qa` deploy QA. Code pushes to `main` or `production` can immediately deploy production. Never use `main` as a staging branch. Production changes follow [Production release](production-release.md), start to finish. This runbook does not replace that release procedure.
+**Release trap:** code pushes to `qa` deploy QA. Code pushes to `production` deploy production immediately; `main` no longer triggers that workflow (`072ab6a`), but it is stale and is never a release path, so never use it as a staging branch. Production changes follow [Production release](production-release.md), start to finish. This runbook does not replace that release procedure.
 
 ### Credentials
 

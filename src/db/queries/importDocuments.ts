@@ -764,6 +764,8 @@ export async function importDocuments(
             if (Object.keys(updates).length > 0) {
               // Always update sourceMetadata for flat imports
               updates.sourceMetadata = mapped.sourceMetadata
+              // A person editing a judge-promoted document has now checked it.
+              if (existing.verifiedBy === 'judge') updates.verifiedBy = 'human'
               await docRepo.update({ id: existing.id }, updates)
 
               // Update metadata_source — atomic jsonb merge so concurrent
@@ -846,6 +848,8 @@ export async function importDocuments(
               mapped.datePublished !== null
             )
               updates.datePublished = mapped.datePublished
+            // A person editing a judge-promoted document has now checked it.
+            if (existing.verifiedBy === 'judge') updates.verifiedBy = 'human'
             await docRepo.update({ id: existing.id }, updates)
             updated++
           } else {

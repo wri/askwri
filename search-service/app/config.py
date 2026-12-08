@@ -206,6 +206,17 @@ class Settings(BaseSettings):
     reclassify_poll_first: bool = True          # poll reclassify_jobs before ingestion_jobs
     quality_min_chars_per_page: int = 200      # extraction_confidence gate input
 
+    # Metadata judge (docs/superpowers/specs/2026-12-08-metadata-judge-autopromote-design.md).
+    # A System One decision model through OpenRouter's Decisions API, on the
+    # same WRI key as the parser (openrouter_api_key). Pinned, never an alias:
+    # judge_threshold is calibrated against this exact model
+    # (worker/judge_calibrate.py, evaluation/judge/).
+    judge_model: str = "cloudflare/clef-flash"   # calibrated: evaluation/judge/calibration-2026-12-08.md
+    judge_threshold: float = 0.7                 # calibrated: same report
+    judge_autopromote: bool = True    # False: score and record, never promote
+    judge_text_chars: int = 12000     # same window the extractor reads (parse.py)
+    judge_timeout_s: float = 60.0
+
     # Dense embedding model for BOTH worker chunk writes and query-side
     # retrieval (spec v3 §4: Cohere embed-v4 via Bedrock — an API call, no
     # self-hosted model). The English bm25s sparse lane is independent of

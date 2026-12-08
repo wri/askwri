@@ -70,6 +70,11 @@ export class Document {
   @Column('jsonb', { name: 'metadata_source', default: '{}' })
   metadataSource!: Record<string, string>
 
+  // Who vouched for this document's metadata: 'judge' (auto-promoted by the
+  // metadata judge, not yet human-checked) or 'human'. NULL before the judge.
+  @Column('text', { name: 'verified_by', nullable: true })
+  verifiedBy!: string | null
+
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
   createdAt!: Date
 

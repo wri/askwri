@@ -15,7 +15,9 @@ import { Tooltip } from '../../components/Tooltip'
 import { ReviewBar } from '../../components/ReviewBar'
 import { Flash } from '../../components/Flash'
 import { RelationsPanel } from '../../components/RelationsPanel'
+import { JudgePanel } from '../../components/JudgePanel'
 import { PROVENANCE_KEY, PROVENANCE_LABEL } from '@/lib/metadataProvenance'
+import type { LatestJudgment } from '@/lib/judge'
 
 interface Detail {
   document: Record<string, any>
@@ -40,6 +42,7 @@ interface Detail {
     error: string | null
     attempts: number
   } | null
+  latestJudgment: LatestJudgment | null
 }
 
 const LANGUAGES: { code: string; name: string }[] = [
@@ -789,6 +792,23 @@ const DocumentEditorPage = () => {
     }
   }
 
+  // The judge promoted this document's metadata; this records that a person
+  // has looked at it (the only thing a human check changes).
+  const confirmMetadata = async () => {
+    setBusy(true)
+    try {
+      setError(null)
+      setNotice(null)
+      await adminFetch(`/api/admin/documents/${id}/verify`, { method: 'POST' })
+      setNotice('Confirmed: metadata marked as checked by a person.')
+      await load()
+    } catch (err: any) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const reingest = async () => {
     setBusy(true)
     try {
@@ -1018,6 +1038,12 @@ const DocumentEditorPage = () => {
                 </tbody>
               </table>
             )}
+            <JudgePanel
+              judgment={detail?.latestJudgment ?? null}
+              verifiedBy={doc?.verifiedBy ?? null}
+              busy={busy}
+              onConfirm={confirmMetadata}
+            />
             <div
               style={{
                 display: 'flex',

@@ -9,6 +9,12 @@ import { StatusChip } from '../components/StatusChip'
 import { Tooltip } from '../components/Tooltip'
 import { Flash } from '../components/Flash'
 import { RelationsPanel } from '../components/RelationsPanel'
+import {
+  FIELD_LABEL,
+  judgeReason,
+  weakestField,
+  type LatestJudgment,
+} from '@/lib/judge'
 
 interface QueueItem {
   id: string
@@ -22,6 +28,16 @@ interface QueueItem {
   jobAttempts: number | null
   suggestedTagCount: number
   createdAt: string
+  judge: LatestJudgment | null
+}
+
+interface JudgePromotedItem {
+  id: string
+  externalId: string
+  title: string | null
+  language: string | null
+  judge: LatestJudgment | null
+  promotedAt: string | null
 }
 
 interface CorpusHealth {
@@ -60,6 +76,7 @@ const WORKER_STYLE: Record<string, { color: string; label: string }> = {
 
 const ReviewQueuePage = () => {
   const [items, setItems] = useState<QueueItem[]>([])
+  const [judged, setJudged] = useState<JudgePromotedItem[]>([])
   const [health, setHealth] = useState<CorpusHealth | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -70,12 +87,16 @@ const ReviewQueuePage = () => {
 
   const load = useCallback(async () => {
     try {
-      const [queueBody, healthBody] = await Promise.all([
+      const [queueBody, healthBody, judgedBody] = await Promise.all([
         adminFetch<{ items: QueueItem[] }>('/api/admin/review-queue'),
         adminFetch<{ health: CorpusHealth }>('/api/admin/corpus-health'),
+        adminFetch<{ items: JudgePromotedItem[] }>(
+          '/api/admin/review-queue?view=judge',
+        ),
       ])
       setItems(queueBody.items)
       setHealth(healthBody.health)
+      setJudged(judgedBody.items)
       setError(null)
     } catch (err: any) {
       setError(err.message)
@@ -456,7 +477,7 @@ const ReviewQueuePage = () => {
                 {
                   key: 'confidence',
                   node: (
-                    <Tooltip help='How cleanly the PDF text was extracted, from 0 to 1. Below 0.7 the document is held here for human review instead of going public automatically.'>
+                    <Tooltip help='How cleanly the PDF text was extracted, from 0 to 1. Below 0.7 the document always waits here for a person; at 0.7 or above the metadata judge checks it.'>
                       Confidence
                     </Tooltip>
                   ),
@@ -510,9 +531,10 @@ const ReviewQueuePage = () => {
                     : item.extractionConfidence != null &&
                         item.extractionConfidence < 0.7
                       ? `Low confidence (${item.extractionConfidence.toFixed(2)} < 0.7): the PDF may not have parsed cleanly`
-                      : item.status === 'needs_review'
-                        ? 'Flagged for review by the pipeline'
-                        : '—'}
+                      : (judgeReason(item.judge) ??
+                        (item.status === 'needs_review'
+                          ? 'Not yet checked by the metadata judge'
+                          : '—'))}
                 </td>
                 <td style={cell}>{item.suggestedTagCount}</td>
                 <td style={cell}>
@@ -540,11 +562,88 @@ const ReviewQueuePage = () => {
           </tbody>
         </table>
       )}
+      <Heading as='h2' size='md' mt={8} mb={2}>
+        Judge-promoted, not human-checked ({judged.length})
+      </Heading>
+      <Text style={{ fontSize: 13, color: '#595959', marginBottom: 8 }}>
+        These went live automatically because the metadata judge was confident
+        about the four fields it checks (title, English title, authors, DOI).
+        Lowest scores first: open one, check its fields, and press Confirm (or
+        correct a field) to mark it human-checked.
+      </Text>
+      {judged.length === 0 ? (
+        <Text style={{ color: '#555', marginBottom: 24 }}>
+          Nothing waiting for a spot-check.
+        </Text>
+      ) : (
+        <table
+          style={{
+            borderCollapse: 'collapse',
+            width: '100%',
+            marginBottom: 24,
+          }}
+        >
+          <thead>
+            <tr>
+              {[
+                'Document',
+                'Lang',
+                'Judge score',
+                'Weakest field',
+                'Promoted',
+              ].map((h) => (
+                <th
+                  key={h}
+                  scope='col'
+                  style={{ ...cell, textAlign: 'left', background: '#f7f7f7' }}
+                >
+                  {h}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {judged.map((item) => {
+              const w = weakestField(item.judge?.fields)
+              return (
+                <tr key={item.id}>
+                  <td style={cell}>
+                    <Link
+                      href={`/admin/documents/${item.id}`}
+                      style={{ textDecoration: 'underline' }}
+                    >
+                      {item.title || item.externalId}
+                    </Link>
+                  </td>
+                  <td style={cell}>{item.language ?? '—'}</td>
+                  <td style={cell}>
+                    {item.judge?.score != null
+                      ? item.judge.score.toFixed(2)
+                      : '—'}
+                  </td>
+                  <td style={cell}>
+                    {w
+                      ? `${FIELD_LABEL[w.field] ?? w.field} (${w.p.toFixed(2)})`
+                      : '—'}
+                  </td>
+                  <td style={cell}>
+                    {item.promotedAt
+                      ? new Date(item.promotedAt).toLocaleDateString()
+                      : '—'}
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      )}
       <Text style={{ fontSize: 13, color: '#595959' }}>
         <strong>Promote</strong> = send to the public search corpus (the
         document becomes searchable). <strong>Re-ingest</strong> = re-queue for
         the worker to re-parse the PDF and re-run the pipeline (use this if the
-        extraction was poor and the file may now parse better).
+        extraction was poor and the file may now parse better).{' '}
+        <strong>Confirm</strong> (on a judge-promoted document&apos;s page) =
+        mark its metadata as checked by a person.
       </Text>
       <Heading as='h2' size='md' mt={8} mb={2}>
         Translation suggestions

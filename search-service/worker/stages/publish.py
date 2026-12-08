@@ -1,8 +1,10 @@
 """Stage: quality gate — record extraction_confidence, then park or restore.
 
-Ingestion never auto-publishes a NEW document (issue #310): it lands at
-needs_review and only a human promote (admin UI → /api/admin/documents/[id]/status,
-which also triggers /reindex) makes it searchable.
+Ingestion never auto-publishes a NEW document on extraction quality alone (issue
+#310): it lands at needs_review, and the next stage, judge (worker/stages/judge.py),
+may promote it when the metadata judge is confident about the four fields it checks
+(title, English title, authors, DOI). Otherwise only a human promote (admin UI →
+/api/admin/documents/[id]/status, which also triggers /reindex) makes it searchable.
 
 RE-ingest of an already-promoted document is the exception: the parse stage
 records the pre-ingest status on the job (ingestion_jobs.prior_status), and a
