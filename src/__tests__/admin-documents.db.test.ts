@@ -9,6 +9,7 @@ import {
   listDocumentFieldValues,
   purgeDocument,
   validateSort,
+  verifyDocument,
 } from '@/db/queries/documentsAdmin'
 
 const hasDb = !!process.env.DATABASE_URL
@@ -1007,5 +1008,95 @@ d('listAdminDocuments sort (DB integration)', () => {
     // Unknown key is ignored → default created_at DESC, id DESC tiebreaker.
     const items = await yearsFor('nonsense', 'asc')
     expect(items).toHaveLength(3) // returned rows, did not throw or inject
+  })
+})
+
+d('verified_by (metadata judge)', () => {
+  beforeAll(async () => {
+    if (!AppDataSource.isInitialized) await AppDataSource.initialize()
+  })
+  afterAll(async () => {
+    if (AppDataSource.isInitialized) await AppDataSource.destroy()
+  })
+
+  let jid: string
+  beforeEach(async () => {
+    const [row] = await AppDataSource.query(
+      `INSERT INTO documents (external_id, s3_key, title, status, verified_by, metadata_source)
+         VALUES ($1, $2, 'Judged', 'searchable', 'judge', '{"authors":"llm"}') RETURNING id`,
+      [`judge_vb_${Date.now()}`, `documents/judge_vb_${Date.now()}.pdf`],
+    )
+    jid = row.id
+  })
+  afterEach(async () => {
+    await AppDataSource.query(`DELETE FROM audit_log WHERE entity_id = $1`, [jid])
+    await AppDataSource.query(`DELETE FROM documents WHERE id = $1`, [jid])
+  })
+  const verifiedBy = async () =>
+    (
+      await AppDataSource.query(
+        `SELECT verified_by FROM documents WHERE id = $1`,
+        [jid],
+      )
+    )[0].verified_by
+
+  it('Confirm turns judge into human and audits it', async () => {
+    expect(await verifyDocument(jid, identity)).toEqual({ ok: true })
+    expect(await verifiedBy()).toBe('human')
+    const [audit] = await AppDataSource.query(
+      `SELECT action, before, after FROM audit_log WHERE entity_id = $1 AND action = 'verify'`,
+      [jid],
+    )
+    expect(audit.before).toEqual({ verifiedBy: 'judge' })
+    expect(audit.after).toEqual({ verifiedBy: 'human' })
+  })
+
+  it('Confirm refuses a document the judge did not promote', async () => {
+    await AppDataSource.query(
+      `UPDATE documents SET verified_by = NULL WHERE id = $1`,
+      [jid],
+    )
+    expect(await verifyDocument(jid, identity)).toEqual({
+      error: 'only judge-promoted documents can be confirmed',
+    })
+  })
+
+  it('a metadata edit marks a judge-promoted doc human-checked', async () => {
+    await updateDocumentFields(jid, { authors: 'Lovelace, Ada' }, identity)
+    expect(await verifiedBy()).toBe('human')
+  })
+
+  it('a metadata edit of a normal document does not create a marker', async () => {
+    await AppDataSource.query(
+      `UPDATE documents SET verified_by = NULL WHERE id = $1`,
+      [jid],
+    )
+    await updateDocumentFields(jid, { authors: 'Lovelace, Ada' }, identity)
+    expect(await verifiedBy()).toBeNull()
+  })
+
+  it('a human promote records human', async () => {
+    await AppDataSource.query(
+      `UPDATE documents SET status = 'needs_review', verified_by = NULL WHERE id = $1`,
+      [jid],
+    )
+    await setDocumentStatus(jid, 'searchable', identity)
+    expect(await verifiedBy()).toBe('human')
+  })
+
+  it('the detail payload carries the latest judgment', async () => {
+    await AppDataSource.query(
+      `INSERT INTO metadata_judgments (document_id, model, fields, score, threshold, promoted)
+         VALUES ($1, 'typesafe/jev-1.14', '{"authors":{"value":"A","p":0.9}}', 0.9, 0.72, true)`,
+      [jid],
+    )
+    const detail = await getAdminDocumentDetail(jid)
+    expect(detail!.latestJudgment).toMatchObject({
+      score: 0.9,
+      threshold: 0.72,
+      promoted: true,
+      fields: { authors: { value: 'A', p: 0.9 } },
+    })
+    expect(detail!.document.verifiedBy).toBe('judge')
   })
 })

@@ -6,6 +6,7 @@ import { auditActor } from '../../lib/auth/identity'
 import { basename } from 'path'
 import { s3ClientConfig } from '../../lib/s3'
 import { PROVENANCE_KEY } from '../../lib/metadataProvenance'
+import type { LatestJudgment } from '../../lib/judge'
 
 // Whitelisted editable metadata fields (entity property -> column handled by TypeORM)
 export const EDITABLE_FIELDS = [
@@ -168,6 +169,7 @@ export interface AdminDocumentDetail {
     error: string | null
     attempts: number
   } | null
+  latestJudgment: LatestJudgment | null
 }
 
 export async function getAdminDocumentDetail(
@@ -201,7 +203,21 @@ export async function getAdminDocumentDetail(
      WHERE document_id = $1 ORDER BY created_at DESC LIMIT 1`,
     [id],
   )
-  return { document, summaries, tags, collections, latestJob: jobs[0] ?? null }
+  const judgments: LatestJudgment[] = await AppDataSource.query(
+    `SELECT score::float AS score, threshold::float AS threshold, promoted, error,
+            fields, model, created_at AS "createdAt"
+     FROM metadata_judgments WHERE document_id = $1
+     ORDER BY created_at DESC LIMIT 1`,
+    [id],
+  )
+  return {
+    document,
+    summaries,
+    tags,
+    collections,
+    latestJob: jobs[0] ?? null,
+    latestJudgment: judgments[0] ?? null,
+  }
 }
 
 /** Columns the document editor renders as a dropdown of values already in use
@@ -288,6 +304,9 @@ export async function updateDocumentFields(
   }
   const updated = Object.keys(after)
   if (updated.length === 0) return { updated }
+
+  // A person editing a judge-promoted document has now checked it (judge spec §4.2).
+  if (doc.verifiedBy === 'judge') doc.verifiedBy = 'human'
 
   // Provenance: mark every edited metadata field 'human' so the worker
   // (parse/summarize) and CSV import never overwrite an admin edit. Both writers
@@ -378,6 +397,8 @@ export async function setDocumentStatus(
     return { error: 'can only promote needs_review → searchable' }
   }
   doc.status = toStatus
+  // A person promoting (or restoring) a document vouches for its metadata.
+  if (toStatus === 'searchable') doc.verifiedBy = 'human'
   // Transactional: mutation + audit committed atomically.
   await AppDataSource.transaction(async (em) => {
     await em.getRepository(Document).save(doc)
@@ -394,6 +415,41 @@ export async function setDocumentStatus(
     )
   })
   return { fromStatus }
+}
+
+/**
+ * Confirm a judge-promoted document's metadata: verified_by 'judge' -> 'human'.
+ * This is the spot-check action on the review page's judge-promoted list.
+ */
+export async function verifyDocument(
+  id: string,
+  identity: AdminIdentity,
+): Promise<{ ok: true } | { error: string } | null> {
+  const doc = await AppDataSource.getRepository(Document).findOne({
+    where: { id },
+  })
+  if (!doc) return null
+  if (doc.verifiedBy !== 'judge') {
+    return { error: 'only judge-promoted documents can be confirmed' }
+  }
+  const { actorUserId, source } = auditActor(identity)
+  await AppDataSource.transaction(async (em) => {
+    await em.query(`UPDATE documents SET verified_by = 'human' WHERE id = $1`, [
+      id,
+    ])
+    await em.query(
+      `INSERT INTO audit_log (actor_user_id, source, action, entity_type, entity_id, before, after)
+       VALUES ($1, $2, 'verify', 'document', $3, $4, $5)`,
+      [
+        actorUserId,
+        source,
+        id,
+        { verifiedBy: 'judge' },
+        { verifiedBy: 'human' },
+      ],
+    )
+  })
+  return { ok: true }
 }
 
 /** Re-enqueue ingestion for a document unless an open job already exists. */
