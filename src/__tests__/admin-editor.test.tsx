@@ -170,6 +170,42 @@ function setupFetchMock(
   return fetchMock
 }
 
+function setupSummaryRefreshMock(summaries: Record<string, string>) {
+  const tag = {
+    tagId: 'refresh-tag',
+    facet: 'office',
+    valueId: 'WRI India',
+    source: 'llm',
+    status: 'suggested',
+    confidence: 0.9,
+  }
+  const fetchMock = setupFetchMock(undefined, [], undefined, { tags: [tag] })
+  const original = fetchMock.getMockImplementation()!
+  const refreshedDetail = {
+    ...mockDetail,
+    tags: [tag],
+    summaries: mockDetail.summaries.map((summary) => ({
+      ...summary,
+      text: summaries[`${summary.language}::${summary.kind}`] ?? summary.text,
+    })),
+  }
+  let detailReads = 0
+  fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+    if (
+      url === '/api/admin/documents/test-doc-id-123' &&
+      !init?.method &&
+      ++detailReads > 1
+    ) {
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve(refreshedDetail),
+      } as any)
+    }
+    return original(url, init)
+  })
+  return fetchMock
+}
+
 describe('DocumentEditorPage', () => {
   beforeEach(() => {
     setupFetchMock()
@@ -297,6 +333,57 @@ describe('DocumentEditorPage', () => {
         text: 'Updated summary text.',
       })
     })
+  })
+
+  it('preserves only dirty summaries and refreshes the others after a refetch', async () => {
+    setupSummaryRefreshMock({
+      'en::long': 'Remote long summary.',
+      'en::short': 'Remote short summary.',
+    })
+    render(
+      <ChakraProvider>
+        <DocumentEditorPage />
+      </ChakraProvider>,
+    )
+    const longSummary = (await screen.findByLabelText(
+      'en long summary',
+    )) as HTMLTextAreaElement
+    fireEvent.change(longSummary, {
+      target: { value: 'My in-progress draft.' },
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept' }))
+
+    await waitFor(() => {
+      expect(longSummary).toHaveValue('My in-progress draft.')
+      expect(screen.getByLabelText('en short summary')).toHaveValue(
+        'Remote short summary.',
+      )
+    })
+  })
+
+  it('refreshes the saved-summary baseline during a refetch', async () => {
+    const fetchMock = setupSummaryRefreshMock({
+      'en::long': 'Same remote text.',
+    })
+    render(
+      <ChakraProvider>
+        <DocumentEditorPage />
+      </ChakraProvider>,
+    )
+    const longSummary = await screen.findByLabelText('en long summary')
+    fireEvent.change(longSummary, { target: { value: 'Same remote text.' } })
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept' }))
+
+    await waitFor(() => expect(longSummary).toHaveValue('Same remote text.'))
+    fetchMock.mockClear()
+    fireEvent.blur(longSummary)
+
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]: any[]) =>
+          String(url).endsWith('/summaries') && init?.method === 'PATCH',
+      ),
+    ).toBe(false)
   })
 
   it('renders a Delete button for admins in the lifecycle panel', async () => {
@@ -468,6 +555,35 @@ describe('DocumentEditorPage', () => {
   })
 
   describe('metadata autosave', () => {
+    it('does not validate or report Saved for untouched fields', async () => {
+      const fetchMock = setupFetchMock({ datePublished: 'not-a-date' })
+      render(
+        <ChakraProvider>
+          <DocumentEditorPage />
+        </ChakraProvider>,
+      )
+      const title = await screen.findByLabelText('Title')
+      const date = screen.getByLabelText('Date published')
+      const summary = screen.getByLabelText('en long summary')
+      fetchMock.mockClear()
+
+      fireEvent.blur(title)
+      fireEvent.blur(date)
+      fireEvent.blur(summary)
+
+      expect(
+        screen.queryByText('Date published must be a valid date (YYYY-MM-DD).'),
+      ).not.toBeInTheDocument()
+      expect(
+        screen.queryByRole('status', { name: 'Saved' }),
+      ).not.toBeInTheDocument()
+      expect(
+        fetchMock.mock.calls.some(
+          ([, init]: any[]) => init?.method === 'PATCH',
+        ),
+      ).toBe(false)
+    })
+
     it('saves dropdown selections immediately', async () => {
       const fetchMock = setupFetchMock()
       render(

@@ -323,13 +323,14 @@ const DocumentEditorPage = () => {
       const loadedSummaries = Object.fromEntries(
         body.summaries.map((s) => [`${s.language}::${s.kind}`, s.text]),
       )
-      const summariesDirty = Object.keys(summaryEditsRef.current).some(
+      const dirtySummaryKeys = Object.keys(summaryEditsRef.current).filter(
         (key) =>
           !sameValue(
             summaryEditsRef.current[key],
             savedSummaryRef.current[key],
           ),
       )
+      const summariesDirty = dirtySummaryKeys.length > 0
       if (opts.resetForm || !summariesDirty) {
         summaryEditsRef.current = loadedSummaries
         savedSummaryRef.current = loadedSummaries
@@ -337,11 +338,15 @@ const DocumentEditorPage = () => {
         setSummarySaveStates({})
         setSummaryErrors({})
       } else {
-        setSummaryEdits((prev) => {
-          const next = { ...loadedSummaries, ...prev }
-          summaryEditsRef.current = next
-          return next
-        })
+        const nextSummaries = { ...loadedSummaries }
+        for (const key of dirtySummaryKeys) {
+          if (key in loadedSummaries) {
+            nextSummaries[key] = summaryEditsRef.current[key]
+          }
+        }
+        summaryEditsRef.current = nextSummaries
+        savedSummaryRef.current = loadedSummaries
+        setSummaryEdits(nextSummaries)
       }
       syncDirtyState()
     },
@@ -390,14 +395,6 @@ const DocumentEditorPage = () => {
       targetId = id,
       value: unknown = formRef.current[key],
     ): Promise<boolean> => {
-      const validationError = validateMetadataValue(key, value)
-      if (validationError) {
-        setMetadataErrors((prev) => ({ ...prev, [key]: validationError }))
-        setMetadataSaveStates((prev) => ({ ...prev, [key]: 'idle' }))
-        syncDirtyState()
-        return Promise.resolve(false)
-      }
-
       const pending = pendingMetadataSavesRef.current[key]
       const hasPendingForTarget = pending?.documentId === targetId
       if (hasPendingForTarget && sameValue(value, pending.value)) {
@@ -410,9 +407,17 @@ const DocumentEditorPage = () => {
           delete next[key]
           return next
         })
-        setMetadataSaveStates((prev) => ({ ...prev, [key]: 'saved' }))
+        setMetadataSaveStates((prev) => ({ ...prev, [key]: 'idle' }))
         syncDirtyState()
         return Promise.resolve(true)
+      }
+
+      const validationError = validateMetadataValue(key, value)
+      if (validationError) {
+        setMetadataErrors((prev) => ({ ...prev, [key]: validationError }))
+        setMetadataSaveStates((prev) => ({ ...prev, [key]: 'idle' }))
+        syncDirtyState()
+        return Promise.resolve(false)
       }
 
       const version = (metadataVersionsRef.current[key] ?? 0) + 1
@@ -522,7 +527,7 @@ const DocumentEditorPage = () => {
           delete next[skey]
           return next
         })
-        setSummarySaveStates((prev) => ({ ...prev, [skey]: 'saved' }))
+        setSummarySaveStates((prev) => ({ ...prev, [skey]: 'idle' }))
         syncDirtyState()
         return Promise.resolve(true)
       }
