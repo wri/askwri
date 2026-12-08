@@ -100,8 +100,10 @@ flow; it was removed in #498 and README now points at the release runbook.
 - Write ownership: app tier owns relational tables (`documents`, `document_summaries`, `tags`,
   `document_tags`, `collections`, `document_collections`, `ingestion_jobs`, `users`, `audit_log`).
   The Python side (search-service / ingestion worker) owns `document_chunks`, `document_texts`,
-  `document_summaries` (worker-generated), `keyword_vocab` (raw SQL), and may also write
-  `documents` (draft rows + status/language/title_en/extraction_confidence updates),
+  `document_summaries` (worker-generated), `keyword_vocab` (raw SQL),
+  `metadata_judgments` (judge stage, append-only), and may also write
+  `documents` (draft rows + status/language/title_en/extraction_confidence updates, and
+  `verified_by='judge'` on a judge promotion),
   `document_tags` (`source='llm'` only), `ingestion_jobs`, and `audit_log`.
   Never modify `document_tags` rows with `source='human'` or `source='external'`.
   One owner per domain; two-writer tables are managed by precedence invariants.

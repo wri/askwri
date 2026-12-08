@@ -240,9 +240,11 @@ docker exec askwri-pg psql -U askwri -d qa -c \
 
 Verify the published doc end-to-end:
 
-- `documents.status = 'needs_review'` — since issue #310 the worker never
-  auto-publishes a new document; it appears in `/admin/review` for promotion
-  regardless of extraction confidence. (Only a RE-ingested doc that was
+- `documents.status = 'needs_review'` — documents wait in `needs_review` unless
+  the judge stage promotes them, and they appear in `/admin/review`
+  regardless of extraction confidence. Locally the judge only runs with
+  `OPENROUTER_API_KEY` set; without it the stage records nothing and every
+  document waits in `needs_review` as before. (Only a RE-ingested doc that was
   already `searchable` comes back as `searchable`.)
 - Metadata extracted by the parse stage: `title`, `authors`, `doi`,
   `year_published`, `article_type`, `wri_primary_office` populated with
@@ -256,9 +258,11 @@ Verify the published doc end-to-end:
 - A distinctive phrase from the PDF finds it via `/query` (both lanes — use
   `"rerank": false, "return_intermediate_results": true` and check
   `bm25_results` + `vector_results`).
-- New-doc passage context: the worker POSTs `/reindex` after publish to
-  refresh the service's in-memory texts; if the service wasn't running during
-  publish, restart it (or POST `/reindex` yourself) before checking passages.
+- New-doc passage context: `/reindex` refreshes the service's in-memory texts;
+  the worker POSTs it when the judge promotes a document (and when publish
+  restores a re-ingested one), and the admin promote route calls it too. If the
+  service wasn't running then, restart it (or POST `/reindex` yourself) before
+  checking passages.
 
 Note: a doc ingested while `keyword_corpus_stats` is empty (backfill never
 run) gets `sparse = NULL` and is keyword-lane-dark until the next backfill —
