@@ -162,6 +162,13 @@ class TestJudgeClient:
         with pytest.raises(JudgeError, match="served"):
             judge_client.ask({}, {})
 
+    def test_sibling_of_the_pinned_model_served_is_an_error(self, client_env, monkeypatch):
+        from worker import judge_client
+        from worker.judge import JudgeError
+        _patch_post(monkeypatch, [_Resp(200, {**_OK, "model": "typesafe/jev-1.14-mini"})])
+        with pytest.raises(JudgeError, match="served"):
+            judge_client.ask({}, {})
+
     def test_403_is_fatal_without_retry(self, client_env, monkeypatch):
         from worker import judge_client
         from worker.judge import JudgeError
