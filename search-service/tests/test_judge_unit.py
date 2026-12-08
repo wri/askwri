@@ -251,3 +251,15 @@ class TestRedactPii:
 
     def test_keeps_a_year_range(self):
         assert redact_pii("published 2019-2020") == "published 2019-2020"
+
+    def test_hides_a_sentence_final_phone_number(self):
+        assert redact_pii("call 2025550123.") == "call [REDACTED]."
+        assert redact_pii("call +44 20 7910 9999.") == "call [REDACTED]."
+
+    def test_partially_redacts_a_multi_digit_country_prefix(self):
+        # Deliberate: taking the prefix too needs a pattern loose enough to eat
+        # page ranges, so the trailing groups match and "44" survives.
+        assert redact_pii("44 207 910 9999") == "44 [REDACTED]"
+
+    def test_redacts_a_dense_year_run_too(self):
+        assert redact_pii("2019 2020 2021 2022") == "[REDACTED]"

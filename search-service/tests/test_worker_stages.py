@@ -3803,7 +3803,8 @@ class TestJudgeStage:
 
     def test_confident_doc_is_promoted_and_marked(self, stages_test_db, monkeypatch, judge_env):
         with psycopg.connect(stages_test_db) as conn:
-            doc_id = _insert_judge_document(conn, external_id="judge-pass")
+            doc_id = _insert_judge_document(
+                conn, external_id="judge-pass", text="Cover page text. Questions? a.b@wri.org")
         calls = []
         monkeypatch.setattr("worker.judge_client.ask", _fake_ask(calls=calls))
 
@@ -3822,7 +3823,7 @@ class TestJudgeStage:
         assert audits[0][2] == {"status": "needs_review"}
         assert audits[0][3]["status"] == "searchable" and audits[0][3]["score"] == 0.95
         assert judge_env == ["judge-pass"], "promotion refreshes the passage context"
-        assert calls[0]["state"] == {"document_text": "Cover page text."}
+        assert calls[0]["state"] == {"document_text": "Cover page text. Questions? [REDACTED]"}
 
     def test_one_weak_field_holds_the_doc(self, stages_test_db, monkeypatch, judge_env):
         with psycopg.connect(stages_test_db) as conn:
