@@ -19,13 +19,15 @@
 - **App tests:** `npx jest <path>`; `npm run lint`; `npm run format:check`.
 - One command per Bash call (no `&&`, `;`, pipes or `VAR=x cmd` prefixes). Export environment variables in a separate call.
 - Commit after every task. Messages: `feat(parse): …`, `fix(…)`, `test(…)`, `docs(…)`. No `Co-Authored-By` trailer.
+- Do not pick or override a model for implementation, review or test subagents: dispatch them without a `model` setting, so they use the session default.
 - Spec deviations this plan makes deliberately, each for a reason given in place:
   1. Single-page files are deleted after the document is stitched, instead of a 14-day bucket lifecycle rule. `askwri-data` is shared, and a Terraform lifecycle resource would replace any existing rules.
   2. Oversized (> 22MB) pages are never put in a batch. They go through the image path in real time when the job is next claimed. Batch items are PDF pages only.
   3. The quality check reads the reference text with pdfium, as the evaluation does (`score_text_layer.py`), not pypdf.
-  4. A batch item whose request errored goes back to `pending` once. After a second error it is handed to real time (status `returned` with no text), so a page that always errors cannot wait night after night.
+  4. A batch item that failed (an error, a reply from another model, or missing from the results) goes straight to real time (status `returned` with no text). It never waits for another night.
   5. The collector only stores batch replies (status `returned`). The ladder finalizes them on the next claim, including the quality record and the page-problem checks. One code path finishes every page, whichever path produced it.
-  6. A submit that OpenRouter rejects, a batch that is orphaned, and a batch past 30 hours all send their documents to real time (`parse_mode='immediate'`). Without that, they would park again for another night.
+  6. A submit that fails for any reason (rejected, timed out, a page file that cannot be read), a batch that is orphaned, and a batch past 30 hours all send their documents to real time (`parse_mode='immediate'`). Without that, they would park again for another night. There is no reconcile step: a row a crash leaves `submitting` is orphaned by the 30-hour rule.
+  7. Left out on purpose, to be added only if the evidence asks for it: splitting a page into top/bottom halves (the 64k retry then text-layer fallback covers long pages), reconciling uncertain submits (accepting a rare double charge), several batches per night (one night is one batch, bounded by page count and bytes), and a parse-notes row in the admin UI (`parse_notes` stays in the database).
 
 ## File map
 
@@ -35,7 +37,7 @@
 | `search-service/app/config.py` | batch, page-file and ladder settings |
 | `src/db/migrations/1797000000000-ParsePages.ts` | `parse_pages`, `parse_batches`, two `ingestion_jobs` columns, `document_texts.parse_notes` |
 | `src/db/entities/IngestionJob.entity.ts` | map `parse_mode`, `awaiting_batch` |
-| `search-service/worker/parsing/render.py` (new) | page → JPEG (whole or top/bottom half); page text layer via pdfium |
+| `search-service/worker/parsing/render.py` (new) | page → JPEG; page text layer via pdfium |
 | `search-service/scripts/probe_parse_batch.py` (new) | probe 5.4 and parity gate |
 | `search-service/worker/parsing/policy.py` | p4: ladder constants, image and batch builders, fingerprint |
 | `search-service/worker/parsing/openrouter.py` | transport only: `request()` → `Attempt`; fatal vs transient |
@@ -49,7 +51,7 @@
 | `search-service/worker/queue.py` | `enqueue(parse_mode)`, `defer`, `parse_mode_for`, claim skips awaiting |
 | `search-service/worker/main.py` | `'deferred'` outcome; `batch.tick()` in the loop |
 | `search-service/worker/parsing/batch_client.py` (new) | OpenRouter `/api/v1/batches` calls |
-| `search-service/worker/parsing/batch.py` (new) | schedule, submit, collect, reconcile, 30h rule, kill-switch release |
+| `search-service/worker/parsing/batch.py` (new) | schedule, submit, collect, 30h rule, kill-switch release |
 | `search-service/worker/intake_s3.py` | read `parse-mode` object metadata |
 | `search-service/scripts/reingest_all.py` | `--immediate`; `--reparse` also clears `parse_pages` |
 | `search-service/scripts/batch_parse.py` | `_wait_for_open_jobs` ignores awaiting jobs |
@@ -170,7 +172,8 @@ Expected: FAIL with `AttributeError: 'Settings' object has no attribute 'parse_b
     # Deleted once the document's text is stitched.
     parse_pages_s3_prefix: str = "derived/parse-pages/"
     # finish=length: one retry at policy.LENGTH_RETRY_MAX_TOKENS before the
-    # split. Probe 5.4.3: false when the overflow is repetition, not reasoning.
+    # text-layer fallback. Probe 5.4.3: false when the overflow is repetition,
+    # not reasoning.
     parse_length_retry: bool = True
     # Flag-only quality check (spec 4.3): pages under this numbers-kept ratio
     # are flagged low_quality. Never retries or fails anything.
@@ -322,7 +325,7 @@ import { MigrationInterface, QueryRunner } from 'typeorm'
  * claim skips such jobs. Cleared by the collector, the kill-switch release,
  * the 30h rule, and an admin "Re-ingest now".
  *
- * document_texts.parse_notes: which pages took the image / split / fallback
+ * document_texts.parse_notes: which pages took the image / fallback
  * path or were flagged low_quality. NULL means no notes.
  */
 export class Migration1797000000000 implements MigrationInterface {
@@ -378,7 +381,7 @@ export class Migration1797000000000 implements MigrationInterface {
         CONSTRAINT chk_parse_pages_status CHECK (status IN
           ('pending', 'submitted', 'returned', 'done', 'fallback')),
         CONSTRAINT chk_parse_pages_method CHECK (method IS NULL OR method IN
-          ('pdf', 'image', 'split', 'text_layer'))
+          ('pdf', 'image', 'text_layer'))
       )`)
     await q.query(
       `CREATE INDEX idx_parse_pages_open ON parse_pages (status)
@@ -450,13 +453,10 @@ git commit -m "feat(db): parse_pages, parse_batches, job parse_mode/awaiting_bat
 - [ ] **Step 1: Add the image constants** to `policy.py`, under `MAX_PAGE_PDF_BYTES`. They are not in `fingerprint()` yet; Task C1 adds them with the p4 bump.
 
 ```python
-# Image path (spec 4.2 steps 2 and 4). OpenRouter batch caps an image at 5 MiB
+# Image path (spec 4.2 step 2). OpenRouter batch caps an image at 5 MiB
 # decoded; the long edge is confirmed by probe 5.4.4.
 IMAGE_LONG_EDGE_PX = 2000
 IMAGE_MAX_BYTES = 5 * 1024 * 1024
-# Each half of a split page extends past the middle by this share of the page
-# height, so a line cut by the middle appears whole in one half.
-SPLIT_OVERLAP = 0.06
 ```
 
 - [ ] **Step 2: Write the failing tests** `search-service/tests/test_parse_render.py`:
@@ -478,16 +478,6 @@ def test_render_is_a_jpeg_with_the_configured_long_edge():
     img = Image.open(io.BytesIO(render.render(_one_page())))
     assert img.format == "JPEG"
     assert max(img.size) == policy.IMAGE_LONG_EDGE_PX
-
-
-def test_halves_overlap_and_are_rendered_at_full_resolution():
-    top = Image.open(io.BytesIO(render.render(_one_page(), part="top")))
-    bottom = Image.open(io.BytesIO(render.render(_one_page(), part="bottom")))
-    assert max(top.size) == policy.IMAGE_LONG_EDGE_PX
-    assert top.size == bottom.size
-    # A square 300x300 page: each half covers 0.5 + SPLIT_OVERLAP/2 of the height.
-    w, h = top.size
-    assert abs(h / w - (0.5 + policy.SPLIT_OVERLAP / 2)) < 0.01
 
 
 def test_render_respects_the_byte_cap(monkeypatch):
@@ -515,14 +505,12 @@ Expected: FAIL with `ImportError: cannot import name 'render'`.
 ```python
 """The image path and the text layer, both through pdfium.
 
-render(): a single-page PDF as a JPEG whose long edge is IMAGE_LONG_EDGE_PX,
-either the whole page or its top/bottom part (spec 4.2 steps 2 and 4). A half
-is rendered at full resolution, not cut from a whole-page image, so a split
-page gives the model twice the pixels per line.
+render(): a single-page PDF as a JPEG whose long edge is IMAGE_LONG_EDGE_PX
+(spec 4.2 step 2: pages too large to send as a PDF).
 
 text_layer(): the page's own text layer, as the evaluation reads it
-(evaluation/parser-eval/score_text_layer.py). It is the fallback text (spec 4.2
-step 5) and the quality check's reference.
+(evaluation/parser-eval/score_text_layer.py). It is the fallback text and the
+quality check's reference.
 """
 import io
 
@@ -544,23 +532,12 @@ def _encode(img) -> bytes:
     raise RenderError(f"page image exceeds {policy.IMAGE_MAX_BYTES} bytes even at JPEG quality 50")
 
 
-def render(pdf: bytes, part: str | None = None) -> bytes:
-    """JPEG of the page, or of its 'top' / 'bottom' part (with overlap)."""
+def render(pdf: bytes) -> bytes:
+    """JPEG of the page."""
     try:
         page = pdfium.PdfDocument(pdf)[0]
-        w, h = page.get_size()
-        if part is None:
-            crop, span_h = (0, 0, 0, 0), h
-        else:
-            keep = h * (0.5 + policy.SPLIT_OVERLAP / 2)
-            cut = h - keep
-            # crop = amount cut off (left, bottom, right, top), in PDF units
-            crop = (0, cut, 0, 0) if part == "top" else (0, 0, 0, cut)
-            span_h = keep
-        scale = policy.IMAGE_LONG_EDGE_PX / max(w, span_h)
-        img = page.render(scale=scale, crop=crop).to_pil().convert("RGB")
-    except RenderError:
-        raise
+        scale = policy.IMAGE_LONG_EDGE_PX / max(page.get_size())
+        img = page.render(scale=scale).to_pil().convert("RGB")
     except Exception as exc:  # noqa: BLE001: a damaged page is a render failure, not a crash
         raise RenderError(f"pdfium could not render the page: {type(exc).__name__}") from exc
     return _encode(img)
@@ -576,13 +553,13 @@ def text_layer(pdf: bytes) -> str:
 - [ ] **Step 5: Run to verify they pass**
 
 Run: `cd search-service && ./venv/bin/python -m pytest tests/test_parse_render.py -v`
-Expected: 5 PASS. If the long-edge assertion is off by one pixel (pdfium rounds), change both assertions to `abs(max(img.size) - policy.IMAGE_LONG_EDGE_PX) <= 1`, not the code.
+Expected: 4 PASS. If the long-edge assertion is off by one pixel (pdfium rounds), change it to `abs(max(img.size) - policy.IMAGE_LONG_EDGE_PX) <= 1`, not the code.
 
 - [ ] **Step 6: Commit**
 
 ```bash
 git add search-service/worker/parsing/render.py search-service/worker/parsing/policy.py search-service/tests/test_parse_render.py
-git commit -m "feat(parse): render pages and halves to JPEG; page text layer via pdfium"
+git commit -m "feat(parse): render a page to JPEG; page text layer via pdfium"
 ```
 
 ---
@@ -830,9 +807,7 @@ Expected: 8 rows (7 leftovers and 1 withdrawn row stamped `+gs300`). Record them
 
 - [ ] **Step 5: Probe 5.4.4, oversized pages.** For each page over 22MB in the 4 oversized documents (find them: `./venv/bin/python -c "from worker.parsing import pages,policy; import sys; [print(p.number, len(p.pdf)) for p in pages.split_pages(open(sys.argv[1],'rb').read()) if len(p.pdf) > policy.MAX_PAGE_PDF_BYTES]" <file>`), run `oversized --pdf <file> --page <n>`. Record page_pdf_bytes, jpeg_bytes, finish, and a by-eye comparison of the output with the page.
 
-- [ ] **Step 6: Probe 5.4.5, the split.** On the densest length page, call the real-time endpoint on the `top` and `bottom` images (`render.render(pdf, part=...)` with `policy.openrouter_image_body(route, img, part=...)`, using `_chat` from the probe in a Python shell). Check by eye that no table row is lost or duplicated across the join.
-
-- [ ] **Step 7: Write `docs/research/2026-12-<dd>-parse-batch-probe.md`** with the JSON outputs (text heads and tails only, no full transcriptions) and this decision table, filled in:
+- [ ] **Step 6: Write `docs/research/2026-12-<dd>-parse-batch-probe.md`** with the JSON outputs (text heads and tails only, no full transcriptions) and this decision table, filled in:
 
 | Decision | Setting / code | Rule |
 |---|---|---|
@@ -842,10 +817,10 @@ Expected: 8 rows (7 leftovers and 1 withdrawn row stamped `+gs300`). Record them
 | Served-model check | `batch._served_ok` (Task D6) | Accepts the exact `model` strings the probe saw |
 | Result pagination keys | `batch_client.results` (Task D3) | The envelope's list key and cursor key as observed |
 | Effort honoured | parity gate (Task F2) | Batch output_tokens median within 15% of real time |
-| Length strategy | `PARSE_LENGTH_RETRY` default | `true` if the retry budget finished the page; `false` if output repeated (repetition > 0.5) |
+| Length strategy | `PARSE_LENGTH_RETRY` default | `true` if the retry budget finished the page; `false` if output repeated (repetition > 0.5). If neither finished a page, those pages take the text-layer fallback. Record them: they are the evidence for adding a split-page step later (deliberately left out of this plan) |
 | Image long edge | `policy.IMAGE_LONG_EDGE_PX` | Keep 2000 unless the oversized parses were unreadable |
 
-- [ ] **Step 8: Apply the decisions** (one-line edits to the defaults named above), run `cd search-service && ./venv/bin/python -m pytest tests/test_config.py tests/test_model_pins.py -v` (PASS), and commit:
+- [ ] **Step 7: Apply the decisions** (one-line edits to the defaults named above), run `cd search-service && ./venv/bin/python -m pytest tests/test_config.py tests/test_model_pins.py -v` (PASS), and commit:
 
 ```bash
 git add docs/research/ search-service/app/config.py search-service/worker/parsing/policy.py
@@ -889,13 +864,6 @@ def test_image_body_same_policy_no_pdf_plugin():
     assert "plugins" not in o
 
 
-def test_split_halves_say_which_half_they_are():
-    top = policy.openrouter_image_body("r", JPEG, part="top")["messages"][0]["content"][1]["text"]
-    bottom = policy.openrouter_image_body("r", JPEG, part="bottom")["messages"][0]["content"][1]["text"]
-    assert top.startswith(policy.PROMPT) and "TOP part" in top
-    assert bottom.startswith(policy.PROMPT) and "BOTTOM part" in bottom
-
-
 def test_batch_params_match_the_real_time_policy():
     src = {"type": "url", "url": "https://example/p.pdf"}
     b = policy.batch_message_params(src)
@@ -910,7 +878,7 @@ def test_batch_params_match_the_real_time_policy():
 def test_ladder_constants_are_fingerprinted(monkeypatch):
     before = policy.fingerprint()
     for name, value in [("LENGTH_RETRY_MAX_TOKENS", 1), ("IMAGE_LONG_EDGE_PX", 1),
-                        ("IMAGE_MAX_BYTES", 1), ("SPLIT_OVERLAP", 0.5)]:
+                        ("IMAGE_MAX_BYTES", 1)]:
         monkeypatch.setattr(policy, name, value)
         assert policy.fingerprint() != before, name
         monkeypatch.undo()
@@ -923,30 +891,14 @@ Expected: the new tests FAIL (`AttributeError: … LENGTH_RETRY_MAX_TOKENS`, `un
 
 - [ ] **Step 3: Implement.** In `policy.py`:
 
-  1. Set `POLICY_VERSION = "p4"`, and add to the module docstring's list of things that need a bump: "the ladder constants (LENGTH_RETRY_*, IMAGE_*, SPLIT_OVERLAP, PART_NOTE)".
+  1. Set `POLICY_VERSION = "p4"`, and add to the module docstring's list of things that need a bump: "the ladder constants (LENGTH_RETRY_*, IMAGE_*)".
   2. Under `EFFORT`, add:
 
 ```python
 # finish=length (spec 4.2 step 3): one retry at this budget, with this timeout,
-# before the page is split. Only when settings.parse_length_retry is on.
+# before the text-layer fallback. Only when settings.parse_length_retry is on.
 LENGTH_RETRY_MAX_TOKENS = 64000
 LENGTH_RETRY_TIMEOUT_S = 900.0
-
-# Appended to the prompt for each half of a split page (spec 4.2 step 4).
-PART_NOTE = {
-    "top": ("This image is the TOP part of the page; the bottom part is sent "
-            "separately. Transcribe only what is visible here. A line cut at the "
-            "lower edge also appears in the other part; transcribe it only if it "
-            "is complete here."),
-    "bottom": ("This image is the BOTTOM part of the page; the top part was sent "
-               "separately. Transcribe only what is visible here. A line cut at the "
-               "upper edge also appears in the other part; transcribe it only if "
-               "it is complete here."),
-}
-
-
-def prompt(part: str | None = None) -> str:
-    return PROMPT if part is None else f"{PROMPT}\n\n{PART_NOTE[part]}"
 ```
 
   3. Replace `openrouter_body` and add the two new builders:
@@ -970,9 +922,8 @@ def openrouter_body(route: str, pdf: bytes, max_tokens: int = MAX_TOKENS) -> dic
     }
 
 
-def openrouter_image_body(route: str, image: bytes, part: str | None = None,
-                          max_tokens: int = MAX_TOKENS) -> dict:
-    """Chat Completions body for one page (or half page) as a JPEG (render.py).
+def openrouter_image_body(route: str, image: bytes, max_tokens: int = MAX_TOKENS) -> dict:
+    """Chat Completions body for one page as a JPEG (render.py).
     Same model, routing, effort and prompt as the PDF body; no PDF plugin."""
     return {
         "model": route,
@@ -983,7 +934,7 @@ def openrouter_image_body(route: str, image: bytes, part: str | None = None,
         "messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {
                 "url": "data:image/jpeg;base64," + base64.b64encode(image).decode()}},
-            {"type": "text", "text": prompt(part)},
+            {"type": "text", "text": PROMPT},
         ]}],
     }
 
@@ -1010,11 +961,9 @@ def batch_message_params(source: dict) -> dict:
         "length_retry_timeout_s": LENGTH_RETRY_TIMEOUT_S,
         "image_long_edge_px": IMAGE_LONG_EDGE_PX,
         "image_max_bytes": IMAGE_MAX_BYTES,
-        "split_overlap": SPLIT_OVERLAP,
-        "part_note": PART_NOTE,
 ```
 
-- [ ] **Step 4: Pin p4.** Run: `cd search-service && ./venv/bin/python -c "from worker.parsing import policy; print(policy.fingerprint())"`. Add the printed value to `PINNED` in `tests/test_parse_policy.py` as `"p4": "<value>",` with the comment `# p4: page ladder (retry budget, image path, split halves)`.
+- [ ] **Step 4: Pin p4.** Run: `cd search-service && ./venv/bin/python -c "from worker.parsing import policy; print(policy.fingerprint())"`. Add the printed value to `PINNED` in `tests/test_parse_policy.py` as `"p4": "<value>",` with the comment `# p4: page ladder (retry budget, image path)`.
 
 - [ ] **Step 5: Run to verify they pass**
 
@@ -1507,7 +1456,7 @@ def api(monkeypatch):
             return r
     a = API()
     monkeypatch.setattr(openrouter, "request", a)
-    monkeypatch.setattr(render, "render", lambda pdf, part=None: b"JPEG-" + (part or "page").encode())
+    monkeypatch.setattr(render, "render", lambda pdf: b"JPEG-page")
     monkeypatch.setattr(render, "text_layer", lambda pdf: LAYER)
     return a
 
@@ -1549,26 +1498,18 @@ def test_length_gets_one_bigger_budget_retry_never_an_identical_one(settings, ap
     assert api.timeouts[1] == policy.LENGTH_RETRY_TIMEOUT_S
 
 
-def test_length_twice_splits_into_halves(settings, api):
-    api.replies = [ok("half", "length"), ok("half", "length"), ok("top 1 2 3"), ok("bottom 4 5")]
+def test_length_twice_falls_back_to_the_text_layer(settings, api):
+    api.replies = [ok("half", "length"), ok("half", "length")]
     o = ladder.resolve(settings, PAGE)
-    assert (o.status, o.method, o.text) == ("done", "split", "top 1 2 3\n\nbottom 4 5")
-    assert kinds(api) == ["file", "file", "image_url", "image_url"]
-    assert "TOP part" in api.bodies[2]["messages"][0]["content"][1]["text"]
-    assert "BOTTOM part" in api.bodies[3]["messages"][0]["content"][1]["text"]
+    assert (o.status, o.method, o.text) == ("fallback", "text_layer", LAYER)
+    assert len(api.bodies) == 2
 
 
-def test_length_retry_off_goes_straight_to_the_split(api):
+def test_length_retry_off_falls_back_at_once(api):
     s = Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("k"), parse_length_retry=False)
-    api.replies = [ok("half", "length"), ok("top"), ok("bottom")]
-    assert ladder.resolve(s, PAGE).method == "split"
-    assert len(api.bodies) == 3
-
-
-def test_a_failed_half_falls_back(settings, api):
-    api.replies = [ok("half", "length"), ok("half", "length"), ok("top"), ok("b", "length")]
-    o = ladder.resolve(settings, PAGE)
-    assert o.status == "fallback" and "split" in o.error
+    api.replies = [ok("half", "length")]
+    assert ladder.resolve(s, PAGE).status == "fallback"
+    assert len(api.bodies) == 1
 
 
 def test_oversized_page_goes_as_an_image(settings, api):
@@ -1579,7 +1520,7 @@ def test_oversized_page_goes_as_an_image(settings, api):
 
 
 def test_render_failure_falls_back(settings, api, monkeypatch):
-    def boom(pdf, part=None):
+    def boom(pdf):
         raise render.RenderError("too big")
     monkeypatch.setattr(render, "render", boom)
     o = ladder.resolve(settings, BIG)
@@ -1650,11 +1591,10 @@ already paid for; without it the ladder starts with a real-time request.
   2. refusal, empty output, or an unknown finish: one more try
   3. finish=length: one retry at LENGTH_RETRY_MAX_TOKENS (if parse_length_retry);
      never an identical retry
-  4. still length: the page's top and bottom halves as images, joined
-  5. still unsettled: the page's own text layer (status 'fallback')
+  4. still unsettled: the page's own text layer (status 'fallback')
   A finished page with an HTML table gets one retry; the better reply is kept.
 
-Only page-content problems reach step 5. FatalParseError and
+Only page-content problems reach step 4. FatalParseError and
 TransientParseError propagate (with the page number and the spend so far): an
 outage or an empty credit balance must never be stored as fallback text.
 """
@@ -1671,7 +1611,7 @@ logger = logging.getLogger(__name__)
 @dataclass
 class PageOutcome:
     status: str                 # done | fallback
-    method: str                 # pdf | image | split | text_layer
+    method: str                 # pdf | image | text_layer
     text: str
     finish: str | None
     attempts: int
@@ -1700,13 +1640,13 @@ class _Run:
         return a
 
     def send(self, kind: str, max_tokens: int = policy.MAX_TOKENS,
-             timeout: float | None = None, part: str | None = None) -> Attempt:
+             timeout: float | None = None) -> Attempt:
         route = self.s.parse_openrouter_model
         if kind == "pdf":
             body = policy.openrouter_body(route, self.page.pdf, max_tokens=max_tokens)
         else:
-            body = policy.openrouter_image_body(route, render.render(self.page.pdf, part=part),
-                                                part=part, max_tokens=max_tokens)
+            body = policy.openrouter_image_body(route, render.render(self.page.pdf),
+                                                max_tokens=max_tokens)
         try:
             return self.count(openrouter.request(self.s, body, timeout))
         except (FatalParseError, TransientParseError) as exc:
@@ -1744,12 +1684,6 @@ def resolve(settings, page: SourcePage, first: Attempt | None = None) -> PageOut
         if a.finish == "length" and settings.parse_length_retry:
             a = run.send(kind, max_tokens=policy.LENGTH_RETRY_MAX_TOKENS,
                          timeout=policy.LENGTH_RETRY_TIMEOUT_S)
-        if a.finish == "length":
-            halves = [run.send("split", part=p) for p in ("top", "bottom")]
-            problems = [run.problem(h) for h in halves if run.problem(h)]
-            if problems:
-                return run.fallback(f"split: {problems[0]}")
-            return run.done("\n\n".join(policy.normalize(h.text) for h in halves), "split")
         problem = run.problem(a)
         if problem:
             return run.fallback(problem)
@@ -1774,7 +1708,7 @@ Expected: all PASS.
 
 ```bash
 git add search-service/worker/parsing/ladder.py search-service/tests/test_parse_ladder.py
-git commit -m "feat(parse): page ladder — image path, bigger budget, split, text-layer fallback"
+git commit -m "feat(parse): page ladder — image path, bigger budget, text-layer fallback"
 ```
 
 ### Task C5: Streaming split
@@ -2314,11 +2248,11 @@ def test_no_file_returns_none(env):
     assert run(loader=lambda: None) is None
 
 
-def test_notes_list_image_split_fallback_and_low_quality_pages(env, monkeypatch):
-    outs = {1: PageOutcome("done", "split", "a", "stop", 3, 0.0, flags=["low_quality"]),
+def test_notes_list_image_fallback_and_low_quality_pages(env, monkeypatch):
+    outs = {1: PageOutcome("done", "image", "a", "stop", 3, 0.0, flags=["low_quality"]),
             3: PageOutcome("fallback", "text_layer", "b", "refusal", 2, 0.0, flags=["fallback"])}
     monkeypatch.setattr(ladder, "resolve", lambda st, p, first=None: outs[p.number])
-    assert run().notes == {"split": [1], "low_quality": [1], "fallback": [3]}
+    assert run().notes == {"image": [1], "low_quality": [1], "fallback": [3]}
 
 
 def test_a_fatal_page_keeps_the_finished_ones_and_raises(env, monkeypatch, caplog):
@@ -2366,7 +2300,7 @@ parse_with_pages(doc, mode, load_bytes) -> ParsedText | DEFERRED | None
   3. Every 'pending' or 'returned' page through the ladder, page-parallel. Each
      outcome is written as it arrives, so a failure keeps every finished page.
   4. Stitch the done/fallback pages; notes name the pages that took the image,
-     split or fallback path or were flagged low_quality.
+     or fallback path or were flagged low_quality.
 No pooled connection is held while a model call is in flight.
 """
 import hashlib
@@ -2467,7 +2401,7 @@ def assemble(rows: list) -> ParsedText:
     full, bounds = pages.stitch({r.page_number: r.text or "" for r in rows})
     notes: dict[str, list] = {}
     for r in rows:
-        if r.method in ("image", "split"):
+        if r.method == "image":
             notes.setdefault(r.method, []).append(r.page_number)
         if "low_quality" in r.flags:
             notes.setdefault("low_quality", []).append(r.page_number)
@@ -3120,22 +3054,20 @@ def test_create_posts_routing_fields_before_requests(calls):
     assert sent["headers"]["Authorization"] == "Bearer sk-or-test"
 
 
-def test_a_definite_rejection_carries_its_status(calls):
+def test_a_rejection_says_why(calls):
     log, replies = calls
     replies.append(Resp(400, {"error": {"message": "bad item"}}))
-    with pytest.raises(batch_client.BatchAPIError, match="bad item") as exc:
+    with pytest.raises(batch_client.BatchAPIError, match="bad item"):
         batch_client.create("r", [])
-    assert exc.value.status == 400
 
 
 @pytest.mark.parametrize("reply", [Resp(503, {}), Resp(429, {}), Resp(200, None),
                                    batch_client.requests.ConnectionError("reset")])
-def test_an_unknown_outcome_has_no_status(calls, reply):
+def test_every_failure_is_a_batch_api_error(calls, reply):
     log, replies = calls
     replies.append(reply)
-    with pytest.raises(batch_client.BatchAPIError) as exc:
+    with pytest.raises(batch_client.BatchAPIError):
         batch_client.create("r", [])
-    assert exc.value.status is None
 
 
 def test_results_follow_has_more_and_last_id(calls):
@@ -3158,13 +3090,6 @@ def test_results_accept_a_bare_list(calls):
     log, replies = calls
     replies.append(Resp(200, [{"custom_id": "a"}]))
     assert [i["custom_id"] for i in batch_client.results("b1")] == ["a"]
-
-
-def test_list_recent(calls):
-    log, replies = calls
-    replies.append(Resp(200, {"data": [{"id": "b1"}]}))
-    assert batch_client.list_recent() == [{"id": "b1"}]
-    assert log[0]["params"] == {"limit": 100}
 ```
 
 - [ ] **Step 2: Run to verify they fail**
@@ -3177,10 +3102,10 @@ Expected: FAIL with `ImportError`.
 ```python
 """OpenRouter Batch API (POST/GET https://openrouter.ai/api/v1/batches).
 
-BatchAPIError.status is the HTTP status of a definite rejection (a 4xx other
-than 408/429): the batch was not created. It is None when the outcome is
-unknown (network error, timeout, 408/429/5xx, unreadable body); a create may
-then have succeeded, and batch.reconcile decides.
+Every failure (rejection, network error, timeout, 408/429/5xx, unreadable
+body) is a BatchAPIError. batch.submit treats them all alike and sends the
+pages to real time. A create that timed out but did succeed costs those pages
+twice; that is accepted in exchange for having no reconciliation step.
 
 The result envelope and cursor names follow the probe (Task B2). Both the
 has_more/last_id and the next_cursor forms are accepted.
@@ -3196,9 +3121,7 @@ TERMINAL = {"completed", "ended", "failed", "expired", "cancelled"}
 
 
 class BatchAPIError(RuntimeError):
-    def __init__(self, message: str, status: int | None = None):
-        super().__init__(message)
-        self.status = status
+    pass
 
 
 def _call(method: str, url: str, **kw):
@@ -3206,12 +3129,9 @@ def _call(method: str, url: str, **kw):
         r = requests.request(method, url, headers={"Authorization": _auth_header(get_settings())}, **kw)
     except requests.RequestException as exc:
         raise BatchAPIError(type(exc).__name__) from exc
-    if r.status_code in (408, 429) or r.status_code >= 500:
-        raise BatchAPIError(f"HTTP {r.status_code}")
     if r.status_code >= 400:
         detail = _error_detail(r)
-        raise BatchAPIError(f"HTTP {r.status_code}: {detail}" if detail else f"HTTP {r.status_code}",
-                            r.status_code)
+        raise BatchAPIError(f"HTTP {r.status_code}: {detail}" if detail else f"HTTP {r.status_code}")
     try:
         return r.json()
     except ValueError as exc:
@@ -3230,11 +3150,6 @@ def create(route: str, items: list) -> dict:
 
 def get(batch_id: str) -> dict:
     return _call("GET", f"{API}/{batch_id}", timeout=60)
-
-
-def list_recent(limit: int = 100) -> list:
-    b = _call("GET", API, params={"limit": limit}, timeout=60)
-    return b.get("data", []) if isinstance(b, dict) else b
 
 
 def results(batch_id: str):
@@ -3343,20 +3258,6 @@ def test_apportion_by_tokens():
     assert batch._apportion(0.03, [100, 200]) == pytest.approx([0.01, 0.02])
     assert batch._apportion(0.02, [0, 0]) == pytest.approx([0.01, 0.01])
     assert batch._apportion(0.02, []) == []
-
-
-def test_chunks_respect_the_byte_limit():
-    items = [{"custom_id": str(i), "body": {"x": "y" * 100}} for i in range(5)]
-    chunks = batch._chunks(items, max_bytes=300)
-    assert [len(c) for c in chunks] == [2, 2, 1]
-    assert [i for c in chunks for i in c] == items
-    assert batch._chunks(items) == [items]
-
-
-def test_when_reads_seconds_and_iso():
-    assert batch._when(1765342800) == utc(2025, 12, 10, 5, 0)
-    assert batch._when("2026-12-10T05:00:00Z") == utc(2026, 12, 10, 5, 0)
-    assert batch._when(None) < utc(1970, 1, 2)
 ```
 
 - [ ] **Step 2: Run to verify they fail**
@@ -3373,10 +3274,14 @@ tick(), once per worker loop (worker/main.py):
   submit     once per Eastern date (due_date), when PARSE_BATCH_ENABLED
   release    when disabled (kill switch): waiting jobs with nothing in a batch
              go back to the claim and parse in real time
-  reconcile  batch rows left 'submitting' by a crash or an unknown outcome
   collect    every parse_batch_poll_minutes: finished batches -> pages
-             'returned'; batches older than parse_batch_stale_hours -> their
-             pages to real time
+             'returned'; batches older than parse_batch_stale_hours (including
+             a row a crash left 'submitting') -> their pages to real time
+
+One night is one batch. Pages past PARSE_BATCH_MAX_PAGES or MAX_BATCH_BYTES
+wait for the next night, first in line (held_by_cap). Anything that goes wrong
+with a batch or one of its items sends the pages to real time, never to another
+night.
 
 The collector only stores replies (status 'returned'). The parse stage's
 ladder finalizes them, so a batch page and a real-time page are finished by
@@ -3402,8 +3307,6 @@ logger = logging.getLogger(__name__)
 
 LOCK_KEY = 7_041_215_001               # pg advisory lock: one submitter at a time
 MAX_BATCH_BYTES = 190 * 1024 * 1024    # OpenRouter accepts 200 MB per batch
-RECONCILE_AFTER = timedelta(minutes=10)
-_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _last_poll = float("-inf")
 
 
@@ -3466,35 +3369,12 @@ def _apportion(billed: float, weights: list) -> list:
     if total <= 0:
         return [billed / len(weights)] * len(weights)
     return [billed * w / total for w in weights]
-
-
-def _chunks(items: list, max_bytes: int | None = None) -> list:
-    limit = MAX_BATCH_BYTES if max_bytes is None else max_bytes
-    chunks, cur, size = [], [], 2
-    for it in items:
-        n = len(json.dumps(it)) + 2
-        if cur and size + n > limit:
-            chunks.append(cur)
-            cur, size = [], 2
-        cur.append(it)
-        size += n
-    if cur:
-        chunks.append(cur)
-    return chunks
-
-
-def _when(value) -> datetime:
-    if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value, timezone.utc)
-    if isinstance(value, str):
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    return _EPOCH
 ```
 
 - [ ] **Step 4: Run to verify they pass**
 
 Run: `cd search-service && ./venv/bin/python -m pytest tests/test_parse_batch.py -v`
-Expected: all PASS. (`test_chunks_respect_the_byte_limit`: each item serializes to about 140 bytes, so 300 bytes holds two.) If the arithmetic differs, compute `len(json.dumps(items[0])) + 2`, set `max_bytes` to fit exactly two, and keep the assertion.
+Expected: all PASS.
 
 - [ ] **Step 5: Commit**
 
@@ -3550,7 +3430,7 @@ def db():
 
 class FakeOpenRouter:
     def __init__(self):
-        self.created, self.batches, self.items, self.listing, self.fail = [], {}, {}, [], None
+        self.created, self.batches, self.items, self.fail = [], {}, {}, None
 
     def create(self, route, items):
         if self.fail:
@@ -3566,9 +3446,6 @@ class FakeOpenRouter:
     def results(self, bid):
         return iter(self.items.get(bid, []))
 
-    def list_recent(self, limit=100):
-        return self.listing
-
 
 @pytest.fixture
 def env(db, monkeypatch):
@@ -3581,7 +3458,7 @@ def env(db, monkeypatch):
         conn.execute("TRUNCATE parse_batches, parse_pages, ingestion_jobs, documents CASCADE")
     from worker.parsing import batch, batch_client, pagefiles
     fake = FakeOpenRouter()
-    for name in ("create", "get", "results", "list_recent"):
+    for name in ("create", "get", "results"):
         monkeypatch.setattr(batch_client, name, getattr(fake, name))
     monkeypatch.setattr(pagefiles, "url", lambda key: f"https://s3.example/{key}")
     monkeypatch.setattr(pagefiles, "get", lambda key: b"%PDF-" + key.encode())
@@ -3680,10 +3557,11 @@ def test_the_cap_holds_the_rest_and_held_pages_go_first_next_night(env):
     assert page_states(db, b) == ["submitted", "pending"]
 
 
-def test_a_rejected_submit_sends_its_documents_to_real_time(env):
+@pytest.mark.parametrize("error", ["HTTP 400: bad", "ReadTimeout"])
+def test_a_failed_submit_sends_its_documents_to_real_time(env, error):
     batch, fake, configure, db = env
     from worker.parsing.batch_client import BatchAPIError
-    fake.fail = BatchAPIError("HTTP 400: bad", status=400)
+    fake.fail = BatchAPIError(error)
     d = seed(db, 2)
     batch.submit(NIGHT)
     assert page_states(db, d) == ["pending", "pending"]
@@ -3691,29 +3569,30 @@ def test_a_rejected_submit_sends_its_documents_to_real_time(env):
     assert q(db, "SELECT status FROM parse_batches") == [("abandoned",)]
 
 
-def test_an_unknown_submit_outcome_is_left_for_reconcile(env):
+def test_a_page_file_that_cannot_be_read_abandons_the_night(env, monkeypatch):
     batch, fake, configure, db = env
-    from worker.parsing.batch_client import BatchAPIError
-    fake.fail = BatchAPIError("ReadTimeout")
-    d = seed(db, 2)
+    configure(parse_batch_file_transport="inline")
+    from worker.parsing import pagefiles
+    monkeypatch.setattr(pagefiles, "get", lambda key: (_ for _ in ()).throw(OSError("no such key")))
+    d = seed(db, 1)
     batch.submit(NIGHT)
-    assert page_states(db, d) == ["submitted", "submitted"]
-    assert q(db, "SELECT status FROM parse_batches") == [("submitting",)]
+    assert fake.created == [] and job(db, d)[2] == "immediate"
+    assert q(db, "SELECT status FROM parse_batches") == [("abandoned",)]
 
 
-def test_items_over_the_size_limit_go_in_more_than_one_batch(env, monkeypatch):
+def test_the_byte_limit_holds_the_rest_for_the_next_night(env, monkeypatch):
     batch, fake, configure, db = env
     configure(parse_batch_file_transport="inline")
     monkeypatch.setattr(batch, "MAX_BATCH_BYTES", 3000)
     d = seed(db, 3)
-    batch.submit(NIGHT)
-    assert len(fake.created) >= 2
-    rows = q(db, "SELECT status, request_count FROM parse_batches ORDER BY created_at")
-    assert all(s == "submitted" for s, _ in rows) and sum(n for _, n in rows) == 3
-    assert q(db, "SELECT count(DISTINCT batch_id) FROM parse_pages WHERE document_id=%s", d)[0][0] == len(rows)
+    assert batch.submit(NIGHT) == 2
+    assert len(fake.created) == 1 and len(fake.created[0][1]) == 2
+    assert q(db, "SELECT request_count FROM parse_batches") == [(2,)]
+    assert page_states(db, d) == ["submitted", "submitted", "pending"]
+    assert q(db, "SELECT held_by_cap FROM parse_pages WHERE document_id=%s AND page_number=3", d) == [(True,)]
 ```
 
-The inline item for one page is about 1.4 KB of JSON (most of it the prompt), so a 3,000-byte limit holds two items. If `len(fake.created)` comes out as 1, lower `MAX_BATCH_BYTES` in the test to just above one item's size, and keep the assertion.
+The inline item for one page is about 1.4 KB of JSON (most of it the prompt), so a 3,000-byte limit holds two items. If the count comes out differently, set `MAX_BATCH_BYTES` in the test to fit exactly two (`len(json.dumps(item)) + 2` each, plus 2), and keep the assertions.
 
 - [ ] **Step 2: Run to verify they fail**
 
@@ -3797,20 +3676,18 @@ def _item(page_id, key: str, transport: str) -> dict:
     return {"custom_id": str(page_id), "body": policy.batch_message_params(source)}
 
 
-def _post(row_id, items: list, route: str) -> None:
-    try:
-        created = batch_client.create(route, items)
-    except batch_client.BatchAPIError as exc:
-        if exc.status is None:
-            logger.error("batch %s: submit outcome unknown (%s); reconcile decides", row_id, exc)
-            return
-        with get_pool().connection() as conn:
-            _unsend(conn, row_id, f"submit rejected: {exc}", "abandoned")
-        return
-    with get_pool().connection() as conn:
-        conn.execute("""UPDATE parse_batches SET openrouter_batch_id = %s, status = 'submitted', submitted_at = now()
-                        WHERE id = %s""", (created["id"], row_id))
-    logger.info("batch %s: submitted %d pages as %s", row_id, len(items), created["id"])
+def _build(take: list, transport: str) -> list:
+    """Items in claim order, stopping before MAX_BATCH_BYTES (one night is one
+    batch; pages past the limit are not even read)."""
+    items, size = [], 2
+    for pid, key in take:
+        it = _item(pid, key, transport)
+        n = len(json.dumps(it)) + 2
+        if items and size + n > MAX_BATCH_BYTES:
+            break
+        items.append(it)
+        size += n
+    return items
 
 
 def submit(now: datetime) -> int:
@@ -3818,7 +3695,9 @@ def submit(now: datetime) -> int:
 
     The claim (date check, page selection, rows marked 'submitted') commits in
     one transaction under an advisory lock, BEFORE the POST. A crash after it
-    leaves a 'submitting' row that reconcile() resolves."""
+    leaves a 'submitting' row; collect() sends its pages to real time once it
+    is older than parse_batch_stale_hours. Any failure to build or post the
+    batch sends its pages to real time at once."""
     s = get_settings()
     day = due_date(now, s)
     with get_pool().connection() as conn:
@@ -3835,32 +3714,35 @@ def submit(now: datetime) -> int:
             if not take:
                 conn.execute("INSERT INTO parse_batches (eastern_date, status) VALUES (%s, 'empty')", (day,))
                 return 0
-            first = conn.execute(
+            row_id = conn.execute(
                 """INSERT INTO parse_batches (eastern_date, status, request_count)
                    VALUES (%s, 'submitting', %s) RETURNING id""", (day, len(take))).fetchone()[0]
             conn.execute("""UPDATE parse_pages SET status = 'submitted', batch_id = %s, held_by_cap = false,
-                                   updated_at = now() WHERE id = ANY(%s)""", (first, [r[0] for r in take]))
+                                   updated_at = now() WHERE id = ANY(%s)""", (row_id, [r[0] for r in take]))
     if held:
         logger.warning("batch %s: %d pages over PARSE_BATCH_MAX_PAGES=%d wait for the next night",
                        day, len(held), s.parse_batch_max_pages)
-    chunks = _chunks([_item(pid, key, s.parse_batch_file_transport) for pid, key in take])
-    row_ids = [first]
-    if len(chunks) > 1:
+    try:
+        items = _build(take, s.parse_batch_file_transport)
+        left = [pid for pid, _ in take[len(items):]]
+        if left:
+            with get_pool().connection() as conn:
+                conn.execute("""UPDATE parse_pages SET status = 'pending', batch_id = NULL, held_by_cap = true,
+                                       updated_at = now() WHERE id = ANY(%s)""", (left,))
+                conn.execute("UPDATE parse_batches SET request_count = %s WHERE id = %s", (len(items), row_id))
+            logger.warning("batch %s: %d pages over the %d-byte batch limit wait for the next night",
+                           day, len(left), MAX_BATCH_BYTES)
+        created = batch_client.create(s.parse_batch_route, items)
+    except Exception as exc:  # noqa: BLE001: a presign, S3 read or POST failure; never retried tonight
         with get_pool().connection() as conn:
-            conn.execute("UPDATE parse_batches SET request_count = %s WHERE id = %s", (len(chunks[0]), first))
-            for chunk in chunks[1:]:
-                extra = conn.execute(
-                    """INSERT INTO parse_batches (eastern_date, status, request_count)
-                       VALUES (%s, 'submitting', %s) RETURNING id""", (day, len(chunk))).fetchone()[0]
-                conn.execute("UPDATE parse_pages SET batch_id = %s WHERE id = ANY(%s::uuid[])",
-                             (extra, [it["custom_id"] for it in chunk]))
-                row_ids.append(extra)
-    for row_id, chunk in zip(row_ids, chunks):
-        _post(row_id, chunk, s.parse_batch_route)
-    return len(take)
+            _unsend(conn, row_id, f"submit failed: {exc}", "abandoned")
+        return 0
+    with get_pool().connection() as conn:
+        conn.execute("""UPDATE parse_batches SET openrouter_batch_id = %s, status = 'submitted', submitted_at = now()
+                        WHERE id = %s""", (created["id"], row_id))
+    logger.info("batch %s: submitted %d pages as %s", row_id, len(items), created["id"])
+    return len(items)
 ```
-
-An exception while building items (a failed presign or S3 read) propagates to `tick`'s caller and is logged. Its rows stay `submitting`, and `reconcile` sends the pages to real time ten minutes later.
 
 - [ ] **Step 4: Run to verify they pass**
 
@@ -3871,10 +3753,10 @@ Expected: all PASS.
 
 ```bash
 git add search-service/worker/parsing/batch.py search-service/tests/test_parse_batch_db.py
-git commit -m "feat(parse): nightly batch submit (once per Eastern date, cap, orphans, chunking)"
+git commit -m "feat(parse): nightly batch submit (once per Eastern date, page and byte caps, orphans)"
 ```
 
-### Task D6: Collect, the 30-hour rule, and reconcile
+### Task D6: Collect and the 30-hour rule
 
 **Files:**
 - Modify: `search-service/worker/parsing/batch.py`
@@ -3928,32 +3810,22 @@ def test_a_truncated_or_refused_reply_is_stored_for_the_ladder(env):
         == ["length", "refusal"]
 
 
-def test_a_failed_item_goes_back_once_then_to_real_time(env):
+@pytest.mark.parametrize("bad", [
+    lambda p: {"custom_id": str(p), "error": {"message": "fetch failed"}},
+    lambda p: ok_item(p, msg("x", model="some-other-model")),   # never stored as text
+    None,                                                       # missing from the results
+])
+def test_a_failed_item_goes_straight_to_real_time(env, bad):
     batch, fake, configure, db = env
     d = seed(db, 2)
     batch.submit(NIGHT)
     p1, p2 = page_ids(db, d)
-    finish_batch(fake, "or-1", [ok_item(p1), {"custom_id": str(p2), "error": {"message": "fetch failed"}}])
+    finish_batch(fake, "or-1", [ok_item(p1)] + ([bad(p2)] if bad else []))
     batch.collect(NIGHT + timedelta(hours=2))
-    assert page_states(db, d) == ["returned", "pending"]
-    assert job(db, d)[1] is True                            # still waiting: next night
-    batch.submit(NIGHT + timedelta(days=1))
-    finish_batch(fake, "or-2", [])                          # missing this time
-    batch.collect(NIGHT + timedelta(days=1, hours=2))
-    row = q(db, "SELECT status, finish, error FROM parse_pages WHERE id=%s", p2)[0]
-    assert row[0] == "returned" and row[1] is None and row[2].startswith("batch: missing")
+    row = q(db, "SELECT status, text, finish, error FROM parse_pages WHERE id=%s", p2)[0]
+    # 'returned' with no text: the ladder parses it in real time on the next claim.
+    assert row[0] == "returned" and row[1] is None and row[2] is None and row[3].startswith("batch: ")
     assert job(db, d)[1] is False
-
-
-def test_a_reply_from_another_model_is_never_stored(env):
-    batch, fake, configure, db = env
-    d = seed(db, 1)
-    batch.submit(NIGHT)
-    p1, = page_ids(db, d)
-    finish_batch(fake, "or-1", [ok_item(p1, msg("x", model="some-other-model"))])
-    batch.collect(NIGHT + timedelta(hours=2))
-    row = q(db, "SELECT status, text, error FROM parse_pages WHERE id=%s", p1)[0]
-    assert row[0] == "pending" and row[1] is None and "some-other-model" in row[2]
 
 
 def test_a_job_with_only_oversized_pages_left_is_released(env):
@@ -3994,43 +3866,28 @@ def test_collect_survives_one_bad_batch(env, monkeypatch):
     assert page_states(db, a) == ["submitted"] and page_states(db, b) == ["returned"]
 
 
-def _stuck(db, minutes_ago):
+def test_a_row_a_crash_left_submitting_goes_to_real_time_after_30_hours(env, monkeypatch):
+    batch, fake, configure, db = env
+    d = seed(db, 2)
+    # The crash: the claim committed, the process died before the POST.
+    monkeypatch.setattr(batch, "_build", lambda take, transport: (_ for _ in ()).throw(SystemExit()))
+    with pytest.raises(SystemExit):
+        batch.submit(NIGHT)
     with psycopg.connect(db) as conn:
-        conn.execute("UPDATE parse_batches SET created_at = %s", (NIGHT - timedelta(minutes=minutes_ago),))
-
-
-def test_reconcile_links_the_batch_openrouter_did_create(env):
-    batch, fake, configure, db = env
-    from worker.parsing.batch_client import BatchAPIError
-    fake.fail = BatchAPIError("ReadTimeout")
-    d = seed(db, 2)
-    batch.submit(NIGHT)
-    _stuck(db, 11)
-    fake.listing = [{"id": "or-9", "request_counts": {"total": 2}, "created_at": NIGHT.isoformat()},
-                    {"id": "or-8", "request_counts": {"total": 5}, "created_at": NIGHT.isoformat()}]
-    batch.reconcile(NIGHT)
-    assert q(db, "SELECT status, openrouter_batch_id FROM parse_batches") == [("submitted", "or-9")]
-    assert page_states(db, d) == ["submitted", "submitted"]
-
-
-def test_reconcile_orphans_a_batch_that_was_never_created(env):
-    batch, fake, configure, db = env
-    from worker.parsing.batch_client import BatchAPIError
-    fake.fail = BatchAPIError("ReadTimeout")
-    d = seed(db, 2)
-    batch.submit(NIGHT)
-    batch.reconcile(NIGHT)                                  # too recent: untouched
+        conn.execute("UPDATE parse_batches SET created_at = %s", (NIGHT,))
+    batch.collect(NIGHT + timedelta(hours=29))
     assert q(db, "SELECT status FROM parse_batches") == [("submitting",)]
-    _stuck(db, 11)
-    batch.reconcile(NIGHT)
+    batch.collect(NIGHT + timedelta(hours=31))
     assert q(db, "SELECT status FROM parse_batches") == [("orphaned",)]
     assert page_states(db, d) == ["pending", "pending"] and job(db, d)[2] == "immediate"
 ```
 
+(`SystemExit` stands in for the process dying: `submit`'s `except Exception` does not catch it, exactly as a real crash leaves the row.)
+
 - [ ] **Step 2: Run to verify they fail**
 
 Run: `cd search-service && ./venv/bin/python -m pytest tests/test_parse_batch_db.py -v`
-Expected: the new tests FAIL with `AttributeError: … 'collect'` / `'reconcile'`.
+Expected: the new tests FAIL with `AttributeError: … 'collect'`.
 
 - [ ] **Step 3: Append to `batch.py`**
 
@@ -4039,24 +3896,19 @@ def _apply(row_id, items: dict, billed: float, s) -> None:
     """Store a finished batch's replies as 'returned' pages for the ladder."""
     with get_pool().connection() as conn:
         pages = conn.execute(
-            "SELECT id, document_id, error FROM parse_pages WHERE batch_id = %s AND status = 'submitted'",
+            "SELECT id, document_id FROM parse_pages WHERE batch_id = %s AND status = 'submitted'",
             (row_id,)).fetchall()
         got, failed = [], 0
-        for page_id, _doc, prior_error in pages:
+        for page_id, _doc in pages:
             message, problem = _body(items.get(str(page_id)))
             if message is not None and not _served_ok(message.get("model"), s):
                 message, problem = None, f"served {message.get('model')!r}"
             if message is None:
+                # 'returned' with no text: the ladder parses it in real time.
                 failed += 1
-                if (prior_error or "").startswith("batch:"):
-                    # Second failure: real time takes it; the ladder starts fresh.
-                    conn.execute("""UPDATE parse_pages SET status = 'returned', text = NULL, finish = NULL,
-                                           error = %s, updated_at = now() WHERE id = %s""",
-                                 (f"batch: {problem}"[:2000], page_id))
-                else:
-                    conn.execute("""UPDATE parse_pages SET status = 'pending', batch_id = NULL, error = %s,
-                                           updated_at = now() WHERE id = %s""",
-                                 (f"batch: {problem}"[:2000], page_id))
+                conn.execute("""UPDATE parse_pages SET status = 'returned', text = NULL, finish = NULL,
+                                       error = %s, updated_at = now() WHERE id = %s""",
+                             (f"batch: {problem}"[:2000], page_id))
                 continue
             got.append((page_id, message))
         for (page_id, message), cost in zip(got, _apportion(billed, [_tokens(m) for _, m in got])):
@@ -4079,11 +3931,19 @@ def collect(now: datetime) -> None:
     s = get_settings()
     stale_before = now - timedelta(hours=s.parse_batch_stale_hours)
     with get_pool().connection() as conn:
-        open_rows = conn.execute("""SELECT id, openrouter_batch_id, submitted_at FROM parse_batches
-                                    WHERE status = 'submitted' ORDER BY submitted_at""").fetchall()
-    for row_id, ob_id, submitted_at in open_rows:
+        open_rows = conn.execute("""SELECT id, openrouter_batch_id, coalesce(submitted_at, created_at)
+                                    FROM parse_batches WHERE status IN ('submitting', 'submitted')
+                                    ORDER BY created_at""").fetchall()
+    for row_id, ob_id, since in open_rows:
         try:
-            stale = submitted_at < stale_before
+            stale = since < stale_before
+            if ob_id is None:
+                # 'submitting' with no OpenRouter id: a crash between the claim
+                # and the POST (submit handles every failure it sees itself).
+                if stale:
+                    with get_pool().connection() as conn:
+                        _unsend(conn, row_id, "submit never completed", "orphaned")
+                continue
             try:
                 b = batch_client.get(ob_id)
             except batch_client.BatchAPIError:
@@ -4098,34 +3958,6 @@ def collect(now: datetime) -> None:
                     _unsend(conn, row_id, f"not returned within {s.parse_batch_stale_hours}h", "abandoned")
         except Exception:  # noqa: BLE001: one bad batch never blocks the others
             logger.exception("batch %s (%s): collect failed; retrying at the next poll", row_id, ob_id)
-
-
-def reconcile(now: datetime) -> None:
-    """Rows still 'submitting' after RECONCILE_AFTER: link the OpenRouter batch
-    that was created, or, if there is none, send their pages to real time."""
-    with get_pool().connection() as conn:
-        stuck = conn.execute("""SELECT id, request_count, created_at FROM parse_batches
-                                WHERE status = 'submitting' AND created_at < %s""",
-                             (now - RECONCILE_AFTER,)).fetchall()
-        if not stuck:
-            return
-        known = {r[0] for r in conn.execute(
-            "SELECT openrouter_batch_id FROM parse_batches WHERE openrouter_batch_id IS NOT NULL").fetchall()}
-    listing = batch_client.list_recent()
-    for row_id, count, created_at in stuck:
-        found = [b for b in listing
-                 if b.get("id") not in known
-                 and (b.get("request_counts") or {}).get("total") == count
-                 and _when(b.get("created_at")) >= created_at - timedelta(minutes=2)]
-        with get_pool().connection() as conn:
-            if len(found) == 1:
-                conn.execute("""UPDATE parse_batches SET openrouter_batch_id = %s, status = 'submitted',
-                                       submitted_at = %s WHERE id = %s""",
-                             (found[0]["id"], _when(found[0].get("created_at")), row_id))
-                known.add(found[0]["id"])
-                logger.warning("batch %s: submit confirmed late as %s", row_id, found[0]["id"])
-            else:
-                _unsend(conn, row_id, "submit not confirmed and no matching OpenRouter batch", "orphaned")
 ```
 
 - [ ] **Step 4: Run to verify they pass**
@@ -4137,7 +3969,7 @@ Expected: all PASS.
 
 ```bash
 git add search-service/worker/parsing/batch.py search-service/tests/test_parse_batch_db.py
-git commit -m "feat(parse): collect batch replies, the 30-hour rule, submit reconciliation"
+git commit -m "feat(parse): collect batch replies; the 30-hour rule"
 ```
 
 ### Task D7: `tick()`, the kill switch, and the worker loop
@@ -4194,7 +4026,6 @@ def test_tick_polls_at_most_every_poll_interval(monkeypatch):
     monkeypatch.setattr(batch, "_last_poll", float("-inf"))
     monkeypatch.setattr(batch, "submit", lambda now: 0)
     polls = []
-    monkeypatch.setattr(batch, "reconcile", lambda now: None)
     monkeypatch.setattr(batch, "collect", lambda now: polls.append(now))
     clock = iter([1000.0, 1001.0, 1000.0 + s.parse_batch_poll_minutes * 60])
     monkeypatch.setattr(batch.time, "monotonic", lambda: next(clock))
@@ -4251,7 +4082,6 @@ def tick(now: datetime | None = None) -> None:
         release_all()
     if time.monotonic() - _last_poll >= s.parse_batch_poll_minutes * 60:
         _last_poll = time.monotonic()
-        reconcile(now)
         collect(now)
 ```
 
@@ -4819,11 +4649,7 @@ git commit -m "feat(health): jobs parked for the nightly batch are 'waiting', no
 - [ ] **Step 1: Write the failing tests.** `src/__tests__/parse-status.test.ts`:
 
 ```ts
-import {
-  NIGHTLY_NOTE,
-  parseNotesSummary,
-  parseStatusLine,
-} from '@/lib/parseStatus'
+import { NIGHTLY_NOTE, parseStatusLine } from '@/lib/parseStatus'
 
 const job = (over: Record<string, unknown> = {}) => ({
   status: 'queued',
@@ -4850,20 +4676,6 @@ describe('parseStatusLine', () => {
   })
 })
 
-describe('parseNotesSummary', () => {
-  it('names the pages per path', () => {
-    expect(parseNotesSummary({ image: [12], split: [263, 264], fallback: [43], low_quality: [88] })).toBe(
-      'sent as an image: page 12; split in two: pages 263, 264; text-layer fallback: page 43; low numbers-kept score: page 88',
-    )
-  })
-  it.each([[null], ['x'], [[1, 2]], [{ image: 'p12' }], [{ image: [1.5] }], [{}], [{ image: [] }]])(
-    'treats %p as no notes',
-    (notes) => {
-      expect(parseNotesSummary(notes)).toBeNull()
-    },
-  )
-})
-
 it('keeps the agreed nightly wording', () => {
   expect(NIGHTLY_NOTE).toBe(
     'New documents are parsed in the nightly batch (midnight US Eastern) at half the cost. Please check back in the morning. Use Parse now only if you need the document today.',
@@ -4874,7 +4686,7 @@ it('keeps the agreed nightly wording', () => {
 In `src/__tests__/admin-documents.db.test.ts`, extend `'returns detail for an existing document'` with:
 
 ```ts
-    expect(detail?.parse).toEqual({ pendingPages: 0, submittedPages: 0, notes: null })
+    expect(detail?.parse).toEqual({ pendingPages: 0, submittedPages: 0 })
 ```
 
 - [ ] **Step 2: Run to verify they fail**
@@ -4905,34 +4717,10 @@ export function parseStatusLine(s: ParseState): string | null {
     return `In tonight's parse batch (${s.submittedPages} pages); expected by morning.`
   return `Waiting for tonight's parse batch (${s.pendingPages} pages), sent at midnight US Eastern.`
 }
-
-const NOTE_LABELS: [string, string, string][] = [
-  ['image', 'sent as an image', 'sent as images'],
-  ['split', 'split in two', 'split in two'],
-  ['fallback', 'text-layer fallback', 'text-layer fallback'],
-  ['low_quality', 'low numbers-kept score', 'low numbers-kept score'],
-]
-
-/** document_texts.parse_notes as one line; anything malformed means no notes. */
-export function parseNotesSummary(notes: unknown): string | null {
-  if (!notes || typeof notes !== 'object' || Array.isArray(notes)) return null
-  const parts: string[] = []
-  for (const [key, one, many] of NOTE_LABELS) {
-    const pages = (notes as Record<string, unknown>)[key]
-    if (!Array.isArray(pages) || pages.length === 0) continue
-    if (!pages.every((p) => Number.isInteger(p))) return null
-    parts.push(
-      pages.length === 1
-        ? `${one}: page ${pages[0]}`
-        : `${many}: pages ${pages.join(', ')}`,
-    )
-  }
-  return parts.length > 0 ? parts.join('; ') : null
-}
 ```
 
 In `src/db/queries/documentsAdmin.ts`:
-  1. `AdminDocumentDetail.latestJob` gains `parseMode: string` and `awaitingBatch: boolean`. Add the field `parse: { pendingPages: number; submittedPages: number; notes: unknown }`.
+  1. `AdminDocumentDetail.latestJob` gains `parseMode: string` and `awaitingBatch: boolean`. Add the field `parse: { pendingPages: number; submittedPages: number }`. (`document_texts.parse_notes` is not shown in the UI; operators read it with SQL, runbook §16.)
   2. In `getAdminDocumentDetail`, the jobs query selects `status, stage, error, attempts, parse_mode AS "parseMode", awaiting_batch AS "awaitingBatch"`. Add:
 
 ```ts
@@ -4944,10 +4732,6 @@ In `src/db/queries/documentsAdmin.ts`:
        AND (d.content_hash IS NULL OR p.content_hash = d.content_hash)`,
     [id],
   )
-  const [texts] = await AppDataSource.query(
-    `SELECT parse_notes AS "parseNotes" FROM document_texts WHERE document_id = $1`,
-    [id],
-  )
 ```
 
   and add to the returned object:
@@ -4956,7 +4740,6 @@ In `src/db/queries/documentsAdmin.ts`:
     parse: {
       pendingPages: pageCounts?.pendingPages ?? 0,
       submittedPages: pageCounts?.submittedPages ?? 0,
-      notes: texts?.parseNotes ?? null,
     },
 ```
 
@@ -5067,7 +4850,7 @@ In `src/__tests__/admin-editor.test.tsx`:
     ).toBeInTheDocument()
   })
 
-  it('shows the parse status and the parse notes', async () => {
+  it('shows the parse status', async () => {
     setupFetchMock(undefined, [], undefined, {
       detailExtra: {
         latestJob: {
@@ -5078,7 +4861,7 @@ In `src/__tests__/admin-editor.test.tsx`:
           parseMode: 'nightly',
           awaitingBatch: true,
         },
-        parse: { pendingPages: 12, submittedPages: 0, notes: { fallback: [43] } },
+        parse: { pendingPages: 12, submittedPages: 0 },
       },
     })
     render(
@@ -5091,7 +4874,6 @@ In `src/__tests__/admin-editor.test.tsx`:
         "Waiting for tonight's parse batch (12 pages), sent at midnight US Eastern.",
       ),
     ).toBeInTheDocument()
-    expect(screen.getByText('text-layer fallback: page 43')).toBeInTheDocument()
   })
 ```
 
@@ -5131,8 +4913,8 @@ Expected: the four new tests FAIL (no checkbox, no "Re-ingest now", no status ro
 ```
 
 - [ ] **Step 4: Implement the document page** (`src/app/admin/documents/[id]/page.tsx`):
-  1. `import { NIGHTLY_NOTE, parseNotesSummary, parseStatusLine } from '../../../../lib/parseStatus'`.
-  2. In the `Detail` type, `latestJob` gains `parseMode?: string; awaitingBatch?: boolean`. Add `parse?: { pendingPages: number; submittedPages: number; notes: unknown }`.
+  1. `import { NIGHTLY_NOTE, parseStatusLine } from '../../../../lib/parseStatus'`.
+  2. In the `Detail` type, `latestJob` gains `parseMode?: string; awaitingBatch?: boolean`. Add `parse?: { pendingPages: number; submittedPages: number }`.
   3. Replace `reingest`:
 
 ```tsx
@@ -5174,23 +4956,12 @@ Expected: the four new tests FAIL (no checkbox, no "Re-ingest now", no status ro
                           submittedPages: detail.parse?.submittedPages ?? 0,
                         })
                       : null
-                    const notes = parseNotesSummary(detail?.parse?.notes)
-                    return (
-                      <>
-                        {line && (
-                          <tr>
-                            <td style={{ ...cell, fontWeight: 500 }}>Parse</td>
-                            <td style={cell}>{line}</td>
-                          </tr>
-                        )}
-                        {notes && (
-                          <tr>
-                            <td style={{ ...cell, fontWeight: 500 }}>Parse notes</td>
-                            <td style={cell}>{notes}</td>
-                          </tr>
-                        )}
-                      </>
-                    )
+                    return line ? (
+                      <tr>
+                        <td style={{ ...cell, fontWeight: 500 }}>Parse</td>
+                        <td style={cell}>{line}</td>
+                      </tr>
+                    ) : null
                   })()}
 ```
 
@@ -5321,7 +5092,7 @@ The sonnet parser works page by page through `parse_pages` (one row per non-blan
 page of one source file, keyed by content hash). Real time and the nightly batch
 both fill it; a recovery ladder (`worker/parsing/ladder.py`) finishes every page
 the same way: PDF → image when a page is over 22MB → a larger budget on `length`
-→ top/bottom image halves → the page's own text layer. Outages and credit
+→ the page's own text layer. Outages and credit
 errors never fall back; they fail the stage, and finished pages are kept.
 
 Jobs carry `parse_mode` (`nightly` default, `immediate`). A nightly parse with
@@ -5329,10 +5100,12 @@ pages left defers: the job goes back to `queued` with `awaiting_batch=true` and
 the claim skips it. At midnight US Eastern the worker submits those pages as an
 OpenRouter batch (`parse_batches`); every 10 minutes it collects finished
 batches and clears `awaiting_batch` for documents with nothing left in flight.
-A batch not back within 30 hours sends its pages to real time.
+A batch not back within 30 hours, a failed submit, and any failed batch item
+send their pages to real time; nothing waits a second night except pages held
+by the nightly page or byte cap.
 `PARSE_BATCH_ENABLED=false` makes nightly behave as immediate.
 
-`document_texts.parse_notes` lists pages that took the image, split or fallback
+`document_texts.parse_notes` lists pages that took the image or fallback
 path, or scored low on numbers kept (flag-only; nothing is retried on it).
 ```
 
@@ -5363,8 +5136,11 @@ that batch, or for 30 hours at most.
     -- what took the ladder's other paths in the last week
     SELECT method, count(*) FROM parse_pages WHERE updated_at > now() - interval '7 days' GROUP BY 1;
 
-Statuses: `submitting` is resolved by reconcile within about 10 minutes.
-`abandoned` and `orphaned` sent their pages to real time. `empty` was a quiet
+Statuses: `submitting` lasts seconds. A row that stays `submitting` was left by
+a crash, and becomes `orphaned` after 30 hours. `abandoned` (submit failed, or
+not back within 30 hours) and `orphaned` sent their pages to real time. A
+submit that timed out may still have run at OpenRouter, so those pages can be
+billed twice; that is the accepted cost of having no reconciliation step. `empty` was a quiet
 night.
 
 **Re-parse on purpose.** `reingest_all --ids … --reparse` (nightly) or
@@ -5524,7 +5300,7 @@ git commit -m "research(parse): batch vs real-time parity gate on the reference 
 
 - [ ] **Step 5: The leftovers' failure pages, in real time.** On the local stack, put the 7 leftover PDFs from Task B2 in MinIO intake (`aws --endpoint-url http://localhost:9002 s3 cp <file> s3://<local bucket>/intake/`) with `PARSE_BATCH_ENABLED=false`. Expect each to reach `searchable` or `needs_review` with no job error. Check `parse_notes` against the spec's section 8 table:
   - the 4 oversized documents list their pages under `image`;
-  - 173A and `2017_en-performance-tracking…_00071` show their pages done (`pdf`) or `split`;
+  - 173A and `2017_en-performance-tracking…_00071` show their long pages done (`pdf`, after the retry budget) or under `fallback`. Count those fallback pages in the record: more than a handful across the corpus is the case for adding a split-page step;
   - 59A lists page 43 under `fallback`.
 
   Record the document → `parse_notes` table and the total cost in `docs/research/2026-12-<dd>-parse-batch-local-validation.md`.
