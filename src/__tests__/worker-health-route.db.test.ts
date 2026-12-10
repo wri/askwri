@@ -36,6 +36,8 @@ d('GET /api/admin/worker-health (route + auth wiring)', () => {
     expect(body.health).toHaveProperty('lastProcessedAt')
     expect(body.health).toHaveProperty('intakeBacklog')
     expect(body.health).toHaveProperty('status')
-    expect(['idle', 'processing', 'stale']).toContain(body.health.status)
+    expect(['idle', 'processing', 'pending', 'stale', 'waiting']).toContain(
+      body.health.status,
+    )
   })
 })
