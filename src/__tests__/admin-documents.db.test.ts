@@ -108,6 +108,7 @@ d('documentsAdmin (DB integration)', () => {
     expect(detail?.document.externalId).toBe(externalId)
     expect(Array.isArray(detail?.summaries)).toBe(true)
     expect(Array.isArray(detail?.tags)).toBe(true)
+    expect(detail?.parse).toEqual({ pendingPages: 0, submittedPages: 0 })
   })
 
   it('updates whitelisted fields and audits the diff', async () => {

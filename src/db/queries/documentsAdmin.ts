@@ -168,7 +168,12 @@ export interface AdminDocumentDetail {
     stage: string | null
     error: string | null
     attempts: number
+    parseMode: string
+    awaitingBatch: boolean
   } | null
+  /** Rows of parse_pages for the document's current source file only, so the
+   *  counts are of non-blank pages: blank pages have no row. */
+  parse: { pendingPages: number; submittedPages: number }
   latestJudgment: LatestJudgment | null
 }
 
@@ -199,8 +204,17 @@ export async function getAdminDocumentDetail(
     [id],
   )
   const jobs = await AppDataSource.query(
-    `SELECT status, stage, error, attempts FROM ingestion_jobs
-     WHERE document_id = $1 ORDER BY created_at DESC LIMIT 1`,
+    `SELECT status, stage, error, attempts, parse_mode AS "parseMode",
+            awaiting_batch AS "awaitingBatch"
+     FROM ingestion_jobs WHERE document_id = $1 ORDER BY created_at DESC LIMIT 1`,
+    [id],
+  )
+  const [pageCounts] = await AppDataSource.query(
+    `SELECT count(*) FILTER (WHERE p.status = 'pending')::int AS "pendingPages",
+            count(*) FILTER (WHERE p.status = 'submitted')::int AS "submittedPages"
+     FROM parse_pages p JOIN documents d ON d.id = p.document_id
+     WHERE p.document_id = $1
+       AND (d.content_hash IS NULL OR p.content_hash = d.content_hash)`,
     [id],
   )
   const judgments: LatestJudgment[] = await AppDataSource.query(
@@ -216,6 +230,10 @@ export async function getAdminDocumentDetail(
     tags,
     collections,
     latestJob: jobs[0] ?? null,
+    parse: {
+      pendingPages: pageCounts?.pendingPages ?? 0,
+      submittedPages: pageCounts?.submittedPages ?? 0,
+    },
     latestJudgment: judgments[0] ?? null,
   }
 }
