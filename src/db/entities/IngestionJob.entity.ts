@@ -38,6 +38,14 @@ export class IngestionJob {
   @Column('integer', { default: 0 })
   attempts!: number
 
+  /** nightly (default): parsed in the midnight-Eastern batch; immediate: real time. */
+  @Column('text', { name: 'parse_mode', default: 'nightly' })
+  parseMode!: 'nightly' | 'immediate'
+
+  /** Set only by the worker (queue.defer); the claim skips such jobs. */
+  @Column('boolean', { name: 'awaiting_batch', default: false })
+  awaitingBatch!: boolean
+
   @Column('jsonb', { name: 'model_versions', nullable: true })
   modelVersions!: Record<string, any> | null
 
