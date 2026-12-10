@@ -56,6 +56,8 @@ def test_s3_put_get_url_delete(monkeypatch):
             calls.append(("del", len(kw["Delete"]["Objects"])))
 
     monkeypatch.setenv("DOCUMENTS_S3_BUCKET", "bkt")
+    # A distinctive lifetime, so a hard-coded 172800 (also the default) fails.
+    monkeypatch.setenv("PARSE_PAGE_URL_TTL_S", "1234")
     get_settings.cache_clear()
     monkeypatch.setattr(pagefiles, "_s3", lambda: FakeS3())
     key = pagefiles.key_for("h", 2)
@@ -63,5 +65,5 @@ def test_s3_put_get_url_delete(monkeypatch):
     assert pagefiles.get(key) == b"%PDF-s3"
     assert pagefiles.url(key) == "https://signed"
     pagefiles.delete([key])
-    assert calls == [("put", "bkt", key), ("url", "get_object", key, 172800), ("del", 1)]
+    assert calls == [("put", "bkt", key), ("url", "get_object", key, 1234), ("del", 1)]
     get_settings.cache_clear()
