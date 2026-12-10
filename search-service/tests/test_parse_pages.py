@@ -90,3 +90,19 @@ def test_iter_pages_yields_one_page_at_a_time():
 def test_split_pages_is_iter_pages_as_a_list():
     data = _pdf("text", "drawing")
     assert pages.split_pages(data) == list(pages.iter_pages(data))
+
+
+def test_iter_pages_writes_only_one_page_before_yielding(monkeypatch):
+    made = []
+
+    class Counting(PdfWriter):
+        def add_page(self, page):
+            made.append(1)
+            return super().add_page(page)
+
+    monkeypatch.setattr(pages, "PdfWriter", Counting)
+    it = pages.iter_pages(_pdf("text", "blank", "drawing"))
+    next(it)
+    assert len(made) == 1
+    next(it)
+    assert len(made) == 2
