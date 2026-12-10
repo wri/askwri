@@ -9,6 +9,7 @@ import pytest
 from pydantic import SecretStr
 
 from tests.conftest import _check_db_required
+from worker.parsing.batch_client import results as _real_results
 
 _check_db_required()
 pytestmark = pytest.mark.skipif(not os.getenv("DATABASE_URL"), reason="DATABASE_URL not set")
@@ -388,6 +389,26 @@ def test_a_terminal_batch_whose_results_cannot_be_read_is_abandoned_once_stale(e
                         lambda bid: (_ for _ in ()).throw(BatchAPIError("HTTP 502: boom")))
     batch.collect(NIGHT + timedelta(hours=31))
     # A terminal batch with unreadable results must not hold its pages forever.
+    assert page_states(db, d) == ["pending", "pending"]
+    assert job(db, d) == ("queued", False, "immediate")
+    assert q(db, "SELECT status FROM parse_batches") == [("abandoned",)]
+
+
+@pytest.mark.parametrize("broken", ["an item that is not an object", "data: null"])
+def test_a_malformed_results_body_abandons_a_stale_terminal_batch(env, monkeypatch, broken):
+    batch, fake, configure, db = env
+    d = seed(db, 2)
+    batch.submit(NIGHT)
+    with psycopg.connect(db) as conn:
+        conn.execute("UPDATE parse_batches SET submitted_at = %s", (NIGHT,))
+    if broken == "an item that is not an object":
+        finish_batch(fake, "or-1", ["not-an-object"])          # AttributeError on item.get
+    else:
+        finish_batch(fake, "or-1", [])
+        # The real results() does no shape validation: {"data": null} is a TypeError.
+        monkeypatch.setattr(batch.batch_client, "results", _real_results)
+        monkeypatch.setattr(batch.batch_client, "_call", lambda *a, **kw: {"data": None})
+    batch.collect(NIGHT + timedelta(hours=31))
     assert page_states(db, d) == ["pending", "pending"]
     assert job(db, d) == ("queued", False, "immediate")
     assert q(db, "SELECT status FROM parse_batches") == [("abandoned",)]
