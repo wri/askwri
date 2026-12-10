@@ -412,6 +412,31 @@ def test_a_terminal_batch_whose_results_cannot_be_read_is_abandoned_once_stale(e
     assert q(db, "SELECT status FROM parse_batches") == [("abandoned",)]
 
 
+def test_a_result_body_that_is_not_an_object_abandons_a_stale_batch(env):
+    """An item whose body is a JSON list raises inside _apply (it calls .get on
+    it). That must land in the same handler as an unreadable results call, or
+    the pages stay 'submitted' forever."""
+    batch, fake, configure, db = env
+    d = seed(db, 2)
+    batch.submit(NIGHT)
+    with psycopg.connect(db) as conn:
+        conn.execute("UPDATE parse_batches SET submitted_at = %s", (NIGHT,))
+    p1, p2 = page_ids(db, d)
+    finish_batch(fake, "or-1", [{"custom_id": str(p1), "response": {"status_code": 200, "body": ["not-an-object"]}},
+                                ok_item(p2)])
+    batch.collect(NIGHT + timedelta(hours=31))
+    assert "submitted" not in page_states(db, d)
+    assert job(db, d) == ("queued", False, "immediate")
+    assert q(db, "SELECT status FROM parse_batches") == [("abandoned",)]
+
+
+def test_release_with_no_documents_is_a_noop(env):
+    """A document deleted under an open batch leaves _release an empty list."""
+    batch, fake, configure, db = env
+    with psycopg.connect(db) as conn:
+        assert batch._release(conn, []) == 0
+
+
 @pytest.mark.parametrize("broken", ["an item that is not an object", "data: null"])
 def test_a_malformed_results_body_abandons_a_stale_terminal_batch(env, monkeypatch, broken):
     batch, fake, configure, db = env

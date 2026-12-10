@@ -150,10 +150,13 @@ def _to_real_time(conn, document_ids, reason: str) -> None:
 
 def _release(conn, document_ids) -> int:
     """Clear awaiting_batch for documents with nothing left for a batch."""
+    ids = list(set(document_ids))
+    if not ids:
+        return 0
     return conn.execute(
         f"""UPDATE ingestion_jobs j SET awaiting_batch = false, updated_at = now()
             WHERE j.status = 'queued' AND j.awaiting_batch AND j.document_id = ANY(%s)
-              AND NOT {_STILL_WAITING}""", (list(set(document_ids)),)).rowcount
+              AND NOT {_STILL_WAITING}""", (ids,)).rowcount
 
 
 def _unsend(conn, batch_row_id, reason: str, status: str) -> None:
@@ -258,6 +261,10 @@ def collect(now: datetime) -> None:
                     # out of it, and so does a non-numeric usage.cost here.
                     billed = float((b.get("usage") or {}).get("cost") or 0.0)
                     items = {str(it.get("custom_id")): it for it in batch_client.results(ob_id)}
+                    # Inside the try: _body/_served_ok raise on a body that is
+                    # not an object, and a raised _apply would leave its pages
+                    # 'submitted' with nothing left to release them.
+                    _apply(row_id, items, billed, s)
                 except (batch_client.BatchAPIError, AttributeError, TypeError, ValueError):
                     # Terminal but unreadable: retry while it is fresh, then let
                     # the 30h rule release the pages (abandoned, as above, not
@@ -269,7 +276,6 @@ def collect(now: datetime) -> None:
                         _unsend(conn, row_id, f"results unreadable within {s.parse_batch_stale_hours}h",
                                 "abandoned")
                     continue
-                _apply(row_id, items, billed, s)
             elif stale:
                 with get_pool().connection() as conn:
                     _unsend(conn, row_id, f"not returned within {s.parse_batch_stale_hours}h", "abandoned")
