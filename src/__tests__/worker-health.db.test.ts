@@ -1,6 +1,6 @@
 /** @jest-environment node */
 import { AppDataSource } from '@/db/data-source'
-import { getWorkerHealth } from '@/db/queries/workerHealth'
+import { deriveStatus, getWorkerHealth } from '@/db/queries/workerHealth'
 
 const hasDb = !!process.env.DATABASE_URL
 const d = hasDb ? describe : describe.skip
@@ -42,24 +42,29 @@ d('getWorkerHealth (DB integration)', () => {
     },
   )
 
-  it('determines pending vs stale from intake file age (pure logic)', () => {
-    // Test the status-determination logic without S3 (Jest can't run aws-sdk
-    // dynamic imports). The logic is: queueDepth>0 → processing; else if
-    // intakeBacklog>0 → stale if oldestAge > threshold, else pending; else idle.
-    function deriveStatus(
+  it('derives the status from the real function', () => {
+    const h = (
       queueDepth: number,
+      waitingForBatch: number,
       intakeBacklog: number,
-      oldestAge: number,
-      threshold: number,
-    ) {
-      if (queueDepth > 0) return 'processing'
-      if (intakeBacklog > 0) return oldestAge > threshold ? 'stale' : 'pending'
-      return 'idle'
-    }
-    expect(deriveStatus(1, 0, 0, 20)).toBe('processing')
-    expect(deriveStatus(0, 1, 5, 20)).toBe('pending') // young file → pending
-    expect(deriveStatus(0, 1, 25, 20)).toBe('stale') // old file → stale
-    expect(deriveStatus(0, 0, 0, 20)).toBe('idle')
+      oldestAgeSeconds: number,
+    ) =>
+      deriveStatus(
+        { queueDepth, waitingForBatch, intakeBacklog, oldestAgeSeconds },
+        20,
+      )
+    expect(h(1, 0, 0, 0)).toBe('processing')
+    expect(h(0, 0, 1, 5)).toBe('pending') // young file
+    expect(h(0, 0, 1, 25)).toBe('stale') // old file
+    expect(h(0, 3, 0, 0)).toBe('waiting') // parked for the nightly batch
+    expect(h(0, 3, 1, 25)).toBe('stale') // a stuck intake still alarms
+    expect(h(1, 3, 0, 0)).toBe('processing')
+    expect(h(0, 0, 0, 0)).toBe('idle')
+  })
+
+  it('reports jobs waiting for the nightly batch separately', async () => {
+    const health = await getWorkerHealth()
+    expect(typeof health.waitingForBatch).toBe('number')
   })
 
   it('never reports stale when intake files are young', async () => {

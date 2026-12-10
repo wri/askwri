@@ -11,9 +11,10 @@ import { adminFetch } from '../lib/api'
 
 interface WorkerHealth {
   queueDepth: number
+  waitingForBatch: number
   lastProcessedAt: string | null
   intakeBacklog: number
-  status: 'idle' | 'processing' | 'pending' | 'stale'
+  status: 'idle' | 'processing' | 'pending' | 'stale' | 'waiting'
 }
 
 // A file the user uploaded this session. In-memory only (gone on page leave,
@@ -49,6 +50,10 @@ const STATUS_STYLES: Record<
   stale: {
     color: '#C11101',
     label: 'NOT RUNNING — dropped files are NOT being processed',
+  },
+  waiting: {
+    color: '#555',
+    label: 'waiting for the nightly parse batch (midnight US Eastern)',
   },
 }
 
