@@ -76,3 +76,17 @@ def test_stitch_matches_the_page_boundary_contract():
     assert full == "one\n\nthree"
     # Empty pages are skipped but never renumber later pages (the R4 fix).
     assert bounds == [{"page": 1, "end_pos": 3}, {"page": 3, "end_pos": 10}]
+
+
+def test_iter_pages_yields_one_page_at_a_time():
+    import types
+    it = pages.iter_pages(_pdf("text", "blank", "drawing"))
+    assert isinstance(it, types.GeneratorType)
+    first = next(it)
+    assert first.number == 1 and not first.blank
+    assert [p.number for p in it] == [2, 3]
+
+
+def test_split_pages_is_iter_pages_as_a_list():
+    data = _pdf("text", "drawing")
+    assert pages.split_pages(data) == list(pages.iter_pages(data))

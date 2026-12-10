@@ -7,6 +7,7 @@ Page numbers are the ORIGINAL document's, so citations point at the right page.
 """
 import io
 from dataclasses import dataclass
+from typing import Iterator
 
 from pypdf import PdfReader, PdfWriter
 
@@ -46,17 +47,22 @@ def _is_blank(page, layer_chars: int) -> bool:
     return len(data.strip()) <= BLANK_MAX_STREAM_BYTES
 
 
-def split_pages(content: bytes) -> list[SourcePage]:
+def iter_pages(content: bytes) -> Iterator[SourcePage]:
+    """Each page as its own PDF, one at a time, so a caller that writes each
+    page out (document.py) never holds every page PDF at once."""
     reader = PdfReader(io.BytesIO(content))
-    out = []
     for number, page in enumerate(reader.pages, start=1):
         chars = _layer_chars(page)
         writer = PdfWriter()
         writer.add_page(page)
         buf = io.BytesIO()
         writer.write(buf)
-        out.append(SourcePage(number, buf.getvalue(), chars, _is_blank(page, chars)))
-    return out
+        yield SourcePage(number, buf.getvalue(), chars, _is_blank(page, chars))
+
+
+def split_pages(content: bytes) -> list[SourcePage]:
+    """All pages at once: for scripts (batch_parse, the probe), not the worker."""
+    return list(iter_pages(content))
 
 
 def stitch(texts: dict[int, str]) -> tuple[str, list]:
