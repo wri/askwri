@@ -170,6 +170,17 @@ class TestWorkerQueue:
             count = conn.execute("SELECT count(*) FROM ingestion_jobs").fetchone()[0]
         assert count == 2
 
+    def test_enqueue_sets_parse_mode_and_immediate_switches_an_open_job(self, worker_test_db):
+        from worker import queue
+        with psycopg.connect(worker_test_db) as conn:
+            d = _insert_document(conn)
+            j = queue.enqueue(conn, d)
+            assert conn.execute("SELECT parse_mode FROM ingestion_jobs WHERE id=%s", (j,)).fetchone()[0] == "nightly"
+            conn.execute("UPDATE ingestion_jobs SET awaiting_batch=true WHERE id=%s", (j,))
+            assert queue.enqueue(conn, d, parse_mode="immediate") == j
+            row = conn.execute("SELECT parse_mode, awaiting_batch FROM ingestion_jobs WHERE id=%s", (j,)).fetchone()
+        assert row == ("immediate", False)
+
     def test_claim_sets_running_and_skips_locked(self, worker_test_db):
         """Claim sets status=running on oldest job; second claim gets second job."""
         from worker import queue

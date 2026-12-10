@@ -9,6 +9,7 @@ duplicated. This is the re-parse trigger; POST /reindex does NOT re-parse.
 Run: cd search-service && ./venv/bin/python -m scripts.reingest_all
      cd search-service && ./venv/bin/python -m scripts.reingest_all --ids <uuid>,<uuid>
      cd search-service && ./venv/bin/python -m scripts.reingest_all --ids <uuid>,<uuid> --reparse
+     cd search-service && ./venv/bin/python -m scripts.reingest_all --ids <uuid>,<uuid> --immediate
 
 --ids narrows the run to specific documents (repairing a handful of docs
 without paying for a full-corpus re-parse). The filter is applied in SQL, so
@@ -23,7 +24,7 @@ from worker.queue import enqueue
 logger = logging.getLogger(__name__)
 
 
-def reingest_all(ids: list[str] | None = None, reparse: bool = False) -> int:
+def reingest_all(ids: list[str] | None = None, reparse: bool = False, immediate: bool = False) -> int:
     """Enqueue non-withdrawn documents at the parse stage.
 
     ids=None re-ingests the whole corpus; an explicit list narrows it, and an
@@ -45,8 +46,11 @@ def reingest_all(ids: list[str] | None = None, reparse: bool = False) -> int:
             # parse is written. Only the named documents; never the corpus.
             conn.execute("UPDATE document_texts SET parsed_content_hash = NULL "
                          "WHERE document_id = ANY(%s)", (doc_ids,))
+            # The finished pages of the current content are what the parse stage
+            # reuses; a deliberate re-parse must start from nothing.
+            conn.execute("DELETE FROM parse_pages WHERE document_id = ANY(%s)", (doc_ids,))
         for doc_id in doc_ids:
-            enqueue(conn, doc_id)
+            enqueue(conn, doc_id, parse_mode="immediate" if immediate else "nightly")
     return len(doc_ids)
 
 
@@ -57,6 +61,11 @@ def _build_parser():
         type=lambda v: [s.strip() for s in v.split(",") if s.strip()],
         default=None,
         help="comma-separated document ids; omit to re-ingest every document",
+    )
+    parser.add_argument(
+        "--immediate",
+        action="store_true",
+        help="parse now at full price instead of in the nightly batch; requires --ids",
     )
     parser.add_argument(
         "--reparse",
@@ -76,8 +85,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.reparse and args.ids is None:
         parser.error("--reparse requires --ids")
+    if args.immediate and args.ids is None:
+        parser.error("--immediate requires --ids")
     try:
-        n = reingest_all(args.ids, reparse=args.reparse)
+        n = reingest_all(args.ids, reparse=args.reparse, immediate=args.immediate)
     finally:
         get_pool().close()
     scope = "full re-ingest" if args.ids is None else f"{len(args.ids)} requested id(s)"
