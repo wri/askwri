@@ -21,8 +21,17 @@ awaiting_batch (spec 3.1): only queue.defer sets it. This module clears it
 (_release, _to_real_time, release_all), and so does an admin 'Re-ingest now'.
 A 'submitted' page is never sent again while its batch could still return it.
 """
+import base64
+import json
+import logging
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
+
+from app.config import get_settings
+from app.db import get_pool
+from worker.parsing import batch_client, pagefiles, policy
+
+logger = logging.getLogger(__name__)
 
 LOCK_KEY = 7_041_215_001               # pg advisory lock: one submitter at a time
 MAX_BATCH_BYTES = 190 * 1024 * 1024    # OpenRouter accepts 200 MB per batch
@@ -89,3 +98,145 @@ def _apportion(billed: float, weights: list) -> list:
     if total <= 0:
         return [billed / len(weights)] * len(weights)
     return [billed * w / total for w in weights]
+
+
+# A document's current pages that a batch has not finished. Oversized pages
+# never go in a batch, so a pending oversized page does not hold a job back.
+_STILL_WAITING = """EXISTS (
+    SELECT 1 FROM parse_pages p JOIN documents d ON d.id = p.document_id
+    WHERE p.document_id = j.document_id
+      AND (d.content_hash IS NULL OR p.content_hash = d.content_hash)
+      AND (p.status = 'submitted' OR (p.status = 'pending' AND NOT p.oversized)))"""
+
+_SELECT_PENDING = """
+    SELECT p.id, p.s3_key FROM parse_pages p
+    JOIN documents d ON d.id = p.document_id
+    JOIN ingestion_jobs j ON j.document_id = p.document_id
+         AND j.status = 'queued' AND j.awaiting_batch
+    WHERE p.status = 'pending' AND NOT p.oversized AND d.status <> 'withdrawn'
+      AND (d.content_hash IS NULL OR p.content_hash = d.content_hash)
+    ORDER BY p.held_by_cap DESC, j.created_at, p.document_id, p.page_number
+    FOR UPDATE OF p SKIP LOCKED"""
+
+
+def _close_orphans(conn) -> None:
+    """Waiting jobs whose document was deleted or withdrawn: done, pages dropped."""
+    rows = conn.execute(
+        """UPDATE ingestion_jobs j SET status = 'done', awaiting_batch = false, updated_at = now()
+           WHERE j.status = 'queued' AND j.awaiting_batch
+             AND (j.document_id IS NULL OR EXISTS (
+                  SELECT 1 FROM documents d WHERE d.id = j.document_id AND d.status = 'withdrawn'))
+           RETURNING j.document_id""").fetchall()
+    ids = [r[0] for r in rows if r[0] is not None]
+    if ids:
+        conn.execute("DELETE FROM parse_pages WHERE document_id = ANY(%s) AND status IN ('pending', 'returned')",
+                     (ids,))
+    if rows:
+        logger.info("batch: closed %d waiting jobs whose document was deleted or withdrawn", len(rows))
+
+
+def _to_real_time(conn, document_ids, reason: str) -> None:
+    ids = list(set(document_ids))
+    if not ids:
+        return
+    conn.execute("""UPDATE ingestion_jobs SET parse_mode = 'immediate', awaiting_batch = false, updated_at = now()
+                    WHERE status = 'queued' AND document_id = ANY(%s)""", (ids,))
+    logger.warning("batch: %d documents go to real time (%s)", len(ids), reason)
+
+
+def _release(conn, document_ids) -> int:
+    """Clear awaiting_batch for documents with nothing left for a batch."""
+    return conn.execute(
+        f"""UPDATE ingestion_jobs j SET awaiting_batch = false, updated_at = now()
+            WHERE j.status = 'queued' AND j.awaiting_batch AND j.document_id = ANY(%s)
+              AND NOT {_STILL_WAITING}""", (list(set(document_ids)),)).rowcount
+
+
+def _unsend(conn, batch_row_id, reason: str, status: str) -> None:
+    """A batch that will not return: its pages back to pending, their documents
+    to real time, the row closed with `status` (abandoned | orphaned)."""
+    docs = [r[0] for r in conn.execute(
+        "SELECT DISTINCT document_id FROM parse_pages WHERE batch_id = %s AND status = 'submitted'",
+        (batch_row_id,)).fetchall()]
+    conn.execute("""UPDATE parse_pages SET status = 'pending', batch_id = NULL, error = %s, updated_at = now()
+                    WHERE batch_id = %s AND status = 'submitted'""", (f"batch: {reason}"[:2000], batch_row_id))
+    conn.execute("UPDATE parse_batches SET status = %s, error = %s, completed_at = now() WHERE id = %s",
+                 (status, reason[:2000], batch_row_id))
+    _to_real_time(conn, docs, reason)
+
+
+def _item(page_id, key: str, transport: str) -> dict:
+    if transport == "inline":
+        source = {"type": "base64", "media_type": "application/pdf",
+                  "data": base64.b64encode(pagefiles.get(key)).decode()}
+    else:
+        source = {"type": "url", "url": pagefiles.url(key)}
+    return {"custom_id": str(page_id), "body": policy.batch_message_params(source)}
+
+
+def _build(take: list, transport: str) -> list:
+    """Items in claim order, stopping before MAX_BATCH_BYTES (one night is one
+    batch; the caller returns the pages past the limit to the next night)."""
+    items, size = [], 2
+    for pid, key in take:
+        it = _item(pid, key, transport)
+        n = len(json.dumps(it)) + 2
+        if items and size + n > MAX_BATCH_BYTES:
+            break
+        items.append(it)
+        size += n
+    return items
+
+
+def submit(now: datetime) -> int:
+    """Send tonight's batch if it is due and not yet sent. Returns pages sent.
+
+    The claim (date check, page selection, rows marked 'submitted') commits in
+    one transaction under an advisory lock, BEFORE the POST. A crash after it
+    leaves a 'submitting' row; collect() sends its pages to real time once it
+    is older than parse_batch_stale_hours. Any failure to build or post the
+    batch sends its pages to real time at once."""
+    s = get_settings()
+    day = due_date(now, s)
+    with get_pool().connection() as conn:
+        with conn.transaction():
+            if not conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (LOCK_KEY,)).fetchone()[0]:
+                return 0
+            if conn.execute("SELECT 1 FROM parse_batches WHERE eastern_date = %s LIMIT 1", (day,)).fetchone():
+                return 0
+            _close_orphans(conn)
+            rows = conn.execute(_SELECT_PENDING).fetchall()
+            take, held = rows[:s.parse_batch_max_pages], rows[s.parse_batch_max_pages:]
+            if held:
+                conn.execute("UPDATE parse_pages SET held_by_cap = true WHERE id = ANY(%s)", ([r[0] for r in held],))
+            if not take:
+                conn.execute("INSERT INTO parse_batches (eastern_date, status) VALUES (%s, 'empty')", (day,))
+                return 0
+            row_id = conn.execute(
+                """INSERT INTO parse_batches (eastern_date, status, request_count)
+                   VALUES (%s, 'submitting', %s) RETURNING id""", (day, len(take))).fetchone()[0]
+            conn.execute("""UPDATE parse_pages SET status = 'submitted', batch_id = %s, held_by_cap = false,
+                                   updated_at = now() WHERE id = ANY(%s)""", (row_id, [r[0] for r in take]))
+    if held:
+        logger.warning("batch %s: %d pages over PARSE_BATCH_MAX_PAGES=%d wait for the next night",
+                       day, len(held), s.parse_batch_max_pages)
+    try:
+        items = _build(take, s.parse_batch_file_transport)
+        left = [pid for pid, _ in take[len(items):]]
+        if left:
+            with get_pool().connection() as conn:
+                conn.execute("""UPDATE parse_pages SET status = 'pending', batch_id = NULL, held_by_cap = true,
+                                       updated_at = now() WHERE id = ANY(%s)""", (left,))
+                conn.execute("UPDATE parse_batches SET request_count = %s WHERE id = %s", (len(items), row_id))
+            logger.warning("batch %s: %d pages over the %d-byte batch limit wait for the next night",
+                           day, len(left), MAX_BATCH_BYTES)
+        created = batch_client.create(s.parse_batch_route, items)
+    except Exception as exc:  # noqa: BLE001: a presign, S3 read or POST failure; never retried tonight
+        with get_pool().connection() as conn:
+            _unsend(conn, row_id, f"submit failed: {exc}", "abandoned")
+        return 0
+    with get_pool().connection() as conn:
+        conn.execute("""UPDATE parse_batches SET openrouter_batch_id = %s, status = 'submitted', submitted_at = now()
+                        WHERE id = %s""", (created["id"], row_id))
+    logger.info("batch %s: submitted %d pages as %s", row_id, len(items), created["id"])
+    return len(items)
