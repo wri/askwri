@@ -55,6 +55,10 @@ class FakeOpenRouter:
 
 @pytest.fixture
 def env(db, monkeypatch):
+    # Restore the pre-test DATABASE_URL and settings on teardown: leaving them
+    # pointed at the scratch DB that module teardown drops breaks later
+    # @requires_db tests (test_pg_store).
+    orig_db_url = os.environ.get("DATABASE_URL")
     os.environ["DATABASE_URL"] = db
     from app.config import Settings, get_settings
     get_settings.cache_clear()
@@ -80,6 +84,11 @@ def env(db, monkeypatch):
     if _db._pool is not None:
         _db._pool.close()
     _db._pool = None
+    if orig_db_url is not None:
+        os.environ["DATABASE_URL"] = orig_db_url
+    else:
+        os.environ.pop("DATABASE_URL", None)
+    get_settings.cache_clear()
 
 
 def seed(db, pages=3, awaiting=True, doc_status="draft", oversized=(), job_status="queued", parse_mode="nightly"):
