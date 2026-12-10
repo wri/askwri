@@ -540,3 +540,75 @@ describe('UploadPage — polling + likely-duplicate', () => {
     expect(polledDup2).toBe(true)
   })
 })
+
+describe('UploadPage — nightly parse', () => {
+  function uploadMock(health = healthOk) {
+    return jest.fn((url: string, init?: any) => {
+      if (url === '/api/admin/worker-health') return Promise.resolve(health)
+      if (url === '/api/admin/intake') {
+        const file = (init.body as FormData).get('files') as File
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ ok: true, uploaded: [file.name] }),
+        })
+      }
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({ ok: true, items: [], total: 0 }),
+      })
+    })
+  }
+
+  it('explains the nightly default and sends parseMode only when Parse now is ticked', async () => {
+    const fetchMock = uploadMock()
+    global.fetch = fetchMock as any
+    renderPage()
+    expect(
+      screen.getByText(
+        /parsed in the nightly batch \(midnight US Eastern\) at half the cost/,
+      ),
+    ).toBeInTheDocument()
+    const zone = screen.getByLabelText(
+      'Drop PDFs here or click to choose files',
+    )
+    await act(async () => {
+      fireEvent.drop(zone, { dataTransfer: { files: [pdf('a.pdf')] } })
+    })
+    fireEvent.click(screen.getByLabelText('Parse now (full price)'))
+    await act(async () => {
+      fireEvent.drop(zone, { dataTransfer: { files: [pdf('b.pdf')] } })
+    })
+    const posts = fetchMock.mock.calls.filter(
+      (c) => c[0] === '/api/admin/intake',
+    )
+    expect((posts[0][1].body as FormData).get('parseMode')).toBeNull()
+    expect((posts[1][1].body as FormData).get('parseMode')).toBe('immediate')
+  })
+
+  it('shows jobs waiting for the nightly batch', async () => {
+    const waiting = {
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          ok: true,
+          health: {
+            queueDepth: 0,
+            waitingForBatch: 4,
+            lastProcessedAt: null,
+            intakeBacklog: 0,
+            status: 'waiting',
+          },
+        }),
+    }
+    global.fetch = uploadMock(waiting as any) as any
+    renderPage()
+    expect(
+      await screen.findByText(
+        /waiting for the nightly parse batch \(midnight US Eastern\)/,
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(/Waiting for tonight's batch: 4/),
+    ).toBeInTheDocument()
+  })
+})

@@ -8,6 +8,7 @@ import { Tooltip } from '../components/Tooltip'
 import { Flash } from '../components/Flash'
 import { StatusChip } from '../components/StatusChip'
 import { adminFetch } from '../lib/api'
+import { NIGHTLY_NOTE } from '../../../lib/parseStatus'
 
 interface WorkerHealth {
   queueDepth: number
@@ -97,6 +98,7 @@ const UploadPage = () => {
     total: number
   } | null>(null)
   const [dragOver, setDragOver] = useState(false)
+  const [parseNow, setParseNow] = useState(false)
   const [health, setHealth] = useState<WorkerHealth | null>(null)
   const [entries, setEntries] = useState<UploadEntry[]>([])
 
@@ -155,6 +157,7 @@ const UploadPage = () => {
           try {
             const form = new FormData()
             form.append('files', f)
+            if (parseNow) form.append('parseMode', 'immediate')
             const res = await fetch('/api/admin/intake', {
               method: 'POST',
               body: form,
@@ -207,7 +210,7 @@ const UploadPage = () => {
         setBusy(false)
       }
     },
-    [loadHealth],
+    [loadHealth, parseNow],
   )
 
   const handlePick = () =>
@@ -360,7 +363,11 @@ const UploadPage = () => {
             <Tooltip help='Documents currently queued or being processed by the pipeline.'>
               Queue depth
             </Tooltip>
-            : {health.queueDepth} ·{' '}
+            : {health.queueDepth}{' '}
+            <span>
+              {`Waiting for tonight's batch: ${health.waitingForBatch ?? 0}`}
+            </span>{' '}
+            ·{' '}
             <Tooltip help='Uploaded files the worker has not registered yet. A non-zero backlog right after an upload is normal.'>
               Intake backlog
             </Tooltip>
@@ -387,6 +394,26 @@ const UploadPage = () => {
           setError(null)
         }}
       />
+
+      <label
+        style={{
+          display: 'flex',
+          gap: 8,
+          alignItems: 'center',
+          marginBottom: 4,
+        }}
+      >
+        <input
+          type='checkbox'
+          checked={parseNow}
+          onChange={(e) => setParseNow(e.target.checked)}
+          disabled={busy}
+        />
+        Parse now (full price)
+      </label>
+      <Text style={{ fontSize: 13, color: '#666', marginBottom: 12 }}>
+        {NIGHTLY_NOTE}
+      </Text>
 
       <div
         role='button'

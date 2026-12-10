@@ -17,6 +17,7 @@ import { Flash } from '../../components/Flash'
 import { RelationsPanel } from '../../components/RelationsPanel'
 import { JudgePanel } from '../../components/JudgePanel'
 import { PROVENANCE_KEY, PROVENANCE_LABEL } from '@/lib/metadataProvenance'
+import { NIGHTLY_NOTE, parseStatusLine } from '../../../../lib/parseStatus'
 import type { LatestJudgment } from '@/lib/judge'
 
 interface Detail {
@@ -41,7 +42,10 @@ interface Detail {
     stage: string | null
     error: string | null
     attempts: number
+    parseMode?: string
+    awaitingBatch?: boolean
   } | null
+  parse?: { pendingPages: number; submittedPages: number }
   latestJudgment: LatestJudgment | null
 }
 
@@ -809,7 +813,7 @@ const DocumentEditorPage = () => {
     }
   }
 
-  const reingest = async () => {
+  const reingest = async (immediate: boolean) => {
     setBusy(true)
     try {
       setError(null)
@@ -822,8 +826,13 @@ const DocumentEditorPage = () => {
       }
       await adminFetch(`/api/admin/documents/${id}/reingest`, {
         method: 'POST',
+        body: JSON.stringify({ immediate }),
       })
-      setNotice('Re-queued for ingestion.')
+      setNotice(
+        immediate
+          ? 'Re-queued: parsing now at full price.'
+          : `Re-queued. ${NIGHTLY_NOTE}`,
+      )
       await load()
     } catch (err: any) {
       setError(err.message)
@@ -1035,6 +1044,21 @@ const DocumentEditorPage = () => {
                       )}
                     </>
                   )}
+                  {(() => {
+                    const line = detail
+                      ? parseStatusLine({
+                          job: detail.latestJob,
+                          pendingPages: detail.parse?.pendingPages ?? 0,
+                          submittedPages: detail.parse?.submittedPages ?? 0,
+                        })
+                      : null
+                    return line ? (
+                      <tr>
+                        <td style={{ ...cell, fontWeight: 500 }}>Parse</td>
+                        <td style={cell}>{line}</td>
+                      </tr>
+                    ) : null
+                  })()}
                 </tbody>
               </table>
             )}
@@ -1094,13 +1118,22 @@ const DocumentEditorPage = () => {
                 </button>
               )}
               <button
-                onClick={reingest}
+                onClick={() => reingest(false)}
                 disabled={busy}
-                title='Re-run the ingestion pipeline on the same PDF. AI summaries and AI-extracted metadata are regenerated; fields and summaries edited by a person are preserved.'
+                title='Re-run the ingestion pipeline on the same PDF. A changed PDF is parsed in tonight’s batch (midnight US Eastern, half price); an unchanged one re-uses its stored text at once. AI summaries and AI-extracted metadata are regenerated; fields and summaries edited by a person are preserved.'
                 className='admin-btn'
                 style={actionButton}
               >
                 Re-ingest
+              </button>
+              <button
+                onClick={() => reingest(true)}
+                disabled={busy}
+                title='Re-run the pipeline and parse now at full price. Prefer Re-ingest unless you need the document today.'
+                className='admin-btn'
+                style={actionButton}
+              >
+                Re-ingest now
               </button>
               <a
                 href={`/api/admin/documents/${id}/file`}
