@@ -105,7 +105,7 @@ def test_batch_parse_settings_default_off_and_eastern_midnight():
     assert s.parse_batch_submit_local == "00:00"
     assert s.parse_batch_max_pages == 5000
     assert s.parse_batch_stale_hours == 30
-    assert s.parse_batch_file_transport == "url"
+    assert s.parse_batch_file_transport == "inline"
     assert s.parse_pages_s3_prefix == "derived/parse-pages/"
     assert s.parse_length_retry is True
     assert s.parse_quality_flag_below == 0.85

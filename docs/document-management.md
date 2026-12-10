@@ -255,6 +255,28 @@ queued → running → queued (next stage) → … → done | needs_review | err
 | **publish** | Computes `extraction_confidence = 0.4·density + 0.3·(language supported) + 0.3·(chunks>0)` where density = `min(chars_per_page / QUALITY_MIN_CHARS_PER_PAGE, 1)` (`QUALITY_MIN_CHARS_PER_PAGE` default 200). Publish itself **never promotes a new document** (issue #310): it parks at `needs_review` regardless of score (the job additionally parks in the review state only when `< 0.7`, so extraction concerns stay distinguishable from routine pending review); the next stage, judge, may promote it, and the admin promote route always can. Exception — **re-ingest of an already-promoted doc**: parse records the pre-ingest status on the job (`ingestion_jobs.prior_status`, first write per job wins; a new job for a doc an errored job left `processing` inherits the newest earlier job's recorded status, #563), and publish restores `prior_status='searchable'` docs to `searchable` when the score passes 0.7 (so `reingest_all` doesn't unpublish the corpus); a restore fires the same best-effort `POST SEARCH_SERVICE_URL/reindex` (one retry on `409 already_running`) as the promote route, because the live doc's chunks changed. A degraded re-parse (`< 0.7`) refuses the restore and parks. Withdrawn docs are never touched. |
 | **judge** | Metadata judge — runs after publish and only touches documents publish left at `needs_review` with `extraction_confidence >= 0.7` (a poor parse always waits for a person). One OpenRouter Decisions call asks `judge_model` (`cloudflare/clef-flash`) one Noul per judged field — `title`, `title_en`, `authors`, `doi` — plus an absence Noul for each field that is empty; `score` is the weakest field's probability. At or above `judge_threshold` (0.7) with `judge_autopromote` on, the document becomes `searchable` with `verified_by='judge'`, audited `source='judge'`, and the passage context is refreshed as by a human promote. Fields whose `metadata_source` is `human`/`external` are never asked; `year_published`, `article_type` and `wri_primary_office` are recorded as `"not judged"` and left to a person. Never fails the job, never demotes. See §10.5. |
 
+### Page store and nightly parse batch (2026-12)
+
+The sonnet parser works page by page through `parse_pages` (one row per non-blank
+page of one source file, keyed by content hash). Real time and the nightly batch
+both fill it; a recovery ladder (`worker/parsing/ladder.py`) finishes every page
+the same way: PDF → image when a page is over 22MB → a larger budget on `length`
+→ the page's own text layer. Outages and credit
+errors never fall back; they fail the stage, and finished pages are kept.
+
+Jobs carry `parse_mode` (`nightly` default, `immediate`). A nightly parse with
+pages left defers: the job goes back to `queued` with `awaiting_batch=true` and
+the claim skips it. At midnight US Eastern the worker submits those pages as an
+OpenRouter batch (`parse_batches`); every 10 minutes it collects finished
+batches and clears `awaiting_batch` for documents with nothing left in flight.
+A batch not back within 30 hours, a failed submit, and any failed batch item
+send their pages to real time; nothing waits a second night except pages held
+by the nightly page or byte cap.
+`PARSE_BATCH_ENABLED=false` makes nightly behave as immediate.
+
+`document_texts.parse_notes` lists pages that took the image or fallback
+path, or scored low on numbers kept (flag-only; nothing is retried on it).
+
 ### 10.5 Document lifecycle update
 
 ```

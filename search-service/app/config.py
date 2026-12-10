@@ -265,10 +265,12 @@ class Settings(BaseSettings):
     parse_batch_stale_hours: int = 30         # submitted longer ago than this -> real time
     # Same model as parse_openrouter_model (tests/test_model_pins.py).
     parse_batch_route: str = "anthropic/claude-sonnet-5.5"
-    # How a batch item reaches its page: "url" (presigned S3 link, fetched when
-    # the batch runs) or "inline" (base64; needs OpenRouter to enable inline
-    # files on the account). Decided by probe 5.4.1.
-    parse_batch_file_transport: Literal["url", "inline"] = "url"
+    # How a batch item reaches its page: "inline" (base64 in the item body) or
+    # "url" (presigned S3 link). Probe 5.4.1: url items failed ("Unable to
+    # download the file") because a link signed with the task role's temporary
+    # credentials dies before the batch runs; inline succeeded. Inline needs
+    # OpenRouter to permit it for the account.
+    parse_batch_file_transport: Literal["url", "inline"] = "inline"
     parse_page_url_ttl_s: int = 172800        # presigned link lifetime (48h)
     # Single-page files (split once, reused by batch, recovery and resume).
     # Deleted once the document's text is stitched.
