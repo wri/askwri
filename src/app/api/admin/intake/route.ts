@@ -144,7 +144,12 @@ export async function POST(req: NextRequest) {
           const s3 = new S3Client(s3ClientConfig())
           await s3.send(
             new PutObjectCommand(
-              intakePutInput(bucket, `${intakePrefix}${name}`, bytes, immediate),
+              intakePutInput(
+                bucket,
+                `${intakePrefix}${name}`,
+                bytes,
+                immediate,
+              ),
             ),
           )
         } else {
@@ -178,7 +183,10 @@ export async function POST(req: NextRequest) {
       action: 'import',
       entityType: 'intake_upload',
       entityId: null,
-      after: { files: uploaded, parseMode: immediate ? 'immediate' : 'nightly' },
+      after: {
+        files: uploaded,
+        parseMode: immediate ? 'immediate' : 'nightly',
+      },
     })
     return NextResponse.json({ ok: true, uploaded })
   } catch (err) {
