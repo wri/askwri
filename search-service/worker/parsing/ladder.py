@@ -110,6 +110,7 @@ def resolve(settings, page: SourcePage, first: Attempt | None = None) -> PageOut
             if not run.problem(b) and not policy.has_html_table(policy.normalize(b.text)):
                 text = policy.normalize(b.text)
             else:
+                run.last_finish = a.finish   # a is the reply kept, so it owns the finish
                 logger.warning("page %d: HTML table kept after one retry", page.number)
         return run.done(text, kind)
     except render.RenderError as exc:

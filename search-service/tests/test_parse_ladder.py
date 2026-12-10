@@ -134,6 +134,12 @@ def test_html_table_is_retried_once_and_the_better_reply_kept(settings, api):
     assert ladder.resolve(settings, PAGE).text == "<table>1</table>"
 
 
+def test_a_discarded_html_table_retry_does_not_supply_the_finish(settings, api):
+    api.replies = [ok("<table>1</table>"), ok("", "refusal")]
+    o = ladder.resolve(settings, PAGE)
+    assert (o.status, o.text, o.finish) == ("done", "<table>1</table>", "stop")
+
+
 def test_wrapping_fence_is_removed(settings, api):
     api.replies = [ok("```markdown\n# T 1 2 3 4 5\n```")]
     assert ladder.resolve(settings, PAGE).text == "# T 1 2 3 4 5"
