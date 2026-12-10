@@ -7,7 +7,11 @@ where score_text_layer.py and score_v2_method.py read them.
 
 Usage (repo root, search-service venv):
   search-service/venv/bin/python evaluation/parser-eval/run_adapter.py <set_dir> \
-      [--transport openrouter|anthropic] [--limit N]
+      [--transport openrouter|anthropic|openrouter-batch] [--limit N]
+
+openrouter-batch sends the set as one nightly-style OpenRouter batch with the
+worker's own builder (worker/parsing/batch.py), so the parity gate measures
+exactly what the nightly batch stores.
 
 Keys, never printed or written to output:
   openrouter  OPENROUTER_API_KEY if set, else the login-Keychain item
@@ -37,7 +41,7 @@ from worker.parsing.pages import split_pages  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("set_dir", type=pathlib.Path)
-ap.add_argument("--transport", choices=["openrouter", "anthropic"], default="openrouter")
+ap.add_argument("--transport", choices=["openrouter", "anthropic", "openrouter-batch"], default="openrouter")
 ap.add_argument("--limit", type=int)
 a = ap.parse_args()
 SET = a.set_dir
@@ -46,7 +50,7 @@ out = SET / "adapter" / f"sonnet-{policy.POLICY_VERSION}-{a.transport}"
 out.mkdir(parents=True, exist_ok=True)
 settings = get_settings()
 
-if a.transport == "openrouter":
+if a.transport in ("openrouter", "openrouter-batch"):
     key = os.environ.get("OPENROUTER_API_KEY") or subprocess.run(
         ["security", "find-generic-password", "-a", "askwri-parser-eval", "-s", "openrouter-api-key", "-w"],
         capture_output=True, text=True).stdout.strip()
@@ -105,11 +109,72 @@ def one(ident: str) -> dict:
 
 idents = [f"{d['id']}--p{p}" for d in manifest["documents"] for p in d["selected_pdf_pages"]]
 idents = idents[:a.limit] if a.limit else idents
+
+
+def run_batch(idents: list) -> list:
+    """All pages as one OpenRouter batch with the worker's own item builder;
+    waits for it, then writes each page's text where the scorers read it."""
+    import base64
+
+    from worker.parsing import batch as nightly, batch_client, pagefiles
+    from worker.parsing.openrouter import FINISH
+    from app import config
+    config.get_settings.cache_clear()
+    # batch_client reads the key through get_settings(): give it this run's key.
+    batch_client.get_settings = lambda: settings
+    pages, items = {}, []
+    for k, ident in enumerate(idents):
+        page = split_pages((SET / "source-pages" / f"{ident}.pdf").read_bytes())[0]
+        pages[f"p{k}"] = (ident, page)
+        if settings.parse_batch_file_transport == "inline":
+            src = {"type": "base64", "media_type": "application/pdf",
+                   "data": base64.b64encode(page.pdf).decode()}
+        else:
+            key = f"{settings.parse_pages_s3_prefix}parity/{k}.pdf"
+            pagefiles.put(key, page.pdf)
+            src = {"type": "url", "url": pagefiles.url(key)}
+        items.append({"custom_id": f"p{k}", "body": policy.batch_message_params(src)})
+    created = batch_client.create(settings.parse_batch_route, items)
+    print("batch", created["id"], "submitted; polling every 60s", flush=True)
+    while (b := batch_client.get(created["id"])).get("status") not in batch_client.TERMINAL:
+        time.sleep(60)
+    results = {str(it.get("custom_id")): it for it in batch_client.results(created["id"])}
+    rows = []
+    for cid, (ident, page) in pages.items():
+        row = {"id": ident, "transport": a.transport, "policy": policy.POLICY_VERSION,
+               "fingerprint": policy.fingerprint()}
+        (out / f"{ident}.md").unlink(missing_ok=True)
+        message, problem = nightly._body(results.get(cid))
+        if message is not None and not nightly._served_ok(message.get("model"), settings):
+            message, problem = None, f"served {message.get('model')!r}"
+        if message is not None:
+            text = policy.normalize(nightly._text(message))
+            stop = message.get("stop_reason")
+            problem = policy.page_problem(text, FINISH.get(stop, stop), page.layer_chars)
+        if problem:
+            row.update(status="error", detail=problem)
+        else:
+            usage = message.get("usage") or {}
+            (out / f"{ident}.md").write_text(text)
+            row.update(status="ok", chars=len(text), html_table=policy.has_html_table(text),
+                       input_tokens=usage.get("input_tokens"), output_tokens=usage.get("output_tokens"))
+        print(ident, row["status"], row.get("chars"), flush=True)
+        rows.append(row)
+    print("billed $%.4f" % float((b.get("usage") or {}).get("cost") or 0.0), flush=True)
+    return rows
+
+
 print(f"{len(idents)} pages, about ${len(idents) * 0.023:.2f} at the dense-page rate", flush=True)
-with ThreadPoolExecutor(4) as pool:
-    rows = list(pool.map(one, idents))
+if a.transport == "openrouter-batch":
+    rows = run_batch(idents)
+else:
+    with ThreadPoolExecutor(4) as pool:
+        rows = list(pool.map(one, idents))
 (out / "results.json").write_text(json.dumps(rows, indent=2))
 if a.transport == "anthropic":
     print("DONE", out, "cost n/a (anthropic tokens recorded)")
-else:
+elif a.transport == "openrouter":
     print("DONE", out, "cost $%.2f" % sum(r.get("cost", 0) for r in rows))
+else:
+    # Per-item cost is null in a batch reply; the batch object billed total is printed above.
+    print("DONE", out, "cost billed above")
