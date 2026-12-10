@@ -7,11 +7,14 @@ where score_text_layer.py and score_v2_method.py read them.
 
 Usage (repo root, search-service venv):
   search-service/venv/bin/python evaluation/parser-eval/run_adapter.py <set_dir> \
-      [--transport openrouter|anthropic|openrouter-batch] [--limit N]
+      [--transport openrouter|anthropic|openrouter-batch] [--limit N] [--concurrency N]
 
 openrouter-batch sends the set as one nightly-style OpenRouter batch with the
 worker's own builder (worker/parsing/batch.py), so the parity gate measures
 exactly what the nightly batch stores.
+
+--concurrency N (default 4) caps simultaneous real-time requests; use 1 when
+concurrent in-flight credit reservations 402.
 
 Keys, never printed or written to output:
   openrouter  OPENROUTER_API_KEY if set, else the login-Keychain item
@@ -43,6 +46,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("set_dir", type=pathlib.Path)
 ap.add_argument("--transport", choices=["openrouter", "anthropic", "openrouter-batch"], default="openrouter")
 ap.add_argument("--limit", type=int)
+ap.add_argument("--concurrency", type=int, default=4)
 a = ap.parse_args()
 SET = a.set_dir
 manifest = json.loads((SET / "manifest.json").read_text())
@@ -168,7 +172,7 @@ print(f"{len(idents)} pages, about ${len(idents) * 0.023:.2f} at the dense-page 
 if a.transport == "openrouter-batch":
     rows = run_batch(idents)
 else:
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(a.concurrency) as pool:
         rows = list(pool.map(one, idents))
 (out / "results.json").write_text(json.dumps(rows, indent=2))
 if a.transport == "anthropic":
