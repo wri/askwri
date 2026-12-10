@@ -19,7 +19,8 @@ def stage(name: str):
 
 
 def run_stage(name: str, document_id) -> str | None:
-    """Run a stage for a document. Returns 'needs_review' to divert, else None.
+    """Run a stage for a document. Returns 'needs_review' to divert, 'deferred'
+    when the stage parked the work for the nightly batch, else None.
 
     Stages are imported lazily so worker.queue can import STAGE_ORDER without
     pulling LLM/S3 deps (keeps queue unit tests hermetic).

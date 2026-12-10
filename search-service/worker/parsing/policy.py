@@ -63,6 +63,8 @@ EFFORT = "high"      # Sonnet 5.5's default, stated explicitly
 # finish=length (spec 4.2 step 3): one retry at this budget, with this timeout,
 # before the text-layer fallback. Only when settings.parse_length_retry is on.
 LENGTH_RETRY_MAX_TOKENS = 64000
+# With the 300 s first attempt one page can take ~21 min, past worker_reap_minutes
+# (15, app/config.py): a second worker can reap the job while this page is in flight.
 LENGTH_RETRY_TIMEOUT_S = 900.0
 
 # Served by Anthropic's first-party endpoint or not at all: no other host, no
