@@ -47,6 +47,10 @@ def process_one_job() -> bool:
         outcome = run_stage(next_stage, document_id)
         if outcome == "needs_review":
             queue.mark_needs_review(job_id, next_stage)
+        elif outcome == "deferred":
+            waiting = queue.defer(job_id)
+            logger.info(f"job {job_id} doc {document_id}: parse "
+                        f"{'waits for the nightly batch' if waiting else 're-queued for real time'}")
         elif next_stage == STAGE_ORDER[-1]:
             queue.mark_done(job_id, next_stage)
         else:

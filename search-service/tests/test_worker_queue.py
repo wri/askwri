@@ -484,6 +484,17 @@ class TestWorkerQueue:
         assert queue.defer(j) is False
         assert self._job(worker_test_db, j)[0] == "done"
 
+    def test_deferred_outcome_parks_the_job(self, worker_test_db, monkeypatch):
+        from worker import queue
+        from worker.main import process_one_job
+        with psycopg.connect(worker_test_db) as conn:
+            d = _insert_document(conn)
+            j = queue.enqueue(conn, d)
+            conn.commit()
+        monkeypatch.setattr("worker.main.run_stage", lambda stage, doc_id: "deferred")
+        assert process_one_job() is True
+        assert self._job(worker_test_db, j) == ("queued", None, 0, True)
+
     def test_withdrawn_document_job_skipped_without_running_stages(self, worker_test_db):
         """process_one_job on a withdrawn document marks the job done without
         running any stage; the document stays withdrawn."""
