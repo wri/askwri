@@ -15,6 +15,7 @@ load_env()  # local dev: .env.local then .env into os.environ (see app/env.py)
 from app.config import get_settings  # noqa: E402
 from app.db import get_pool  # noqa: E402
 from worker import intake_s3, queue  # noqa: E402
+from worker.parsing import batch  # noqa: E402
 from worker.stages import STAGE_ORDER, fetch_document, run_stage  # noqa: E402
 from worker.stages.reclassify import process_reclassify_batch  # noqa: E402
 from worker.stages.embed_tags import sweep_pending, build_all_embeddings  # noqa: E402
@@ -84,6 +85,7 @@ def run_tick() -> bool:
     Order each tick:
     1. Embed sweep tick (sweep_pending + build_all_embeddings, wrapped try/except)
     2. If reclassify_poll_first: process a configured batch (return early if worked)
+    3b. Nightly parse batch tick (submit at midnight Eastern, collect every 10 minutes)
     3. Reap stale jobs + intake_s3 sweep + process_one_job (existing poll loop)
     """
     settings = get_settings()
@@ -109,6 +111,10 @@ def run_tick() -> bool:
     except Exception:  # noqa: BLE001
         logger.exception("intake sweep failed — continuing poll loop")
         swept = False
+    try:
+        batch.tick()
+    except Exception:  # noqa: BLE001
+        logger.exception("parse batch tick failed — continuing poll loop")
     worked = process_one_job()
     return swept or worked
 

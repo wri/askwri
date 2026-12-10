@@ -67,3 +67,41 @@ def test_apportion_by_tokens():
     assert batch._apportion(0.03, [100, 200]) == pytest.approx([0.01, 0.02])
     assert batch._apportion(0.02, [0, 0]) == pytest.approx([0.01, 0.01])
     assert batch._apportion(0.02, []) == []
+
+
+def test_tick_does_nothing_under_pypdf(monkeypatch):
+    monkeypatch.setattr(batch, "get_settings", lambda: Settings(parse_backend="pypdf"))
+    monkeypatch.setattr(batch, "submit", lambda now: pytest.fail("must not submit"))
+    monkeypatch.setattr(batch, "collect", lambda now: pytest.fail("must not collect"))
+    batch.tick()
+
+
+def test_tick_polls_at_most_every_poll_interval(monkeypatch):
+    s = Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("k"), parse_batch_enabled=True)
+    monkeypatch.setattr(batch, "get_settings", lambda: s)
+    monkeypatch.setattr(batch, "_last_poll", float("-inf"))
+    monkeypatch.setattr(batch, "submit", lambda now: 0)
+    polls = []
+    monkeypatch.setattr(batch, "collect", lambda now: polls.append(now))
+    # A polling tick reads the clock twice (compare, then store), so every read of
+    # these three ticks is served: poll at 1000 s, not again at 1001 s, poll at
+    # 1000 s + parse_batch_poll_minutes * 60.
+    due = 1000.0 + s.parse_batch_poll_minutes * 60
+    clock = iter([1000.0, 1000.0, 1001.0, due, due])
+    monkeypatch.setattr(batch.time, "monotonic", lambda: next(clock))
+    batch.tick()
+    batch.tick()
+    batch.tick()
+    assert len(polls) == 2
+
+
+def test_run_tick_survives_a_batch_failure(monkeypatch):
+    from worker import main
+    monkeypatch.setattr(main, "_embed_sweep_tick", lambda: None)
+    monkeypatch.setattr(main, "get_settings", lambda: Settings(reclassify_poll_first=False))
+    monkeypatch.setattr(main.queue, "reap_stale_jobs", lambda conn, minutes: [])
+    monkeypatch.setattr(main, "get_pool", lambda: type("P", (), {"connection": lambda self: __import__("contextlib").nullcontext(None)})())
+    monkeypatch.setattr(main.intake_s3, "sweep", lambda: False)
+    monkeypatch.setattr(main, "process_one_job", lambda: False)
+    monkeypatch.setattr(main.batch, "tick", lambda: (_ for _ in ()).throw(RuntimeError("openrouter down")))
+    assert main.run_tick() is False

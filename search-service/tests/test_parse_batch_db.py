@@ -79,7 +79,7 @@ def env(db, monkeypatch):
 
     def configure(**kw):
         settings["value"] = Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("k"),
-                                     parse_batch_enabled=True, **kw)
+                                     **{"parse_batch_enabled": True, **kw})
     yield batch, fake, configure, db
     if _db._pool is not None:
         _db._pool.close()
@@ -345,3 +345,32 @@ def test_a_row_a_crash_left_submitting_goes_to_real_time_after_30_hours(env, mon
     batch.collect(NIGHT + timedelta(hours=31))
     assert q(db, "SELECT status FROM parse_batches") == [("orphaned",)]
     assert page_states(db, d) == ["pending", "pending"] and job(db, d)[2] == "immediate"
+
+
+def test_kill_switch_releases_waiting_jobs_but_not_pages_in_a_batch(env):
+    batch, fake, configure, db = env
+    in_batch = seed(db, 1)
+    batch.submit(NIGHT)
+    waiting = seed(db, 1)
+    configure(parse_batch_enabled=False)
+    batch._last_poll = float("inf")                         # not due for a poll: this tick is the kill switch
+    batch.tick(NIGHT + timedelta(days=1))
+    assert len(fake.created) == 1                           # nothing new submitted
+    assert job(db, waiting)[1] is False                     # parses in real time on the next claim
+    assert job(db, in_batch)[1] is True                     # still waits for its batch
+    p, = page_ids(db, in_batch)
+    finish_batch(fake, "or-1", [ok_item(p)])
+    batch._last_poll = float("-inf")                        # the env fixture restores it
+    batch.tick(NIGHT + timedelta(days=1, hours=1))          # collection continues while switched off
+    assert page_states(db, in_batch) == ["returned"] and job(db, in_batch)[1] is False
+
+
+def test_tick_submits_then_collects(env):
+    batch, fake, configure, db = env
+    d = seed(db, 1)
+    batch.tick(NIGHT)
+    assert len(fake.created) == 1
+    finish_batch(fake, "or-1", [ok_item(page_ids(db, d)[0])])
+    batch._last_poll = float("-inf")
+    batch.tick(NIGHT + timedelta(hours=1))
+    assert page_states(db, d) == ["returned"]

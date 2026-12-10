@@ -24,7 +24,8 @@ A 'submitted' page is never sent again while its batch could still return it.
 import base64
 import json
 import logging
-from datetime import date, datetime, timedelta
+import time
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from app.config import get_settings
@@ -311,3 +312,36 @@ def submit(now: datetime) -> int:
                         WHERE id = %s""", (created["id"], row_id))
     logger.info("batch %s: submitted %d pages as %s", row_id, len(items), created["id"])
     return len(items)
+
+
+def release_all() -> int:
+    """Kill switch (PARSE_BATCH_ENABLED=false): waiting jobs with no page in a
+    batch go back to the claim; the parse stage then parses them in real time.
+    Pages already in a batch keep waiting for it; collection continues."""
+    with get_pool().connection() as conn:
+        n = conn.execute(
+            """UPDATE ingestion_jobs j SET awaiting_batch = false, updated_at = now()
+               WHERE j.status = 'queued' AND j.awaiting_batch
+                 AND NOT EXISTS (SELECT 1 FROM parse_pages p
+                                 WHERE p.document_id = j.document_id AND p.status = 'submitted')""").rowcount
+    if n:
+        logger.warning("batch disabled: %d waiting jobs released to real time", n)
+    return n
+
+
+_last_poll = float("-inf")   # per process: a restarted worker collects at once
+
+
+def tick(now: datetime | None = None) -> None:
+    global _last_poll
+    s = get_settings()
+    if s.parse_backend != "sonnet":
+        return
+    now = now or datetime.now(timezone.utc)
+    if s.parse_batch_enabled:
+        submit(now)
+    else:
+        release_all()
+    if time.monotonic() - _last_poll >= s.parse_batch_poll_minutes * 60:
+        _last_poll = time.monotonic()
+        collect(now)
