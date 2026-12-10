@@ -662,6 +662,30 @@ d('documentsAdmin (DB integration)', () => {
         await AppDataSource.query(`DELETE FROM documents WHERE id=$1`, [id])
     }
   })
+
+  it('counts parse pages by status, scoped to the current content hash', async () => {
+    const stamp = Date.now()
+    const [row] = await AppDataSource.query(
+      `INSERT INTO documents (external_id, s3_key, title, status, content_hash)
+       VALUES ($1, $2, 'Parse State Test', 'needs_review', 'hash-a') RETURNING id`,
+      [`parse_state_${stamp}`, `documents/parse_state_${stamp}.pdf`],
+    )
+    try {
+      // 2 pending + 1 submitted on the current file, plus one pending row on a
+      // stale hash. A query that dropped a FILTER, swapped the two statuses, or
+      // ignored content_hash cannot return 2/1.
+      await AppDataSource.query(
+        `INSERT INTO parse_pages (document_id, content_hash, page_number, status, s3_key)
+         VALUES ($1, 'hash-a', 1, 'pending', 'k'), ($1, 'hash-a', 2, 'pending', 'k'),
+                ($1, 'hash-a', 3, 'submitted', 'k'), ($1, 'hash-old', 4, 'pending', 'k')`,
+        [row.id],
+      )
+      const detail = await getAdminDocumentDetail(row.id)
+      expect(detail?.parse).toEqual({ pendingPages: 2, submittedPages: 1 })
+    } finally {
+      await AppDataSource.query(`DELETE FROM documents WHERE id=$1`, [row.id])
+    }
+  })
 })
 
 // Feeds the document editor's Article type / WRI primary office dropdowns
