@@ -121,14 +121,3 @@ def request(settings, body: dict, timeout: float | None = None) -> Attempt:
         if attempt < attempts:   # no backoff after the last attempt
             _backoff(attempt, retry_after)
     raise TransientParseError(f"{last} after {attempts} attempts")
-
-
-# --- temporary, removed in Task C8 (worker/parsing/document.py still uses it) ---
-class PageError(RuntimeError):   # removed in Task C8
-    cost = 0.0
-
-
-def parse_page(settings, page):   # removed in Task C8
-    from worker.parsing import policy
-    a = request(settings, policy.openrouter_body(settings.parse_openrouter_model, page.pdf))
-    return a.text, a.cost

@@ -32,7 +32,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "search-ser
 from pydantic import SecretStr  # noqa: E402
 
 from app.config import get_settings  # noqa: E402
-from worker.parsing import openrouter, policy  # noqa: E402
+from worker.parsing import ladder, policy  # noqa: E402
 from worker.parsing.pages import split_pages  # noqa: E402
 
 ap = argparse.ArgumentParser()
@@ -83,8 +83,12 @@ def one(ident: str) -> dict:
         # Inside the try: one unreadable page file is an errored row, not a dead run.
         page = split_pages((SET / "source-pages" / f"{ident}.pdf").read_bytes())[0]
         if a.transport == "openrouter":
-            text, cost = openrouter.parse_page(settings, page)
-            row["cost"] = cost
+            outcome = ladder.resolve(settings, page)
+            row.update(cost=outcome.cost, method=outcome.method, input_tokens=outcome.input_tokens,
+                       output_tokens=outcome.output_tokens, reasoning_tokens=outcome.reasoning_tokens)
+            if outcome.status != "done":
+                raise RuntimeError(f"page {page.number}: {outcome.error}")
+            text = outcome.text
         else:
             text, usage = parse_anthropic(page)
             row.update(usage)
