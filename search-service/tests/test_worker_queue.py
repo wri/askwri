@@ -433,6 +433,57 @@ class TestWorkerQueue:
         # And the done job is not claimable again
         assert queue.claim_job() is None
 
+    def _running_job(self, worker_test_db, parse_mode="nightly"):
+        from worker import queue
+        with psycopg.connect(worker_test_db) as conn:
+            d = _insert_document(conn)
+            j = queue.enqueue(conn, d, parse_mode=parse_mode)
+            conn.execute("UPDATE ingestion_jobs SET attempts = 1 WHERE id = %s", (j,))
+            conn.commit()
+        assert queue.claim_job()[0] == j
+        return d, j
+
+    def _job(self, worker_test_db, j):
+        with psycopg.connect(worker_test_db) as conn:
+            return conn.execute("SELECT status, stage, attempts, awaiting_batch FROM ingestion_jobs WHERE id=%s",
+                                (j,)).fetchone()
+
+    def test_defer_requeues_awaiting_and_keeps_stage_and_attempts(self, worker_test_db):
+        from worker import queue
+        d, j = self._running_job(worker_test_db)
+        assert queue.defer(j) is True
+        assert self._job(worker_test_db, j) == ("queued", None, 1, True)
+
+    def test_claim_skips_awaiting_jobs(self, worker_test_db):
+        from worker import queue
+        d, j = self._running_job(worker_test_db)
+        queue.defer(j)
+        assert queue.claim_job() is None
+
+    def test_defer_of_an_immediate_job_requeues_it_for_real_time(self, worker_test_db):
+        """'Parse now' landed while a nightly parse was deferring: no waiting."""
+        from worker import queue
+        d, j = self._running_job(worker_test_db, parse_mode="immediate")
+        assert queue.defer(j) is False
+        assert self._job(worker_test_db, j) == ("queued", None, 1, False)
+        assert queue.claim_job()[0] == j
+
+    def test_defer_of_an_immediate_job_with_a_page_in_a_batch_waits(self, worker_test_db):
+        from worker import queue
+        d, j = self._running_job(worker_test_db, parse_mode="immediate")
+        with psycopg.connect(worker_test_db) as conn:
+            conn.execute("""INSERT INTO parse_pages (document_id, content_hash, page_number, s3_key, status)
+                            VALUES (%s, 'h', 1, 'k', 'submitted')""", (d,))
+        assert queue.defer(j) is True
+        assert queue.claim_job() is None
+
+    def test_defer_does_nothing_to_a_job_that_is_not_running(self, worker_test_db):
+        from worker import queue
+        d, j = self._running_job(worker_test_db)
+        queue.mark_done(j, "publish")
+        assert queue.defer(j) is False
+        assert self._job(worker_test_db, j)[0] == "done"
+
     def test_withdrawn_document_job_skipped_without_running_stages(self, worker_test_db):
         """process_one_job on a withdrawn document marks the job done without
         running any stage; the document stays withdrawn."""
