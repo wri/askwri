@@ -1122,6 +1122,35 @@ class TestParseCache:
         assert parsed == [1], "FORCE_REPARSE=true must re-parse despite matching stamps"
         assert self._stamps(stages_test_db, doc_id)[0] == "abc123", "a forced re-parse still stamps"
 
+    def test_force_reparse_under_sonnet_reaches_the_model_again(self, tmp_path, stages_test_db,
+                                                               monkeypatch):
+        """A FORCE_REPARSE run must go to the model, not to the finished page
+        store: re-stitching 'done' pages makes zero model calls and stamps them
+        as if the current policy had produced that text."""
+        doc_id = self._seed(tmp_path, monkeypatch, stages_test_db, "old", "mistral", "m", parsed_hash=None)
+        monkeypatch.setenv("CACHE_DIR", str(tmp_path / "cache"))
+        from app.config import get_settings
+        get_settings.cache_clear()
+        from worker.parsing import openrouter
+        from worker.parsing.openrouter import Attempt
+        calls = []
+        monkeypatch.setattr(
+            openrouter, "request",
+            lambda s, body, timeout=None: (calls.append(1), Attempt("page text", "stop", 0.01))[1])
+        from worker.stages.parse import run
+        assert run(doc_id) is None
+        pages = len(calls)
+        assert pages >= 1, "the first run has no pages of its own, so the model runs"
+
+        assert run(doc_id) is None, "unchanged bytes: the cache serves the text"
+        assert len(calls) == pages, "a cache hit makes no model call"
+
+        monkeypatch.setenv("FORCE_REPARSE", "true")
+        get_settings.cache_clear()
+        assert run(doc_id) is None
+        assert len(calls) == 2 * pages, (
+            "FORCE_REPARSE=true must re-parse every page, not re-stitch the stored ones")
+
     def test_batch_parse_load_writes_reusable_sonnet_rows(self, tmp_path, stages_test_db,
                                                            monkeypatch, capsys):
         """scripts/batch_parse.py `load`: the one-time rebuild writes rows

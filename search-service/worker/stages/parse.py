@@ -16,7 +16,8 @@ downstream (metadata extraction, summarize/classify/embed) still runs, so a
 prompt-tuning campaign re-runs the cheap stages only. Re-parsing is deliberate:
 the cache misses on changed bytes, a NULL stamp (CSV-era rows, or
 reingest_all --reparse), pypdf text under a model backend, empty text, and
-FORCE_REPARSE=true bypasses it entirely.
+FORCE_REPARSE=true bypasses it entirely — and drops the document's finished
+parse_pages, so the pages go back to the model rather than being re-stitched.
 
 Metadata extraction: uses the LLM (one structured-output chat_json call) to
 extract title, title_en, authors, DOI, year_published, article_type,
@@ -54,6 +55,7 @@ from psycopg.types.json import Jsonb
 
 from app.config import get_settings
 from app.db import get_pool
+from worker.parsing import document, store
 from worker.stages import audit_system_event, fetch_document, stage
 
 logger = logging.getLogger(__name__)
@@ -319,7 +321,6 @@ def _parse_pdf(content: bytes) -> tuple[str, list]:
 
 def _parse_sonnet(doc, mode: str):
     """ParsedText, document.DEFERRED, or None when there is no file."""
-    from worker.parsing import document
     return document.parse_with_pages(doc, mode, lambda: _load_pdf_bytes(doc))
 
 
@@ -368,14 +369,19 @@ def run(document_id):
     with get_pool().connection() as conn:
         doc = fetch_document(conn, document_id)
         cached = _cached_parse(conn, doc)
+        if cached is None and settings.force_reparse and settings.parse_backend == "sonnet":
+            # FORCE_REPARSE must reach the model: the finished pages would be
+            # re-stitched with no model call and stamped as current policy.
+            # Same rows `reingest_all --reparse` clears.
+            store.delete_for_documents(conn, [document_id])
         mode = parse_mode_for(conn, document_id)
     # The sonnet parse makes many model calls: no connection is held across it.
     parsed = None
     if cached is None and settings.parse_backend == "sonnet":
         parsed = _parse_sonnet(doc, mode)
-        if parsed == "deferred":
+        if parsed == document.DEFERRED:
             logger.info(f"{doc['external_id']}: parse deferred to the nightly batch")
-            return "deferred"
+            return document.DEFERRED
     with get_pool().connection() as conn:
         content = None
         kept_backend = kept_model = None
