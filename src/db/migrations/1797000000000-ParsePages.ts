@@ -43,7 +43,9 @@ export class Migration1797000000000 implements MigrationInterface {
       `CREATE INDEX idx_parse_batches_open ON parse_batches (status)
          WHERE status IN ('submitting', 'submitted')`,
     )
-    await q.query(`CREATE INDEX idx_parse_batches_date ON parse_batches (eastern_date)`)
+    await q.query(
+      `CREATE INDEX idx_parse_batches_date ON parse_batches (eastern_date)`,
+    )
     await q.query(`
       CREATE TABLE parse_pages (
         id               uuid PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -79,7 +81,9 @@ export class Migration1797000000000 implements MigrationInterface {
       `CREATE INDEX idx_parse_pages_open ON parse_pages (status)
          WHERE status IN ('pending', 'submitted', 'returned')`,
     )
-    await q.query(`CREATE INDEX idx_parse_pages_batch ON parse_pages (batch_id)`)
+    await q.query(
+      `CREATE INDEX idx_parse_pages_batch ON parse_pages (batch_id)`,
+    )
     await q.query(
       `ALTER TABLE ingestion_jobs ADD COLUMN parse_mode text NOT NULL DEFAULT 'nightly'`,
     )
@@ -94,8 +98,12 @@ export class Migration1797000000000 implements MigrationInterface {
   }
 
   public async down(q: QueryRunner): Promise<void> {
-    await q.query(`ALTER TABLE document_texts DROP COLUMN IF EXISTS parse_notes`)
-    await q.query(`ALTER TABLE ingestion_jobs DROP COLUMN IF EXISTS awaiting_batch`)
+    await q.query(
+      `ALTER TABLE document_texts DROP COLUMN IF EXISTS parse_notes`,
+    )
+    await q.query(
+      `ALTER TABLE ingestion_jobs DROP COLUMN IF EXISTS awaiting_batch`,
+    )
     await q.query(
       `ALTER TABLE ingestion_jobs DROP CONSTRAINT IF EXISTS chk_ingestion_jobs_parse_mode`,
     )
