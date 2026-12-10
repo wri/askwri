@@ -78,6 +78,11 @@ EMPTY_OUTPUT_MIN_LAYER_CHARS = 200
 # Requests are capped at 32 MB, and base64 inflates the bytes 1.37x.
 MAX_PAGE_PDF_BYTES = 22 * 1024 * 1024
 
+# Image path (spec 4.2 step 2). OpenRouter batch caps an image at 5 MiB
+# decoded; the long edge is confirmed by probe 5.4.4.
+IMAGE_LONG_EDGE_PX = 2000
+IMAGE_MAX_BYTES = 5 * 1024 * 1024
+
 _FENCE = re.compile(r"\A```[A-Za-z]*\n(.*)\n```\Z", re.S)
 _HTML_TABLE = re.compile(r"<table\b", re.I)
 
