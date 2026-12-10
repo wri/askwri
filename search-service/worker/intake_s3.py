@@ -4,6 +4,9 @@ Every discovered PDF becomes: content-hash dedup check -> documents row
 (status 'draft') -> ingestion_jobs row -> object moved out of intake/ into
 documents/. Identical content_hash -> skip (idempotent re-drops), object
 removed from intake. Audit rows record every decision.
+
+An intake object's `parse-mode: immediate` metadata (set by the admin upload)
+makes its job parse in real time; otherwise it waits for the nightly batch.
 """
 import hashlib
 import logging
@@ -19,7 +22,7 @@ from worker import queue
 logger = logging.getLogger(__name__)
 
 
-def _register(conn, filename: str, content: bytes) -> str:
+def _register(conn, filename: str, content: bytes, parse_mode: str = "nightly") -> str:
     """Returns 'new' | 'duplicate'. Inserts documents+job+audit when new."""
     content_hash = hashlib.sha256(content).hexdigest()
     dup = conn.execute(
@@ -47,7 +50,7 @@ def _register(conn, filename: str, content: bytes) -> str:
         "SELECT id FROM documents WHERE external_id = %s", (external_id,)
     ).fetchone()
     doc_id = existing[0]  # ON CONFLICT path: same external_id, new content -> re-ingest existing doc
-    queue.enqueue(conn, doc_id)
+    queue.enqueue(conn, doc_id, parse_mode=parse_mode)
     conn.execute(
         """INSERT INTO audit_log (source, action, entity_type, entity_id, after)
            VALUES ('system', 'import', 'documents', %s, %s)""",
@@ -131,9 +134,13 @@ def _sweep_s3() -> bool:
         # never blocks the rest of the batch (or crash-loops the worker).
         try:
             filename = key.split("/")[-1]
-            content = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+            obj = s3.get_object(Bucket=bucket, Key=key)
+            content = obj["Body"].read()
+            # The admin upload's "Parse now" box (x-amz-meta-parse-mode). Anything
+            # else, including a missing header, is the nightly default.
+            mode = "immediate" if (obj.get("Metadata") or {}).get("parse-mode") == "immediate" else "nightly"
             with get_pool().connection() as conn:
-                if _register(conn, filename, content) == "new":
+                if _register(conn, filename, content, parse_mode=mode) == "new":
                     # Copy into documents/ BEFORE the registration commits (the
                     # connection context manager commits on exit). A crash in this
                     # window rolls the rows back and leaves the intake object to be
