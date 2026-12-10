@@ -53,3 +53,11 @@ def test_parser_routes_name_the_same_model():
     assert re.fullmatch(r"claude-sonnet-\d+(-\d+)?", s.parse_model), s.parse_model
     expected = "anthropic/" + re.sub(r"-(\d+)-(\d+)$", r"-\1.\2", s.parse_model)
     assert s.parse_openrouter_model == expected
+
+
+def test_batch_route_names_the_parser_model():
+    """The batch route is the same model as the real-time route; a ':batch'
+    suffix (if OpenRouter needs one, probe 5.4) is the only allowed difference."""
+    from app.config import Settings
+    s = Settings()
+    assert s.parse_batch_route.split(":")[0] == s.parse_openrouter_model
