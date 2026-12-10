@@ -374,3 +374,20 @@ def test_tick_submits_then_collects(env):
     batch._last_poll = float("-inf")
     batch.tick(NIGHT + timedelta(hours=1))
     assert page_states(db, d) == ["returned"]
+
+
+def test_a_terminal_batch_whose_results_cannot_be_read_is_abandoned_once_stale(env, monkeypatch):
+    batch, fake, configure, db = env
+    from worker.parsing.batch_client import BatchAPIError
+    d = seed(db, 2)
+    batch.submit(NIGHT)
+    with psycopg.connect(db) as conn:
+        conn.execute("UPDATE parse_batches SET submitted_at = %s", (NIGHT,))
+    finish_batch(fake, "or-1", [])
+    monkeypatch.setattr(batch.batch_client, "results",
+                        lambda bid: (_ for _ in ()).throw(BatchAPIError("HTTP 502: boom")))
+    batch.collect(NIGHT + timedelta(hours=31))
+    # A terminal batch with unreadable results must not hold its pages forever.
+    assert page_states(db, d) == ["pending", "pending"]
+    assert job(db, d) == ("queued", False, "immediate")
+    assert q(db, "SELECT status FROM parse_batches") == [("abandoned",)]

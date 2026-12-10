@@ -251,7 +251,19 @@ def collect(now: datetime) -> None:
                     raise
                 b = {}
             if b.get("status") in batch_client.TERMINAL:
-                items = {str(it.get("custom_id")): it for it in batch_client.results(ob_id)}
+                try:
+                    items = {str(it.get("custom_id")): it for it in batch_client.results(ob_id)}
+                except batch_client.BatchAPIError:
+                    # Terminal but unreadable: retry while it is fresh, then let
+                    # the 30h rule release the pages (abandoned, as above, not
+                    # orphaned: OpenRouter answered, it just will not hand over
+                    # the results).
+                    if not stale:
+                        raise
+                    with get_pool().connection() as conn:
+                        _unsend(conn, row_id, f"results unreadable within {s.parse_batch_stale_hours}h",
+                                "abandoned")
+                    continue
                 _apply(row_id, items, float((b.get("usage") or {}).get("cost") or 0.0), s)
             elif stale:
                 with get_pool().connection() as conn:
