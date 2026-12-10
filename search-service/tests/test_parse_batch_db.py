@@ -206,3 +206,133 @@ def test_the_byte_limit_holds_the_rest_for_the_next_night(env, monkeypatch):
     assert q(db, "SELECT request_count FROM parse_batches") == [(2,)]
     assert page_states(db, d) == ["submitted", "submitted", "pending"]
     assert q(db, "SELECT held_by_cap FROM parse_pages WHERE document_id=%s AND page_number=3", d) == [(True,)]
+
+
+def msg(text="page text", stop="end_turn", model="claude-sonnet-5-5", tin=100, tout=50):
+    return {"model": model, "stop_reason": stop, "content": [{"type": "text", "text": text}],
+            "usage": {"input_tokens": tin, "output_tokens": tout}}
+
+
+def ok_item(page_id, m=None):
+    return {"custom_id": str(page_id), "response": {"status_code": 200, "body": m or msg()}}
+
+
+def page_ids(db, d):
+    return [r[0] for r in q(db, "SELECT id FROM parse_pages WHERE document_id=%s ORDER BY page_number", d)]
+
+
+def finish_batch(fake, bid, items, cost=0.03):
+    fake.batches[bid] = {"id": bid, "status": "completed", "usage": {"cost": cost}}
+    fake.items[bid] = items
+
+
+def test_collect_matches_by_custom_id_in_any_order_and_apportions_cost(env):
+    batch, fake, configure, db = env
+    d = seed(db, 2)
+    batch.submit(NIGHT)
+    p1, p2 = page_ids(db, d)
+    finish_batch(fake, "or-1", [ok_item(p2, msg("two", tin=200, tout=100)), ok_item(p1, msg("one"))])
+    batch.collect(NIGHT + timedelta(hours=2))
+    rows = q(db, """SELECT text, finish, attempts, cost, input_tokens FROM parse_pages
+                    WHERE document_id=%s ORDER BY page_number""", d)
+    assert [(r[0], r[1], r[2], r[4]) for r in rows] == [("one", "stop", 1, 100), ("two", "stop", 1, 200)]
+    assert [float(r[3]) for r in rows] == pytest.approx([0.01, 0.02])
+    assert page_states(db, d) == ["returned", "returned"]
+    assert q(db, "SELECT status, billed_cost FROM parse_batches")[0][0] == "collected"
+    assert job(db, d) == ("queued", False, "nightly")      # claimable again
+
+
+def test_reasoning_tokens_from_the_batch_reply_are_recorded(env):
+    batch, fake, configure, db = env
+    d = seed(db, 1)
+    batch.submit(NIGHT)
+    (p1,) = page_ids(db, d)
+    m = msg()
+    m["usage"]["output_tokens_details"] = {"thinking_tokens": 42}
+    finish_batch(fake, "or-1", [ok_item(p1, m)])
+    batch.collect(NIGHT + timedelta(hours=2))
+    assert q(db, "SELECT reasoning_tokens FROM parse_pages WHERE id=%s", p1) == [(42,)]
+
+
+def test_a_truncated_or_refused_reply_is_stored_for_the_ladder(env):
+    batch, fake, configure, db = env
+    d = seed(db, 2)
+    batch.submit(NIGHT)
+    p1, p2 = page_ids(db, d)
+    finish_batch(fake, "or-1", [ok_item(p1, msg("half", stop="max_tokens")), ok_item(p2, msg("", stop="refusal"))])
+    batch.collect(NIGHT + timedelta(hours=2))
+    assert [r[0] for r in q(db, "SELECT finish FROM parse_pages WHERE document_id=%s ORDER BY page_number", d)] \
+        == ["length", "refusal"]
+    assert q(db, "SELECT text FROM parse_pages WHERE id=%s", p1) == [("half",)]
+
+
+@pytest.mark.parametrize("bad", [
+    lambda p: {"custom_id": str(p), "error": {"message": "fetch failed"}},
+    lambda p: ok_item(p, msg("x", model="some-other-model")),   # never stored as text
+    None,                                                       # missing from the results
+])
+def test_a_failed_item_goes_straight_to_real_time(env, bad):
+    batch, fake, configure, db = env
+    d = seed(db, 2)
+    batch.submit(NIGHT)
+    p1, p2 = page_ids(db, d)
+    finish_batch(fake, "or-1", [ok_item(p1)] + ([bad(p2)] if bad else []))
+    batch.collect(NIGHT + timedelta(hours=2))
+    row = q(db, "SELECT status, text, finish, error FROM parse_pages WHERE id=%s", p2)[0]
+    # 'returned' with no text: the ladder parses it in real time on the next claim.
+    assert row[0] == "returned" and row[1] is None and row[2] is None and row[3].startswith("batch: ")
+    assert job(db, d)[1] is False
+
+
+def test_a_job_with_only_oversized_pages_left_is_released(env):
+    batch, fake, configure, db = env
+    d = seed(db, 2, oversized={2})
+    batch.submit(NIGHT)
+    p1, _ = page_ids(db, d)
+    finish_batch(fake, "or-1", [ok_item(p1)])
+    batch.collect(NIGHT + timedelta(hours=2))
+    assert job(db, d)[1] is False
+
+
+def test_a_running_batch_is_left_alone_until_30_hours_then_goes_to_real_time(env):
+    batch, fake, configure, db = env
+    d = seed(db, 2)
+    batch.submit(NIGHT)
+    with psycopg.connect(db) as conn:
+        conn.execute("UPDATE parse_batches SET submitted_at = %s", (NIGHT,))
+    batch.collect(NIGHT + timedelta(hours=29))
+    assert page_states(db, d) == ["submitted", "submitted"]
+    batch.collect(NIGHT + timedelta(hours=31))
+    assert page_states(db, d) == ["pending", "pending"]
+    assert job(db, d) == ("queued", False, "immediate")
+    assert q(db, "SELECT status FROM parse_batches")[0][0] == "abandoned"
+
+
+def test_collect_survives_one_bad_batch(env, monkeypatch):
+    batch, fake, configure, db = env
+    a = seed(db, 1)
+    batch.submit(NIGHT)
+    b = seed(db, 1)
+    batch.submit(NIGHT + timedelta(days=1))
+    finish_batch(fake, "or-2", [ok_item(page_ids(db, b)[0])])
+    real_get = fake.get
+    monkeypatch.setattr(batch.batch_client, "get",
+                        lambda bid: (_ for _ in ()).throw(RuntimeError("boom")) if bid == "or-1" else real_get(bid))
+    batch.collect(NIGHT + timedelta(days=1, hours=2))
+    assert page_states(db, a) == ["submitted"] and page_states(db, b) == ["returned"]
+
+
+def test_a_row_a_crash_left_submitting_goes_to_real_time_after_30_hours(env, monkeypatch):
+    batch, fake, configure, db = env
+    d = seed(db, 2)
+    # The crash: the claim committed, the process died before the POST.
+    monkeypatch.setattr(batch, "_build", lambda take, transport: (_ for _ in ()).throw(SystemExit()))
+    with pytest.raises(SystemExit):
+        batch.submit(NIGHT)
+    with psycopg.connect(db) as conn:
+        conn.execute("UPDATE parse_batches SET created_at = %s", (NIGHT,))
+    batch.collect(NIGHT + timedelta(hours=29))
+    assert q(db, "SELECT status FROM parse_batches") == [("submitting",)]
+    batch.collect(NIGHT + timedelta(hours=31))
+    assert q(db, "SELECT status FROM parse_batches") == [("orphaned",)]
+    assert page_states(db, d) == ["pending", "pending"] and job(db, d)[2] == "immediate"

@@ -30,6 +30,7 @@ from zoneinfo import ZoneInfo
 from app.config import get_settings
 from app.db import get_pool
 from worker.parsing import batch_client, pagefiles, policy
+from worker.parsing.openrouter import FINISH
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +187,76 @@ def _build(take: list, transport: str) -> list:
         items.append(it)
         size += n
     return items
+
+
+def _apply(row_id, items: dict, billed: float, s) -> None:
+    """Store a finished batch's replies as 'returned' pages for the ladder."""
+    with get_pool().connection() as conn:
+        pages = conn.execute(
+            "SELECT id, document_id FROM parse_pages WHERE batch_id = %s AND status = 'submitted'",
+            (row_id,)).fetchall()
+        got, failed = [], 0
+        for page_id, _doc in pages:
+            message, problem = _body(items.get(str(page_id)))
+            if message is not None and not _served_ok(message.get("model"), s):
+                message, problem = None, f"served {message.get('model')!r}"
+            if message is None:
+                # 'returned' with no text: the ladder parses it in real time.
+                failed += 1
+                conn.execute("""UPDATE parse_pages SET status = 'returned', text = NULL, finish = NULL,
+                                       error = %s, updated_at = now() WHERE id = %s""",
+                             (f"batch: {problem}"[:2000], page_id))
+                continue
+            got.append((page_id, message))
+        for (page_id, message), cost in zip(got, _apportion(billed, [_tokens(m) for _, m in got])):
+            usage = message.get("usage") or {}
+            stop = message.get("stop_reason")
+            conn.execute(
+                """UPDATE parse_pages SET status = 'returned', text = %s, finish = %s, attempts = attempts + 1,
+                          input_tokens = %s, output_tokens = %s, reasoning_tokens = %s, cost = %s, error = NULL,
+                          updated_at = now()
+                   WHERE id = %s""",
+                (_text(message), FINISH.get(stop, stop or "unknown"), usage.get("input_tokens"),
+                 usage.get("output_tokens"), (usage.get("output_tokens_details") or {}).get("thinking_tokens"),
+                 cost, page_id))
+        conn.execute("UPDATE parse_batches SET status = 'collected', billed_cost = %s, completed_at = now() "
+                     "WHERE id = %s", (billed, row_id))
+        released = _release(conn, [p[1] for p in pages])
+    logger.info("batch %s: %d returned, %d failed, billed $%.4f; %d documents ready",
+                row_id, len(got), failed, billed, released)
+
+
+def collect(now: datetime) -> None:
+    s = get_settings()
+    stale_before = now - timedelta(hours=s.parse_batch_stale_hours)
+    with get_pool().connection() as conn:
+        open_rows = conn.execute("""SELECT id, openrouter_batch_id, coalesce(submitted_at, created_at)
+                                    FROM parse_batches WHERE status IN ('submitting', 'submitted')
+                                    ORDER BY created_at""").fetchall()
+    for row_id, ob_id, since in open_rows:
+        try:
+            stale = since < stale_before
+            if ob_id is None:
+                # 'submitting' with no OpenRouter id: a crash between the claim
+                # and the POST (submit handles every failure it sees itself).
+                if stale:
+                    with get_pool().connection() as conn:
+                        _unsend(conn, row_id, "submit never completed", "orphaned")
+                continue
+            try:
+                b = batch_client.get(ob_id)
+            except batch_client.BatchAPIError:
+                if not stale:
+                    raise
+                b = {}
+            if b.get("status") in batch_client.TERMINAL:
+                items = {str(it.get("custom_id")): it for it in batch_client.results(ob_id)}
+                _apply(row_id, items, float((b.get("usage") or {}).get("cost") or 0.0), s)
+            elif stale:
+                with get_pool().connection() as conn:
+                    _unsend(conn, row_id, f"not returned within {s.parse_batch_stale_hours}h", "abandoned")
+        except Exception:  # noqa: BLE001: one bad batch never blocks the others
+            logger.exception("batch %s (%s): collect failed; retrying at the next poll", row_id, ob_id)
 
 
 def submit(now: datetime) -> int:
