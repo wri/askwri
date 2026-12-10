@@ -799,6 +799,7 @@ class TestParseCache:
             raise AssertionError("parse cache hit must not re-parse the PDF")
         monkeypatch.setattr("worker.stages.parse._parse_pdf", boom)
         monkeypatch.setattr("worker.stages.parse._load_pdf_bytes", boom)
+        monkeypatch.setattr("worker.stages.parse._parse_sonnet", boom)
 
     def _stamps(self, db, doc_id):
         with psycopg.connect(db) as conn:
@@ -904,8 +905,9 @@ class TestParseCache:
 
     def test_pypdf_text_is_not_reused_under_sonnet(self, tmp_path, stages_test_db, monkeypatch):
         doc_id = self._seed(tmp_path, monkeypatch, stages_test_db, "layer text", "pypdf", "")
-        monkeypatch.setattr("worker.stages.parse._parse_pdf",
-                            lambda c: ("sonnet text", [{"page": 1, "end_pos": 11}]))
+        from worker.parsing.document import ParsedText
+        monkeypatch.setattr("worker.stages.parse._parse_sonnet",
+                            lambda doc, mode: ParsedText("sonnet text", [{"page": 1, "end_pos": 11}], {}))
         from worker.stages.parse import run
         run(doc_id)
         assert self._stamps(stages_test_db, doc_id) == (
@@ -924,12 +926,80 @@ class TestParseCache:
         """What reingest_all --reparse does: a NULL parsed_content_hash misses."""
         doc_id = self._seed(tmp_path, monkeypatch, stages_test_db,
                             "mistral text", "mistral", "mistral-ocr-latest", parsed_hash=None)
-        monkeypatch.setattr("worker.stages.parse._parse_pdf",
-                            lambda c: ("sonnet text", [{"page": 1, "end_pos": 11}]))
+        from worker.parsing.document import ParsedText
+        monkeypatch.setattr("worker.stages.parse._parse_sonnet",
+                            lambda doc, mode: ParsedText("sonnet text", [{"page": 1, "end_pos": 11}], {}))
         from worker.stages.parse import run
         run(doc_id)
         assert self._stamps(stages_test_db, doc_id)[1:] == (
             "sonnet", f"claude-sonnet-5-5+{POLICY_VERSION}", "sonnet text")
+
+    def test_deferred_parse_writes_nothing_and_leaves_status(self, tmp_path, stages_test_db, monkeypatch):
+        doc_id = self._seed(tmp_path, monkeypatch, stages_test_db, "old text", "mistral", "m", parsed_hash=None)
+        monkeypatch.setattr("worker.stages.parse._parse_sonnet", lambda doc, mode: "deferred")
+        from worker.stages.parse import run
+        assert run(doc_id) == "deferred"
+        with psycopg.connect(stages_test_db) as conn:
+            text, = conn.execute("SELECT full_text FROM document_texts WHERE document_id=%s", (doc_id,)).fetchone()
+            status, = conn.execute("SELECT status FROM documents WHERE id=%s", (doc_id,)).fetchone()
+        assert text == "old text" and status == "draft"
+
+    def test_parse_notes_written_fresh_and_kept_on_a_cache_hit(self, tmp_path, stages_test_db, monkeypatch):
+        doc_id = self._seed(tmp_path, monkeypatch, stages_test_db, "old", "mistral", "m", parsed_hash=None)
+        from worker.parsing.document import ParsedText
+        monkeypatch.setattr("worker.stages.parse._parse_sonnet",
+                            lambda doc, mode: ParsedText("new text", [{"page": 1, "end_pos": 8}], {"fallback": [1]}))
+        from worker.stages.parse import run
+        run(doc_id)
+        with psycopg.connect(stages_test_db) as conn:
+            conn.execute("UPDATE document_texts SET parsed_content_hash='abc123' WHERE document_id=%s", (doc_id,))
+            conn.execute("UPDATE documents SET content_hash='abc123' WHERE id=%s", (doc_id,))
+        self._forbid_parse(monkeypatch)
+        run(doc_id)
+        with psycopg.connect(stages_test_db) as conn:
+            notes, = conn.execute("SELECT parse_notes FROM document_texts WHERE document_id=%s", (doc_id,)).fetchone()
+        assert notes == {"fallback": [1]}
+
+    def test_sonnet_path_gets_the_running_jobs_parse_mode(self, tmp_path, stages_test_db, monkeypatch):
+        doc_id = self._seed(tmp_path, monkeypatch, stages_test_db, "old", "mistral", "m", parsed_hash=None)
+        with psycopg.connect(stages_test_db) as conn:
+            conn.execute("INSERT INTO ingestion_jobs (document_id, status, parse_mode) VALUES (%s,'running','nightly')",
+                         (doc_id,))
+        modes = []
+        monkeypatch.setattr("worker.stages.parse._parse_sonnet",
+                            lambda doc, mode: (modes.append(mode), "deferred")[1])
+        from worker.stages.parse import run
+        run(doc_id)
+        assert modes == ["nightly"]
+
+    def test_no_running_job_means_immediate(self, tmp_path, stages_test_db, monkeypatch):
+        doc_id = self._seed(tmp_path, monkeypatch, stages_test_db, "old", "mistral", "m", parsed_hash=None)
+        modes = []
+        monkeypatch.setattr("worker.stages.parse._parse_sonnet",
+                            lambda doc, mode: (modes.append(mode), "deferred")[1])
+        from worker.stages.parse import run
+        run(doc_id)
+        assert modes == ["immediate"]
+
+    def test_sonnet_end_to_end_with_a_fake_model(self, tmp_path, stages_test_db, monkeypatch):
+        """The fixture PDF through split -> page store -> ladder -> stitch, the
+        model faked at the transport. Page files are deleted afterwards."""
+        doc_id = self._seed(tmp_path, monkeypatch, stages_test_db, "old", "mistral", "m", parsed_hash=None)
+        monkeypatch.setenv("CACHE_DIR", str(tmp_path / "cache"))
+        from app.config import get_settings
+        get_settings.cache_clear()
+        from worker.parsing import openrouter
+        from worker.parsing.openrouter import Attempt
+        monkeypatch.setattr(openrouter, "request", lambda s, body, timeout=None: Attempt("page text", "stop", 0.01))
+        from worker.stages.parse import run
+        assert run(doc_id) is None
+        with psycopg.connect(stages_test_db) as conn:
+            text, backend = conn.execute("SELECT full_text, parse_backend FROM document_texts WHERE document_id=%s",
+                                         (doc_id,)).fetchone()
+            n_done, = conn.execute("SELECT count(*) FROM parse_pages WHERE document_id=%s AND status='done'",
+                                   (doc_id,)).fetchone()
+        assert text.startswith("page text") and n_done >= 1
+        assert not list((tmp_path / "cache" / "parse-pages").rglob("*.pdf"))
 
     def test_null_stamps_always_miss(self, tmp_path, stages_test_db, monkeypatch):
         """(b) Every pre-migration row has NULL stamps — that is what makes the

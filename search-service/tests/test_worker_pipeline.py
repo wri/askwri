@@ -543,18 +543,19 @@ class TestWorkerPipeline:
             _seed_tags(conn)
 
         ocr_calls = []
+        from worker.parsing.document import ParsedText
 
-        def fake_ocr(content):
-            ocr_calls.append(len(content))
-            return (
+        def fake_ocr(doc, mode):
+            ocr_calls.append(doc["id"])
+            return ParsedText(
                 "World Resources Institute working paper on urban transport.\n\n"
                 "This page describes emissions from freight movement in cities.",
                 [{"page": 1, "end_pos": 58}, {"page": 2, "end_pos": 122}],
-            )
+                {})
 
         monkeypatch.setenv("PARSE_BACKEND", "sonnet")
         monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-        monkeypatch.setattr("worker.stages.parse._parse_pdf", fake_ocr)
+        monkeypatch.setattr("worker.stages.parse._parse_sonnet", fake_ocr)
 
         _run_full_pipeline(monkeypatch, tmp_path)
         assert len(ocr_calls) == 1, f"first ingest should OCR once, got {len(ocr_calls)}"

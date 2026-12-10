@@ -72,6 +72,15 @@ def enqueue(conn, document_id, model_versions: dict | None = None) -> uuid.UUID:
     )
 
 
+def parse_mode_for(conn, document_id) -> str:
+    """The running job's parse_mode; 'immediate' when no job is running (a
+    stage invoked directly, as tests and scripts do)."""
+    row = conn.execute(
+        """SELECT parse_mode FROM ingestion_jobs WHERE document_id = %s AND status = 'running'
+           ORDER BY created_at DESC LIMIT 1""", (document_id,)).fetchone()
+    return row[0] if row else "immediate"
+
+
 def claim_job() -> Optional[Tuple]:
     with get_pool().connection() as conn:
         return conn.execute(_CLAIM_SQL).fetchone()
