@@ -5,6 +5,7 @@ import { join, basename } from 'path'
 import { requireIdentity, auditActor } from '../../../../lib/auth/identity'
 import { internalError } from '../../../../lib/api-error'
 import { s3ClientConfig } from '../../../../lib/s3'
+import { intakePutInput } from '../../../../lib/intake'
 import { initializeDatabase } from '../../../../db/data-source'
 import { writeAudit } from '../../../../db/queries/audit'
 
@@ -23,6 +24,10 @@ const MAX_FILES = 20
 // multipart / generic 500 (issue #310). The exclusion removed both the
 // truncation and the two in-memory copies that OOM-killed the 512MB qa task.
 // MAX_REQUEST_BYTES below is what bounds the body now.
+//
+// A local INTAKE_LOCAL_DIR drop cannot carry the parse mode; it is always
+// nightly (and nightly is real time while PARSE_BATCH_ENABLED is off, as it is
+// locally by default).
 //
 const MAX_FILE_BYTES = 100 * 1024 * 1024
 // Content-Length ceiling for one request. The client sends one file per
@@ -62,6 +67,7 @@ export async function POST(req: NextRequest) {
     const files = form
       .getAll('files')
       .filter((f): f is File => f instanceof File)
+    const immediate = form.get('parseMode') === 'immediate'
     if (files.length === 0) {
       return NextResponse.json(
         { ok: false, error: 'no files provided' },
@@ -137,11 +143,9 @@ export async function POST(req: NextRequest) {
         if (bucket) {
           const s3 = new S3Client(s3ClientConfig())
           await s3.send(
-            new PutObjectCommand({
-              Bucket: bucket,
-              Key: `${intakePrefix}${name}`,
-              Body: bytes,
-            }),
+            new PutObjectCommand(
+              intakePutInput(bucket, `${intakePrefix}${name}`, bytes, immediate),
+            ),
           )
         } else {
           await mkdir(localDir!, { recursive: true })
@@ -159,7 +163,11 @@ export async function POST(req: NextRequest) {
           action: 'import',
           entityType: 'intake_upload',
           entityId: null,
-          after: { files: uploaded, partial: true },
+          after: {
+            files: uploaded,
+            parseMode: immediate ? 'immediate' : 'nightly',
+            partial: true,
+          },
         })
       }
       return internalError(uploadErr)
@@ -170,7 +178,7 @@ export async function POST(req: NextRequest) {
       action: 'import',
       entityType: 'intake_upload',
       entityId: null,
-      after: { files: uploaded },
+      after: { files: uploaded, parseMode: immediate ? 'immediate' : 'nightly' },
     })
     return NextResponse.json({ ok: true, uploaded })
   } catch (err) {
