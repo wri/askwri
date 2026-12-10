@@ -38,6 +38,21 @@ Batch `batch-1796911673-Vuaeo2lT5lDZJM5qiMm7`, 2 items, `completed 1 / failed 1`
 | Per-item `usage` | `input_tokens`, `output_tokens`, `output_tokens_details.thinking_tokens`, `cache_*`, `service_tier: "batch"`, **`cost: null`** — per-page cost must be apportioned from the batch-level `usage.cost` |
 | `stop_reason` | `end_turn` (the batch body does not use `max_tokens`) |
 
+## Results pagination: the parameter is `cursor`
+
+Measured with free GETs against the finished batch:
+
+| Request | Result |
+|---|---|
+| `GET …/results` | 200, all items, `has_more: false`, `next_cursor: null` |
+| `GET …/results?limit=1` | 200, one item, `has_more: true`, `next_cursor: "<opaque>"` |
+| `GET …/results?limit=1&after=<cursor>` | **400** `Invalid batch results query.` |
+| `GET …/results?limit=1&cursor=<cursor>` | **200**, the next item |
+| `next_cursor`, `page_token`, `starting_after` as the parameter | **400** each |
+
+So the collector must send `cursor=`. The implementation plan had written `after=`;
+that name is rejected by the API.
+
 ## `length` overflow: reasoning tokens (173A p263, 3,871-char text layer)
 
 | Run | finish | completion | reasoning | text chars | repetition | cost |
