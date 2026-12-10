@@ -1,6 +1,6 @@
 # Large-document parsing and nightly batch parse — design
 
-Date: 2026-12-10. Status: draft, revised after premise review.
+Date: 2026-12-10. Status: approved (revised after premise review).
 Branch: `worktree-large-doc-ingestion`.
 
 ## 1. Problem
@@ -288,7 +288,11 @@ Hermetic pytest, no network:
 Jest for the intake metadata, `reenqueueIngestion`, worker health and the UI. A migration
 test for the new tables and columns.
 
-## 11. Open decisions
+## 11. Decisions
+
+**Decided 2026-12-10:** the recommendation below. Validate on the local stack, enable
+nightly on production with the kill switch ready, and re-parse the 7 leftovers on
+production. No QA worker run, so no QA key is needed.
 
 1. **Where nightly is first enabled, and where the leftovers are re-parsed.** The QA worker
    is off by default (`qa.tfvars`: QA is a mirror; running both workers made the databases
