@@ -21,6 +21,12 @@ def test_html_markup_numbers_do_not_count():
     assert quality.score(out, "4.5 3.9 2.1 2019 2020") == 1.0
 
 
+def test_numbers_inside_html_attributes_do_not_count():
+    layer = "4.5 3.9 2.1 2019 2020"
+    out = '<table><tr><td colspan="2020">4.5 3.9 2.1 2019</td></tr></table>'
+    assert quality.score(out, layer) == 0.8
+
+
 def test_too_few_reference_numbers_is_not_scored():
     assert quality.score("anything", "only 1 2 3 4 numbers") is None
 
