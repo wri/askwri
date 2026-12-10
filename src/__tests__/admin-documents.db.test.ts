@@ -312,6 +312,47 @@ d('documentsAdmin (DB integration)', () => {
     expect(third).toEqual({ error: 'an open ingestion job already exists' })
   })
 
+  it('Re-ingest now switches an open nightly job to immediate and clears the wait', async () => {
+    await reenqueueIngestion(docId, identity) // ensure an open job (error if one exists: fine)
+    await AppDataSource.query(
+      `UPDATE ingestion_jobs SET awaiting_batch = true
+       WHERE document_id = $1 AND status IN ('queued', 'running')`,
+      [docId],
+    )
+    const result = await reenqueueIngestion(docId, identity, {
+      immediate: true,
+    })
+    expect(result).toMatchObject({ switched: true })
+    const [job] = await AppDataSource.query(
+      `SELECT parse_mode AS "parseMode", awaiting_batch AS "awaitingBatch" FROM ingestion_jobs
+       WHERE document_id = $1 AND status IN ('queued', 'running')`,
+      [docId],
+    )
+    expect(job).toEqual({ parseMode: 'immediate', awaitingBatch: false })
+  })
+
+  it('a new job records the parse mode it was asked for', async () => {
+    const close = () =>
+      AppDataSource.query(
+        `UPDATE ingestion_jobs SET status = 'done' WHERE document_id = $1 AND status IN ('queued', 'running')`,
+        [docId],
+      )
+    const mode = async () =>
+      (
+        await AppDataSource.query(
+          `SELECT parse_mode AS "parseMode" FROM ingestion_jobs
+           WHERE document_id = $1 AND status = 'queued'`,
+          [docId],
+        )
+      )[0].parseMode
+    await close()
+    await reenqueueIngestion(docId, identity)
+    expect(await mode()).toBe('nightly')
+    await close()
+    await reenqueueIngestion(docId, identity, { immediate: true })
+    expect(await mode()).toBe('immediate')
+  })
+
   // --- E1: promote restriction (needs_review → searchable only) ---
 
   it('rejects promoting a draft document to searchable (bypasses review)', async () => {
