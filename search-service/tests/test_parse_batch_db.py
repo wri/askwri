@@ -79,8 +79,8 @@ def env(db, monkeypatch):
     monkeypatch.setattr(batch, "_last_poll", float("-inf"), raising=False)   # collect (D7) polls on a clock
 
     def configure(**kw):
-        settings["value"] = Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("k"),
-                                     **{"parse_batch_enabled": True, **kw})
+        settings["value"] = Settings(openrouter_api_key=SecretStr("k"),
+                                     **{"parse_backend": "sonnet", "parse_batch_enabled": True, **kw})
     yield batch, fake, configure, db
     if _db._pool is not None:
         _db._pool.close()
@@ -364,6 +364,24 @@ def test_kill_switch_releases_waiting_jobs_but_not_pages_in_a_batch(env):
     batch._last_poll = float("-inf")                        # the env fixture restores it
     batch.tick(NIGHT + timedelta(days=1, hours=1))          # collection continues while switched off
     assert page_states(db, in_batch) == ["returned"] and job(db, in_batch)[1] is False
+
+
+def test_a_pypdf_rollback_releases_a_parked_job_and_still_collects(env):
+    """PARSE_BACKEND=pypdf: nothing is submitted, but a job already parked for
+    the nightly batch is released and a finished batch is still collected."""
+    batch, fake, configure, db = env
+    in_batch = seed(db, 1)
+    batch.submit(NIGHT)
+    parked = seed(db, 1)
+    configure(parse_backend="pypdf")
+    batch._last_poll = float("inf")                         # not due for a poll: this tick is the kill switch
+    batch.tick(NIGHT + timedelta(hours=1))
+    assert len(fake.created) == 1                           # nothing new submitted
+    assert job(db, parked)[1] is False                      # parses in real time on the next claim
+    finish_batch(fake, "or-1", [ok_item(page_ids(db, in_batch)[0])])
+    batch._last_poll = float("-inf")
+    batch.tick(NIGHT + timedelta(hours=2))
+    assert page_states(db, in_batch) == ["returned"]
 
 
 def test_tick_submits_then_collects(env):

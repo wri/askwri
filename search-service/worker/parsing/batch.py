@@ -1,9 +1,11 @@
 """Nightly OpenRouter batch for parse pages (spec 5).
 
 tick(), once per worker loop (worker/main.py):
-  submit     once per Eastern date (due_date), when PARSE_BATCH_ENABLED
-  release    when disabled (kill switch): waiting jobs with nothing in a batch
-             go back to the claim and parse in real time
+  submit     once per Eastern date (due_date), when PARSE_BATCH_ENABLED and the
+             backend is sonnet
+  release    whenever the batch cannot take work (the kill switch, or a
+             non-sonnet backend): waiting jobs with nothing in a batch go back
+             to the claim and parse in real time
   collect    every parse_batch_poll_minutes: finished batches -> pages
              'returned'; batches older than parse_batch_stale_hours (including
              a row a crash left 'submitting') -> their pages to real time
@@ -350,10 +352,11 @@ _last_poll = float("-inf")   # per process: a restarted worker collects at once
 def tick(now: datetime | None = None) -> None:
     global _last_poll
     s = get_settings()
-    if s.parse_backend != "sonnet":
-        return
     now = now or datetime.now(timezone.utc)
-    if s.parse_batch_enabled:
+    # Only the submit needs the sonnet backend. Under PARSE_BACKEND=pypdf a job
+    # parked for a batch must still be released (the kill switch) and the
+    # batches already sent must still be collected.
+    if s.parse_batch_enabled and s.parse_backend == "sonnet":
         submit(now)
     else:
         release_all()

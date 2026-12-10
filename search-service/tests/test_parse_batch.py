@@ -69,11 +69,19 @@ def test_apportion_by_tokens():
     assert batch._apportion(0.02, []) == []
 
 
-def test_tick_does_nothing_under_pypdf(monkeypatch):
+def test_tick_under_pypdf_submits_nothing_but_still_releases_and_collects(monkeypatch):
+    """PARSE_BACKEND=pypdf (a documented rollback) must not hide a job parked
+    for the nightly batch: the kill switch still releases it and finished
+    batches are still collected."""
     monkeypatch.setattr(batch, "get_settings", lambda: Settings(parse_backend="pypdf"))
     monkeypatch.setattr(batch, "submit", lambda now: pytest.fail("must not submit"))
-    monkeypatch.setattr(batch, "collect", lambda now: pytest.fail("must not collect"))
+    monkeypatch.setattr(batch, "_last_poll", float("-inf"))
+    released, polls = [], []
+    monkeypatch.setattr(batch, "release_all", lambda: released.append(True) or 0)
+    monkeypatch.setattr(batch, "collect", lambda now: polls.append(now))
     batch.tick()
+    assert released == [True], "a parked job must not wait forever under pypdf"
+    assert len(polls) == 1, "collection does not depend on the parser backend"
 
 
 def test_tick_polls_at_most_every_poll_interval(monkeypatch):
