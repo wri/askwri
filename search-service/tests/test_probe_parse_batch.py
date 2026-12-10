@@ -1,6 +1,12 @@
 from scripts import probe_parse_batch as probe
 
 
+def test_page_numbers_are_one_based():
+    import pytest
+    with pytest.raises(SystemExit):
+        probe._page("does-not-exist.pdf", 0)
+
+
 def test_repetition_score_finds_a_looping_tail():
     looping = "intro line\n" + "| 1 | 2 | 3 |\n" * 400
     assert probe.repetition(looping) > 0.8

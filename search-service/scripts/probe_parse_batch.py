@@ -56,6 +56,8 @@ def _headers() -> dict:
 
 
 def _page(path: str, number: int) -> pages.SourcePage:
+    if number < 1:
+        raise SystemExit(f"--page is 1-based, got {number}")
     with open(path, "rb") as f:
         return pages.split_pages(f.read())[number - 1]
 
@@ -88,7 +90,7 @@ def cmd_batch_status(a) -> dict:
 def cmd_batch_results(a) -> dict:
     r = requests.get(f"{BATCHES}/{a.id}/results", headers=_headers(), timeout=120)
     raw = r.json()
-    data = raw.get("data", raw if isinstance(raw, list) else [])
+    data = raw if isinstance(raw, list) else raw.get("data", [])
     out = []
     for it in data:
         resp = it.get("response") or {}
