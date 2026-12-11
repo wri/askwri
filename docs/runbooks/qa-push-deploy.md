@@ -264,6 +264,24 @@ FROM document_texts GROUP BY 1, 2;
 
 ## Step 4: Push qa
 
+### Migrate before the merge, not after
+
+Check what is pending against QA RDS first:
+`./scripts/with-remote-env.sh qa npm run typeorm -- migration:show -d src/db/migration-data-source.ts`.
+
+Work normally lands as a **PR merge into `qa`**, and the deploy starts the moment the merge
+lands — `Deploy to QA` runs no migrations. So run Step 2's `migration:run` against QA RDS
+**before** merging. Pending migrations are additive by convention here (new tables,
+`ADD COLUMN … DEFAULT`), so the still-deployed old code keeps working against the new
+schema — the harmless window the deploy-window note below describes.
+
+Merge first and that window inverts: until you run
+`./scripts/with-remote-env.sh qa npm run migration:run`, the **new** code runs against the
+**old** schema. That direction is not safe — any page that selects a column the migration
+adds fails. This is how PR #585 went out on 2026-12-11: the new code deployed with
+`parse_pages` / `parse_batches` unmigrated, and the admin document page would have 500'd
+until the migration ran by hand two minutes later.
+
 ```bash
 git push origin qa
 ```
