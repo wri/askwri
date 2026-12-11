@@ -49,6 +49,10 @@ def reingest_all(ids: list[str] | None = None, reparse: bool = False, immediate:
             # The finished pages of the current content are what the parse stage
             # reuses; a deliberate re-parse must start from nothing.
             conn.execute("DELETE FROM parse_pages WHERE document_id = ANY(%s)", (doc_ids,))
+            # The pages an open job was parked for no longer exist: left
+            # awaiting_batch it is never claimed and nothing collects it.
+            conn.execute("UPDATE ingestion_jobs SET awaiting_batch = false, updated_at = now() "
+                         "WHERE document_id = ANY(%s) AND status = 'queued'", (doc_ids,))
         for doc_id in doc_ids:
             enqueue(conn, doc_id, parse_mode="immediate" if immediate else "nightly")
     return len(doc_ids)

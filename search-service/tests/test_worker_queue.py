@@ -484,6 +484,23 @@ class TestWorkerQueue:
         assert queue.defer(j) is False
         assert self._job(worker_test_db, j)[0] == "done"
 
+    def test_a_reparse_releases_the_job_parked_for_the_batch(self, worker_test_db):
+        """--reparse deletes the pages the job was waiting for: an open job left
+        awaiting_batch can never be claimed again, so the reparse clears it."""
+        from scripts import reingest_all as ra
+        from worker import queue
+        with psycopg.connect(worker_test_db) as conn:
+            d = _insert_document(conn)
+            j = queue.enqueue(conn, d)
+            conn.execute("UPDATE ingestion_jobs SET awaiting_batch = true WHERE id = %s", (j,))
+            conn.execute("""INSERT INTO parse_pages (document_id, content_hash, page_number, s3_key)
+                            VALUES (%s, 'h', 1, 'k')""", (d,))
+            conn.commit()
+        assert queue.claim_job() is None                       # parked behind the batch
+        assert ra.reingest_all([str(d)], reparse=True) == 1
+        assert self._job(worker_test_db, j) == ("queued", None, 0, False)
+        assert queue.claim_job()[0] == j
+
     def test_deferred_outcome_parks_the_job(self, worker_test_db, monkeypatch):
         from worker import queue
         from worker.main import process_one_job
