@@ -72,5 +72,8 @@ def save(conn, row_id, outcome) -> None:
          outcome.quality, Jsonb(outcome.flags), row_id))
 
 
-def delete_for_documents(conn, document_ids: list) -> int:
-    return conn.execute("DELETE FROM parse_pages WHERE document_id = ANY(%s)", (document_ids,)).rowcount
+def delete_for_documents(conn, document_ids: list, statuses: tuple) -> int:
+    """Drop these documents' parse rows in the given statuses (a forced reparse
+    passes FINISHED: it keeps pending work and paid batch replies)."""
+    return conn.execute("DELETE FROM parse_pages WHERE document_id = ANY(%s) AND status = ANY(%s)",
+                        (document_ids, list(statuses))).rowcount

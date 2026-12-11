@@ -36,6 +36,11 @@ class FakeStore:
         r = self.rows[row_id]
         r.status, r.method, r.text, r.finish, r.flags = o.status, o.method, o.text, o.finish, o.flags
 
+    def delete_for_documents(self, conn, document_ids, statuses):
+        for k in [k for k, r in self.rows.items() if r.status in statuses]:
+            del self.rows[k]
+        return 1
+
     def set(self, page_number, **kw):
         r = next(r for r in self.rows.values() if r.page_number == page_number)
         for k, v in kw.items():
@@ -47,7 +52,7 @@ def env(monkeypatch):
     fs, files, seen = FakeStore(), {}, []
     monkeypatch.setattr(document, "get_settings", lambda: _settings(parse_batch_enabled=True))
     monkeypatch.setattr(document, "_conn", lambda: contextlib.nullcontext(None))
-    for name in ("load", "insert_split", "save"):
+    for name in ("load", "insert_split", "save", "delete_for_documents"):
         monkeypatch.setattr(store, name, getattr(fs, name))
     monkeypatch.setattr(pagefiles, "put", lambda k, d: files.__setitem__(k, d))
     monkeypatch.setattr(pagefiles, "get", lambda k: files[k])
@@ -154,7 +159,6 @@ def test_force_reparse_preserves_an_unfinished_parse_but_restarts_finished_text(
     monkeypatch.setattr(parse, "_load_pdf_bytes", lambda d: b"pdf")
     monkeypatch.setattr(parse, "_office_vocabulary", lambda c: set())
     monkeypatch.setattr(parse, "_extract_metadata_llm", lambda *a: {})
-    monkeypatch.setattr(store, "delete_for_documents", lambda c, ds: fs.rows.clear())
     monkeypatch.setattr(pagefiles, "delete", lambda keys: None)
 
     result = parse.run(DOC["id"])
@@ -166,6 +170,32 @@ def test_force_reparse_preserves_an_unfinished_parse_but_restarts_finished_text(
         assert result == (None if state == "returned" else document.DEFERRED)
         if state == "returned":
             assert all(first.text == "batch text" for _, first in seen)
+
+
+def test_force_reparse_replaces_the_finished_pages_of_a_mixed_document(env, monkeypatch):
+    """A forced reparse keeps pending work but must not re-stitch old-policy text
+    for the pages that already finished (here: page 1 done, page 3 pending)."""
+    fs, files, seen = env
+    run("nightly")
+    fs.set(1, status="done", text="old text", method="pdf")
+    monkeypatch.setattr(document, "get_settings", lambda: _settings(force_reparse=True))
+
+    got = run("immediate")
+    assert [n for n, _ in seen] == [1, 3]
+    assert got.full_text == "text 1\n\ntext 3", "the done page must be parsed afresh, not re-stitched"
+
+
+def test_force_reparse_keeps_the_paid_pages_of_a_mixed_document(env, monkeypatch):
+    """submitted/returned pages are paid for: they survive and are not re-sent."""
+    fs, files, seen = env
+    run("nightly")
+    fs.set(1, status="done", text="old text", method="pdf")
+    fs.set(3, status="returned", text="batch text", finish="stop", attempts=1, cost=0.004)
+    monkeypatch.setattr(document, "get_settings", lambda: _settings(force_reparse=True))
+
+    assert run("immediate").full_text == "text 1\n\ntext 3"
+    firsts = dict(seen)
+    assert sorted(firsts) == [1, 3] and firsts[1] is None and firsts[3].text == "batch text"
 
 
 def test_notes_list_image_fallback_and_low_quality_pages(env, monkeypatch):

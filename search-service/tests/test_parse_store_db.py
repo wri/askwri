@@ -101,11 +101,17 @@ def test_save_replaces_attempts_and_cost(db):
     assert attempts == 2 and float(cost) == pytest.approx(0.015)
 
 
-def test_other_hashes_are_not_loaded_and_delete_clears_a_document(db):
+def test_other_hashes_are_not_loaded_and_delete_reaches_only_the_named_statuses(db):
     with psycopg.connect(db) as conn:
         d = _doc(conn)
-        _split(conn, d, 2)
+        _split(conn, d, 3)
         store.insert_split(conn, d, "other", [store.NewPage(1, "x", 0, False)])
-        assert len(store.load(conn, d, "h")) == 2
-        assert store.delete_for_documents(conn, [d]) == 3
+        assert len(store.load(conn, d, "h")) == 3
+        rows = store.load(conn, d, "h")
+        conn.execute("UPDATE parse_pages SET status='done' WHERE id=%s", (rows[0].id,))
+        conn.execute("UPDATE parse_pages SET status='returned' WHERE id=%s", (rows[1].id,))
+        # A forced reparse drops the finished pages and keeps the paid ones.
+        assert store.delete_for_documents(conn, [d], ("done", "fallback")) == 1
+        assert [r.status for r in store.load(conn, d, "h")] == ["returned", "pending"]
+        assert store.delete_for_documents(conn, [d], ("done", "fallback", "returned", "pending")) == 3
         assert store.load(conn, d, "h") == []

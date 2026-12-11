@@ -147,8 +147,11 @@ def parse_with_pages(doc: dict, mode: str, load_bytes):
         rows = store.load(conn, doc["id"], content_hash)
         # A forced new parse discards completed text, but a deferred/retried
         # parse must resume its pages (especially replies already paid for).
-        if settings.force_reparse and rows and all(r.status in FINISHED for r in rows):
-            store.delete_for_documents(conn, [doc["id"]])
+        # The rows go and are split again below: left in place, a mixed document
+        # would re-stitch its old-policy pages, and dropping only some rows would
+        # lose the deleted pages' text entirely.
+        if settings.force_reparse and any(r.status in FINISHED for r in rows):
+            store.delete_for_documents(conn, [doc["id"]], FINISHED)
             rows = []
     if not rows:
         if content is None:
