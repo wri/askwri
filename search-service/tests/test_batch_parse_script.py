@@ -337,3 +337,24 @@ def test_load_ignores_old_failures_of_documents_it_did_not_load(tmp_path, stub_p
     bp.cmd_load(tmp_path, apply=True, batch_size=1)
     assert enqueued == []
     assert not any("status = 'error'" in s for s, _ in conn.queries)
+
+
+def test_wait_for_open_jobs_ignores_jobs_waiting_for_the_nightly_batch(monkeypatch):
+    import contextlib
+    from scripts import batch_parse
+    sql_seen = []
+
+    class Conn:
+        def execute(self, sql, params=None):
+            sql_seen.append(sql)
+
+            class R:
+                def fetchone(self):
+                    return (0,)
+            return R()
+
+    import app.db
+    monkeypatch.setattr(app.db, "get_pool",
+                        lambda: type("P", (), {"connection": lambda self: contextlib.nullcontext(Conn())})())
+    batch_parse._wait_for_open_jobs(["d1"], "group 1")
+    assert "NOT awaiting_batch" in sql_seen[0]

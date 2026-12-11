@@ -170,6 +170,17 @@ class TestWorkerQueue:
             count = conn.execute("SELECT count(*) FROM ingestion_jobs").fetchone()[0]
         assert count == 2
 
+    def test_enqueue_sets_parse_mode_and_immediate_switches_an_open_job(self, worker_test_db):
+        from worker import queue
+        with psycopg.connect(worker_test_db) as conn:
+            d = _insert_document(conn)
+            j = queue.enqueue(conn, d)
+            assert conn.execute("SELECT parse_mode FROM ingestion_jobs WHERE id=%s", (j,)).fetchone()[0] == "nightly"
+            conn.execute("UPDATE ingestion_jobs SET awaiting_batch=true WHERE id=%s", (j,))
+            assert queue.enqueue(conn, d, parse_mode="immediate") == j
+            row = conn.execute("SELECT parse_mode, awaiting_batch FROM ingestion_jobs WHERE id=%s", (j,)).fetchone()
+        assert row == ("immediate", False)
+
     def test_claim_sets_running_and_skips_locked(self, worker_test_db):
         """Claim sets status=running on oldest job; second claim gets second job."""
         from worker import queue
@@ -421,6 +432,106 @@ class TestWorkerQueue:
 
         # And the done job is not claimable again
         assert queue.claim_job() is None
+
+    def _running_job(self, worker_test_db, parse_mode="nightly"):
+        from worker import queue
+        with psycopg.connect(worker_test_db) as conn:
+            d = _insert_document(conn)
+            j = queue.enqueue(conn, d, parse_mode=parse_mode)
+            conn.execute("UPDATE ingestion_jobs SET attempts = 1 WHERE id = %s", (j,))
+            conn.commit()
+        assert queue.claim_job()[0] == j
+        return d, j
+
+    def _job(self, worker_test_db, j):
+        with psycopg.connect(worker_test_db) as conn:
+            return conn.execute("SELECT status, stage, attempts, awaiting_batch FROM ingestion_jobs WHERE id=%s",
+                                (j,)).fetchone()
+
+    def test_defer_requeues_awaiting_and_keeps_stage_and_attempts(self, worker_test_db):
+        from worker import queue
+        d, j = self._running_job(worker_test_db)
+        assert queue.defer(j) is True
+        assert self._job(worker_test_db, j) == ("queued", None, 1, True)
+
+    def test_claim_skips_awaiting_jobs(self, worker_test_db):
+        from worker import queue
+        d, j = self._running_job(worker_test_db)
+        queue.defer(j)
+        assert queue.claim_job() is None
+
+    def test_defer_of_an_immediate_job_requeues_it_for_real_time(self, worker_test_db):
+        """'Parse now' landed while a nightly parse was deferring: no waiting."""
+        from worker import queue
+        d, j = self._running_job(worker_test_db, parse_mode="immediate")
+        assert queue.defer(j) is False
+        assert self._job(worker_test_db, j) == ("queued", None, 1, False)
+        assert queue.claim_job()[0] == j
+
+    def test_defer_of_an_immediate_job_with_a_page_in_a_batch_waits(self, worker_test_db):
+        from worker import queue
+        d, j = self._running_job(worker_test_db, parse_mode="immediate")
+        with psycopg.connect(worker_test_db) as conn:
+            conn.execute("""INSERT INTO parse_pages (document_id, content_hash, page_number, s3_key, status)
+                            VALUES (%s, 'h', 1, 'k', 'submitted')""", (d,))
+        assert queue.defer(j) is True
+        assert queue.claim_job() is None
+
+    def test_defer_does_nothing_to_a_job_that_is_not_running(self, worker_test_db):
+        from worker import queue
+        d, j = self._running_job(worker_test_db)
+        queue.mark_done(j, "publish")
+        assert queue.defer(j) is False
+        assert self._job(worker_test_db, j)[0] == "done"
+
+    def test_a_reparse_releases_the_job_parked_for_the_batch(self, worker_test_db):
+        """--reparse deletes the pages the job was waiting for: an open job left
+        awaiting_batch can never be claimed again, so the reparse clears it."""
+        from scripts import reingest_all as ra
+        from worker import queue
+        with psycopg.connect(worker_test_db) as conn:
+            d = _insert_document(conn)
+            j = queue.enqueue(conn, d)
+            conn.execute("UPDATE ingestion_jobs SET awaiting_batch = true WHERE id = %s", (j,))
+            conn.execute("""INSERT INTO parse_pages (document_id, content_hash, page_number, s3_key)
+                            VALUES (%s, 'h', 1, 'k')""", (d,))
+            conn.commit()
+        assert queue.claim_job() is None                       # parked behind the batch
+        assert ra.reingest_all([str(d)], reparse=True) == 1
+        assert self._job(worker_test_db, j) == ("queued", None, 0, False)
+        assert queue.claim_job()[0] == j
+
+    def test_a_reupload_of_changed_content_releases_the_parked_job(self, worker_test_db):
+        """intake_s3's ON CONFLICT updates documents.content_hash and returns the
+        open job unchanged. Nothing else clears awaiting_batch for the new hash
+        (the batch only selects pages matching it), so enqueue must."""
+        from worker import queue
+        with psycopg.connect(worker_test_db) as conn:
+            d = _insert_document(conn)
+            conn.execute("UPDATE documents SET content_hash = 'old' WHERE id = %s", (d,))
+            j = queue.enqueue(conn, d)
+            conn.execute("UPDATE ingestion_jobs SET awaiting_batch = true WHERE id = %s", (j,))
+            conn.execute("""INSERT INTO parse_pages (document_id, content_hash, page_number, s3_key)
+                            VALUES (%s, 'old', 1, 'k')""", (d,))
+            conn.commit()
+        assert queue.claim_job() is None                       # parked behind the batch
+        with psycopg.connect(worker_test_db) as conn:
+            conn.execute("UPDATE documents SET content_hash = 'new' WHERE id = %s", (d,))
+            assert queue.enqueue(conn, d) == j
+            conn.commit()
+        assert self._job(worker_test_db, j) == ("queued", None, 0, False)
+        assert queue.claim_job()[0] == j
+
+    def test_deferred_outcome_parks_the_job(self, worker_test_db, monkeypatch):
+        from worker import queue
+        from worker.main import process_one_job
+        with psycopg.connect(worker_test_db) as conn:
+            d = _insert_document(conn)
+            j = queue.enqueue(conn, d)
+            conn.commit()
+        monkeypatch.setattr("worker.main.run_stage", lambda stage, doc_id: "deferred")
+        assert process_one_job() is True
+        assert self._job(worker_test_db, j) == ("queued", None, 0, True)
 
     def test_withdrawn_document_job_skipped_without_running_stages(self, worker_test_db):
         """process_one_job on a withdrawn document marks the job done without

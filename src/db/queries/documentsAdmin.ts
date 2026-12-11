@@ -168,7 +168,12 @@ export interface AdminDocumentDetail {
     stage: string | null
     error: string | null
     attempts: number
+    parseMode: string
+    awaitingBatch: boolean
   } | null
+  /** Rows of parse_pages for the document's current source file only, so the
+   *  counts are of non-blank pages: blank pages have no row. */
+  parse: { pendingPages: number; submittedPages: number }
   latestJudgment: LatestJudgment | null
 }
 
@@ -199,8 +204,17 @@ export async function getAdminDocumentDetail(
     [id],
   )
   const jobs = await AppDataSource.query(
-    `SELECT status, stage, error, attempts FROM ingestion_jobs
-     WHERE document_id = $1 ORDER BY created_at DESC LIMIT 1`,
+    `SELECT status, stage, error, attempts, parse_mode AS "parseMode",
+            awaiting_batch AS "awaitingBatch"
+     FROM ingestion_jobs WHERE document_id = $1 ORDER BY created_at DESC LIMIT 1`,
+    [id],
+  )
+  const [pageCounts] = await AppDataSource.query(
+    `SELECT count(*) FILTER (WHERE p.status = 'pending')::int AS "pendingPages",
+            count(*) FILTER (WHERE p.status = 'submitted')::int AS "submittedPages"
+     FROM parse_pages p JOIN documents d ON d.id = p.document_id
+     WHERE p.document_id = $1
+       AND (d.content_hash IS NULL OR p.content_hash = d.content_hash)`,
     [id],
   )
   const judgments: LatestJudgment[] = await AppDataSource.query(
@@ -216,6 +230,10 @@ export async function getAdminDocumentDetail(
     tags,
     collections,
     latestJob: jobs[0] ?? null,
+    parse: {
+      pendingPages: pageCounts?.pendingPages ?? 0,
+      submittedPages: pageCounts?.submittedPages ?? 0,
+    },
     latestJudgment: judgments[0] ?? null,
   }
 }
@@ -464,33 +482,67 @@ export async function verifyDocument(
   return { ok: true }
 }
 
-/** Re-enqueue ingestion for a document unless an open job already exists. */
+/**
+ * Re-enqueue ingestion for a document.
+ *
+ * Default: a nightly job (parsed in the midnight-Eastern batch); refused while
+ * an open job exists. `immediate`: a job that parses at once at full price; on
+ * an open job it switches that job to immediate and clears awaiting_batch
+ * instead of refusing (spec 7). The worker never re-sends a page that is
+ * already in a batch; such a job still waits for that batch's reply.
+ *
+ * The switch affects the parse stage only. A job already past `parse` is not
+ * interrupted and publishes the text it has, so `switched: true` means the mode
+ * was recorded, not that the document will be parsed again.
+ */
 export async function reenqueueIngestion(
   id: string,
   identity: AdminIdentity,
-): Promise<{ jobId: string } | { error: string } | null> {
+  opts: { immediate?: boolean } = {},
+): Promise<{ jobId: string; switched?: boolean } | { error: string } | null> {
   const doc = await AppDataSource.getRepository(Document).findOne({
     where: { id },
   })
   if (!doc) return null
+  const parseMode = opts.immediate ? 'immediate' : 'nightly'
   // The partial unique index ingestion_jobs_one_open_per_doc is the arbiter:
   // ON CONFLICT (document_id) WHERE <index predicate> infers it, making the
   // open-job check and the insert one atomic statement (no enqueue race).
   const [job] = await AppDataSource.query(
-    `INSERT INTO ingestion_jobs (document_id, status) VALUES ($1, 'queued')
+    `INSERT INTO ingestion_jobs (document_id, status, parse_mode) VALUES ($1, 'queued', $2)
      ON CONFLICT (document_id) WHERE status IN ('queued', 'running') DO NOTHING
      RETURNING id`,
+    [id, parseMode],
+  )
+  if (job) {
+    await writeAudit({
+      ...auditActor(identity),
+      action: 'create',
+      entityType: 'ingestion_job',
+      entityId: job.id,
+      after: { documentId: id, status: 'queued', parseMode },
+    })
+    return { jobId: job.id }
+  }
+  if (!opts.immediate) return { error: 'an open ingestion job already exists' }
+  // A CTE so the driver returns plain rows for this UPDATE … RETURNING.
+  const [open] = await AppDataSource.query(
+    `WITH u AS (
+       UPDATE ingestion_jobs SET parse_mode = 'immediate', awaiting_batch = false, updated_at = now()
+       WHERE document_id = $1 AND status IN ('queued', 'running')
+       RETURNING id
+     ) SELECT id FROM u`,
     [id],
   )
-  if (!job) return { error: 'an open ingestion job already exists' }
+  if (!open) return { error: 'the open job just finished; try again' }
   await writeAudit({
     ...auditActor(identity),
-    action: 'create',
+    action: 'update',
     entityType: 'ingestion_job',
-    entityId: job.id,
-    after: { documentId: id, status: 'queued' },
+    entityId: open.id,
+    after: { documentId: id, parseMode: 'immediate', awaitingBatch: false },
   })
-  return { jobId: job.id }
+  return { jobId: open.id, switched: true }
 }
 
 /**

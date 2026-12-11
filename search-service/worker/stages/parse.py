@@ -16,7 +16,8 @@ downstream (metadata extraction, summarize/classify/embed) still runs, so a
 prompt-tuning campaign re-runs the cheap stages only. Re-parsing is deliberate:
 the cache misses on changed bytes, a NULL stamp (CSV-era rows, or
 reingest_all --reparse), pypdf text under a model backend, empty text, and
-FORCE_REPARSE=true bypasses it entirely.
+FORCE_REPARSE=true bypasses it entirely — and drops the document's finished
+parse_pages, so the pages go back to the model rather than being re-stitched.
 
 Metadata extraction: uses the LLM (one structured-output chat_json call) to
 extract title, title_en, authors, DOI, year_published, article_type,
@@ -54,6 +55,7 @@ from psycopg.types.json import Jsonb
 
 from app.config import get_settings
 from app.db import get_pool
+from worker.parsing import document
 from worker.stages import audit_system_event, fetch_document, stage
 
 logger = logging.getLogger(__name__)
@@ -312,10 +314,14 @@ def _parse_pdf_pypdf(content: bytes) -> tuple[str, list]:
 
 
 def _parse_pdf(content: bytes) -> tuple[str, list]:
-    if get_settings().parse_backend == "sonnet":
-        from worker.parsing import document
-        return document.parse_document(content)
+    """The text-layer parser (PARSE_BACKEND=pypdf). The sonnet backend goes
+    through _parse_sonnet, page by page."""
     return _parse_pdf_pypdf(content)
+
+
+def _parse_sonnet(doc, mode: str):
+    """ParsedText, document.DEFERRED, or None when there is no file."""
+    return document.parse_with_pages(doc, mode, lambda: _load_pdf_bytes(doc))
 
 
 def _parse_model(settings) -> str:
@@ -358,11 +364,23 @@ def _cached_parse(conn, doc) -> tuple[str, list, str, str] | None:
 
 @stage("parse")
 def run(document_id):
+    from worker.queue import parse_mode_for   # here: worker.queue imports worker.stages
+    settings = get_settings()
     with get_pool().connection() as conn:
         doc = fetch_document(conn, document_id)
         cached = _cached_parse(conn, doc)
+        mode = parse_mode_for(conn, document_id)
+    # The sonnet parse makes many model calls: no connection is held across it.
+    parsed = None
+    if cached is None and settings.parse_backend == "sonnet":
+        parsed = _parse_sonnet(doc, mode)
+        if parsed == document.DEFERRED:
+            logger.info(f"{doc['external_id']}: parse deferred to the nightly batch")
+            return document.DEFERRED
+    with get_pool().connection() as conn:
         content = None
         kept_backend = kept_model = None
+        notes = None
         if cached is not None:
             # Unchanged bytes: re-use the stored text and skip the download AND
             # the parse call. Everything downstream still runs — metadata
@@ -372,6 +390,9 @@ def run(document_id):
             full_text, boundaries, kept_backend, kept_model = cached
             logger.info(f"{doc['external_id']}: parse cache hit ({kept_backend}), re-using stored text")
             # PDF-derived text, so the LLM metadata extraction below still applies.
+            from_pdf = True
+        elif parsed is not None:
+            full_text, boundaries, notes = parsed.full_text, parsed.boundaries, parsed.notes
             from_pdf = True
         else:
             content = _load_pdf_bytes(doc)
@@ -389,6 +410,7 @@ def run(document_id):
                 full_text, boundaries = f"{doc['title']}\n\n{summary}", []
         if not full_text.strip():
             # Even with no extractable text, try PDF embedded metadata (pypdf).
+            content = content if content is not None else _load_pdf_bytes(doc)
             if content is not None:
                 try:
                     meta = _extract_pdf_metadata(content)
@@ -420,17 +442,23 @@ def run(document_id):
                          (document_id,))
             return "needs_review"
 
+        office_vocab = _office_vocabulary(conn) if from_pdf else set()
+
+    # Metadata extraction is a model call too: release the read connection
+    # before calling it, then use a fresh transaction for the guarded writes.
+    meta = None
+    if from_pdf:
+        try:
+            meta = _extract_metadata_llm(full_text, settings.worker_llm_model, office_vocab)
+        except Exception:
+            logger.warning(f"{doc['external_id']}: LLM metadata extraction failed (non-fatal)", exc_info=True)
+
+    with get_pool().connection() as conn:
         # LLM metadata extraction (best-effort). Overwrites a field only when its
         # provenance is NULL or 'llm' — never CSV ('external') or human ('human').
         # On re-ingest, a prior LLM extraction is overwritten (self-correcting).
-        if from_pdf and full_text.strip():
+        if meta is not None:
             try:
-                settings = get_settings()
-                office_vocab = _office_vocabulary(conn)
-                meta = _extract_metadata_llm(
-                    full_text, settings.worker_llm_model, office_vocab
-                )
-
                 # DOI: prefer the regex hit (more reliable when present) over the LLM.
                 regex_doi = _extract_doi(full_text[:12000])
                 if regex_doi:
@@ -496,7 +524,6 @@ def run(document_id):
         # unchanged re-ingest can skip the parse call. Stamps are NULL when the
         # text did not come from a hashed PDF (CSV-era summary fallback), which
         # is exactly the miss the read path wants.
-        settings = get_settings()
         stamp_hash = doc["content_hash"] if from_pdf else None
         # A re-used row keeps the stamps it had: Mistral text stays labelled
         # 'mistral' so the corpus never claims a parser that did not run.
@@ -507,17 +534,21 @@ def run(document_id):
         conn.execute(
             """INSERT INTO document_texts
                    (document_id, full_text, page_boundaries, char_count,
-                    parsed_content_hash, parse_backend, parse_model)
-               VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    parsed_content_hash, parse_backend, parse_model, parse_notes)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                ON CONFLICT (document_id) DO UPDATE
                SET full_text = EXCLUDED.full_text, page_boundaries = EXCLUDED.page_boundaries,
                    char_count = EXCLUDED.char_count,
                    parsed_content_hash = EXCLUDED.parsed_content_hash,
-                   parse_backend = EXCLUDED.parse_backend, parse_model = EXCLUDED.parse_model""",
+                   parse_backend = EXCLUDED.parse_backend, parse_model = EXCLUDED.parse_model,
+                   parse_notes = CASE WHEN %s THEN document_texts.parse_notes
+                                      ELSE EXCLUDED.parse_notes END""",
             (document_id, full_text, Jsonb(boundaries), len(full_text),
              stamp_hash,
              stamp_backend if stamp_hash else None,
-             stamp_model if stamp_hash else None),
+             stamp_model if stamp_hash else None,
+             Jsonb(notes) if notes else None,
+             kept_backend is not None),
         )
         # Record the pre-ingest status on the open job BEFORE flipping to
         # 'processing', so publish can restore a previously-searchable doc
@@ -548,4 +579,10 @@ def run(document_id):
         conn.execute(
             "UPDATE documents SET status='processing', updated_at=now() WHERE id=%s AND status <> 'withdrawn'",
             (document_id,))
+    if parsed is not None:
+        try:
+            from worker.parsing import pagefiles
+            pagefiles.delete(parsed.page_keys)
+        except Exception:  # noqa: BLE001: leftover page files cost storage, not correctness
+            logger.warning(f"{doc['external_id']}: page file cleanup failed", exc_info=True)
     return None

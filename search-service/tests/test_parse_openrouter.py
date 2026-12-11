@@ -1,13 +1,11 @@
-import logging
-
 import pytest
 from pydantic import SecretStr
 
 from app.config import Settings
 from worker.parsing import document, openrouter, policy
-from worker.parsing.pages import SourcePage
 
 ROUTE = "anthropic/claude-sonnet-5.5"
+BODY = policy.openrouter_body(ROUTE, b"%PDF-page")
 
 
 class Resp:
@@ -19,21 +17,28 @@ class Resp:
         return self._body
 
 
-def ok(text, finish="end_turn", model=ROUTE, provider="Anthropic", cost=0.02):
-    return Resp(200, {"model": model, "provider": provider, "usage": {"cost": cost},
+def ok(text, finish="end_turn", model=ROUTE, provider="Anthropic", cost=0.02,
+       completion=100, reasoning=10):
+    return Resp(200, {"model": model, "provider": provider,
+                      "usage": {"cost": cost, "prompt_tokens": 900, "completion_tokens": completion,
+                                "completion_tokens_details": {"reasoning_tokens": reasoning}},
                       "choices": [{"finish_reason": "stop", "native_finish_reason": finish,
                                    "message": {"content": text}}]})
 
 
 class FakeAPI:
     def __init__(self, *responses):
-        self.responses, self.bodies, self.headers = list(responses), [], []
+        self.responses, self.bodies, self.headers, self.timeouts = list(responses), [], [], []
 
     def post(self, url, headers=None, json=None, timeout=None):
         assert url == openrouter.API
         self.bodies.append(json)
         self.headers.append(headers)
-        return self.responses.pop(0)
+        self.timeouts.append(timeout)
+        r = self.responses.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
 
 
 @pytest.fixture
@@ -47,241 +52,140 @@ def no_sleep(monkeypatch):
     monkeypatch.setattr(openrouter.time, "sleep", lambda s: None)
 
 
-PAGE = SourcePage(number=4, pdf=b"%PDF-page", layer_chars=900, blank=False)
-
-
 def install(monkeypatch, *responses):
     api = FakeAPI(*responses)
     monkeypatch.setattr(openrouter.requests, "post", api.post)
     return api
 
 
-def test_sends_the_policy_body_with_the_real_key(monkeypatch, settings):
+def test_sends_the_body_with_the_real_key_and_returns_an_attempt(monkeypatch, settings):
     api = install(monkeypatch, ok("# Title"))
-    assert openrouter.parse_page(settings, PAGE) == ("# Title", 0.02)
-    assert api.bodies[0] == policy.openrouter_body(ROUTE, PAGE.pdf)
+    a = openrouter.request(settings, BODY)
+    assert (a.text, a.finish, a.cost) == ("# Title", "stop", 0.02)
+    assert (a.input_tokens, a.output_tokens, a.reasoning_tokens) == (900, 100, 10)
+    assert api.bodies[0] == BODY
     assert api.headers[0]["Authorization"] == "Bearer sk-or-test"
+    assert api.timeouts[0] == settings.parse_page_timeout_s
+
+
+def test_timeout_override(monkeypatch, settings):
+    api = install(monkeypatch, ok("t"))
+    openrouter.request(settings, BODY, timeout=900.0)
+    assert api.timeouts[0] == 900.0
+
+
+@pytest.mark.parametrize("native,finish", [("end_turn", "stop"), ("stop_sequence", "stop"),
+                                           ("max_tokens", "length"), ("refusal", "refusal")])
+def test_finish_is_mapped_and_returned_not_raised(monkeypatch, settings, native, finish):
+    install(monkeypatch, ok("x", finish=native))
+    assert openrouter.request(settings, BODY).finish == finish
 
 
 def test_retries_429_then_succeeds(monkeypatch, settings):
     install(monkeypatch, Resp(429, headers={"Retry-After": "1"}), ok("text"))
-    assert openrouter.parse_page(settings, PAGE)[0] == "text"
+    assert openrouter.request(settings, BODY).text == "text"
 
 
-def test_no_backoff_after_the_last_attempt(monkeypatch):
-    """An exhausted page must not sleep up to 60s for a retry that never comes."""
-    settings = Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("sk-or-test"),
-                        parse_page_attempts=2)
-    sleeps = []
-    monkeypatch.setattr(openrouter.time, "sleep", sleeps.append)
-    install(monkeypatch, Resp(503), Resp(503))
-    with pytest.raises(openrouter.PageError):
-        openrouter.parse_page(settings, PAGE)
-    assert len(sleeps) <= 1
+def test_network_error_then_success(monkeypatch, settings):
+    install(monkeypatch, openrouter.requests.ConnectionError("reset"), ok("text"))
+    assert openrouter.request(settings, BODY).text == "text"
 
 
-def test_non_json_200_body_is_retried(monkeypatch, settings):
+def test_non_json_200_is_transient(monkeypatch, settings):
     class BadJson(Resp):
         def json(self):
             raise ValueError("expecting value")
-
     install(monkeypatch, BadJson(200), ok("recovered"))
-    assert openrouter.parse_page(settings, PAGE)[0] == "recovered"
+    assert openrouter.request(settings, BODY).text == "recovered"
 
 
-def test_page_error_carries_what_was_already_billed(monkeypatch):
-    settings = Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("sk-or-test"),
-                        parse_page_attempts=2)
-    install(monkeypatch, ok("half", finish="max_tokens", cost=0.02),
-           ok("", finish="refusal", cost=0.01))
-    with pytest.raises(openrouter.PageError) as exc:
-        openrouter.parse_page(settings, PAGE)
-    assert exc.value.cost == pytest.approx(0.03)
+def test_exhausted_transient_raises_transient_not_a_page_problem(monkeypatch, settings):
+    install(monkeypatch, Resp(503), Resp(503), Resp(503))
+    with pytest.raises(openrouter.TransientParseError, match="503"):
+        openrouter.request(settings, BODY)
+
+
+def test_no_backoff_after_the_last_attempt(monkeypatch):
+    s = Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("k"), parse_page_attempts=2)
+    sleeps = []
+    monkeypatch.setattr(openrouter.time, "sleep", sleeps.append)
+    install(monkeypatch, Resp(503), Resp(503))
+    with pytest.raises(openrouter.TransientParseError):
+        openrouter.request(s, BODY)
+    assert len(sleeps) <= 1
 
 
 @pytest.mark.parametrize("status", [400, 401, 402, 403, 404])
-def test_non_retryable_status_stops_at_once(monkeypatch, settings, status):
+def test_non_retryable_status_is_fatal_at_once(monkeypatch, settings, status):
     api = install(monkeypatch, Resp(status, {"error": {"message": "no"}}), ok("never"))
     with pytest.raises(openrouter.FatalParseError):
-        openrouter.parse_page(settings, PAGE)
+        openrouter.request(settings, BODY)
     assert len(api.bodies) == 1
 
 
-def test_fatal_error_names_the_page_not_the_upstream_body(monkeypatch, settings):
+def test_fatal_error_never_carries_the_upstream_body(monkeypatch, settings):
     secret = "sk-or-fake-leaked-credential-12345"
     install(monkeypatch, Resp(400, {"error": {"message": "no"}, "echo": secret}))
     with pytest.raises(openrouter.FatalParseError) as exc:
-        openrouter.parse_page(settings, PAGE)
-    assert "page 4" in str(exc.value)
-    assert "no" in str(exc.value)
-    assert secret not in str(exc.value)
+        openrouter.request(settings, BODY)
+    assert "no" in str(exc.value) and secret not in str(exc.value)
 
 
-def test_another_provider_or_model_is_fatal(monkeypatch, settings):
-    install(monkeypatch, ok("t", provider="SomeHost"))
-    with pytest.raises(openrouter.FatalParseError, match="provider"):
-        openrouter.parse_page(settings, PAGE)
+def test_another_provider_or_model_is_fatal_and_reports_its_cost(monkeypatch, settings):
+    install(monkeypatch, ok("t", provider="SomeHost", cost=0.02))
+    with pytest.raises(openrouter.FatalParseError, match="provider") as exc:
+        openrouter.request(settings, BODY)
+    assert exc.value.cost == 0.02
     install(monkeypatch, ok("t", model="anthropic/claude-sonnet-5"))
     with pytest.raises(openrouter.FatalParseError, match="served"):
-        openrouter.parse_page(settings, PAGE)
-
-
-def test_truncation_retries_then_fails_the_page(monkeypatch, settings):
-    install(monkeypatch, *[ok("half", finish="max_tokens")] * 3)
-    with pytest.raises(openrouter.PageError, match="page 4"):
-        openrouter.parse_page(settings, PAGE)
-
-
-def test_refusal_is_a_page_failure_not_a_fallback(monkeypatch, settings):
-    install(monkeypatch, *[ok("", finish="refusal")] * 3)
-    with pytest.raises(openrouter.PageError, match="refusal"):
-        openrouter.parse_page(settings, PAGE)
-
-
-def test_empty_output_on_a_page_with_text_is_retried(monkeypatch, settings):
-    install(monkeypatch, ok(""), ok("recovered"))
-    assert openrouter.parse_page(settings, PAGE)[0] == "recovered"
-
-
-def test_html_table_is_retried_once_then_kept(monkeypatch, settings):
-    install(monkeypatch, ok("<table></table>"), ok("<table>2</table>"))
-    assert openrouter.parse_page(settings, PAGE)[0] == "<table>2</table>"
-    install(monkeypatch, ok("<table></table>"), ok("| a |\n|---|\n| 1 |"))
-    assert openrouter.parse_page(settings, PAGE)[0].startswith("| a |")
-
-
-def test_wrapping_fence_is_removed(monkeypatch, settings):
-    install(monkeypatch, ok("```markdown\n# T\n```"))
-    assert openrouter.parse_page(settings, PAGE)[0] == "# T"
-
-
-def _pages(n, blank=()):
-    return [SourcePage(i, b"%PDF-" + bytes([i]), 900, i in blank) for i in range(1, n + 1)]
-
-
-def test_document_stitches_by_page_number_and_skips_blanks(monkeypatch, settings):
-    monkeypatch.setattr(document, "get_settings", lambda: settings)
-    monkeypatch.setattr(document, "split_pages", lambda c: _pages(4, blank={2}))
-    sent = []
-
-    def fake(s, p):
-        sent.append(p.number)
-        return f"text {p.number}", 0.01
-    monkeypatch.setattr(document, "parse_page", fake)
-    full, bounds = document.parse_document(b"%PDF-")
-    assert sorted(sent) == [1, 3, 4]
-    assert full == "text 1\n\ntext 3\n\ntext 4"
-    assert [b["page"] for b in bounds] == [1, 3, 4]
-
-
-def test_one_failed_page_fails_the_document(monkeypatch, settings):
-    monkeypatch.setattr(document, "get_settings", lambda: settings)
-    monkeypatch.setattr(document, "split_pages", lambda c: _pages(3))
-
-    def fake(s, p):
-        if p.number == 2:
-            raise openrouter.PageError("page 2: refusal")
-        return "ok", 0.0
-    monkeypatch.setattr(document, "parse_page", fake)
-    with pytest.raises(openrouter.PageError, match="page 2"):
-        document.parse_document(b"%PDF-")
-
-
-def test_failed_document_still_logs_its_spend(monkeypatch, settings, caplog):
-    monkeypatch.setattr(document, "get_settings", lambda: settings)
-    monkeypatch.setattr(document, "split_pages", lambda c: _pages(3))
-
-    def fake(s, p):
-        if p.number == 2:
-            raise openrouter.PageError("page 2: refusal")
-        return "ok", 0.01
-    monkeypatch.setattr(document, "parse_page", fake)
-    with caplog.at_level(logging.INFO, logger="worker.parsing.document"):
-        with pytest.raises(openrouter.PageError):
-            document.parse_document(b"%PDF-")
-    assert "billed" in caplog.text
-
-
-def test_oversized_page_is_refused_before_any_call(monkeypatch, settings):
-    monkeypatch.setattr(document, "get_settings", lambda: settings)
-    big = SourcePage(1, b"x" * (policy.MAX_PAGE_PDF_BYTES + 1), 900, False)
-    monkeypatch.setattr(document, "split_pages", lambda c: [big])
-    monkeypatch.setattr(document, "parse_page", lambda s, p: pytest.fail("called"))
-    with pytest.raises(RuntimeError, match="page 1 is"):
-        document.parse_document(b"%PDF-")
+        openrouter.request(settings, BODY)
 
 
 def test_missing_key_refuses_to_start():
     with pytest.raises(SystemExit, match="OPENROUTER_API_KEY"):
         document.check_parse_config(Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("")))
-    document.check_parse_config(Settings(parse_backend="pypdf"))  # no key needed
+    document.check_parse_config(Settings(parse_backend="pypdf"))
 
 
 def test_model_route_mismatch_refuses_to_start():
     with pytest.raises(SystemExit, match="PARSE_MODEL.*PARSE_OPENROUTER_MODEL"):
         document.check_parse_config(
             Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("sk-or-test"),
-                     parse_model="claude-sonnet-5-5",
-                     parse_openrouter_model="anthropic/claude-sonnet-4"))
+                     parse_model="claude-sonnet-5-5", parse_openrouter_model="anthropic/claude-sonnet-4"))
 
 
 def test_default_model_pair_passes_the_config_check():
     document.check_parse_config(Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("sk-or-test")))
 
-def test_fatal_error_carries_the_cost_of_attempts_already_billed(monkeypatch, settings):
-    """A page that billed one failed attempt then hit a fatal error must report
-    that spend, or a failed document's cost vanishes from the log."""
-    install(monkeypatch, ok("half", finish="max_tokens", cost=0.02), Resp(400, {"error": {"message": "no"}}))
-    with pytest.raises(openrouter.FatalParseError) as exc:
-        openrouter.parse_page(settings, PAGE)
-    assert exc.value.cost == 0.02
-    assert "page 4" in str(exc.value)
+
+def generation_error(code, *, top_level=False):
+    response = ok("partial output", finish="error")
+    error = {"code": code, "message": "provider failed"}
+    if top_level:
+        response._body = {"id": "gen-test", "error": error}
+    else:
+        response._body["choices"][0]["error"] = error
+    return response
 
 
-def test_failed_document_counts_the_failing_pages_cost(monkeypatch, settings, caplog):
-    monkeypatch.setattr(document, "get_settings", lambda: settings)
-    monkeypatch.setattr(document, "split_pages", lambda c: _pages(2))
-
-    def fake(s, p):
-        if p.number == 2:
-            err = openrouter.PageError("page 2: refusal")
-            err.cost = 0.03
-            raise err
-        return "ok", 0.01
-
-    monkeypatch.setattr(document, "parse_page", fake)
-    with caplog.at_level("INFO"):
-        with pytest.raises(openrouter.PageError):
-            document.parse_document(b"%PDF-")
-    assert "billed $0.0400" in caplog.text
+def test_http_200_top_level_provider_error_retries(monkeypatch, settings):
+    install(monkeypatch, generation_error(503, top_level=True), ok("recovered"))
+    assert openrouter.request(settings, BODY).text == "recovered"
 
 
-def test_failed_document_counts_pages_still_in_flight(monkeypatch, settings, caplog):
-    """A failure must not hide the spend of pages already billed on other threads."""
-    import time
-    monkeypatch.setattr(document, "get_settings", lambda: settings)
-    monkeypatch.setattr(document, "split_pages", lambda c: _pages(3))
-
-    def fake(s, p):
-        if p.number == 2:
-            err = openrouter.PageError("page 2: refusal")
-            err.cost = 0.03
-            raise err
-        if p.number == 1:
-            time.sleep(0.05)
-            return "slow", 0.01
-        return "ok", 0.02
-
-    monkeypatch.setattr(document, "parse_page", fake)
-    with caplog.at_level("INFO"):
-        with pytest.raises(openrouter.PageError):
-            document.parse_document(b"%PDF-")
-    assert "billed $0.0600" in caplog.text
+def test_http_200_choice_provider_errors_never_become_fallback(monkeypatch, settings):
+    from worker.parsing import ladder, render
+    from worker.parsing.pages import SourcePage
+    install(monkeypatch, *(generation_error(503) for _ in range(3)))
+    monkeypatch.setattr(render, "text_layer", lambda pdf: "layer text")
+    with pytest.raises(openrouter.TransientParseError, match="503") as exc:
+        ladder.resolve(settings, SourcePage(1, b"pdf", 900, False))
+    assert exc.value.cost == pytest.approx(0.06)
 
 
-def test_wrong_provider_response_still_reports_its_billed_cost(monkeypatch, settings):
-    """A 200 served by the wrong host is billed; the fatal must carry the cost."""
-    install(monkeypatch, ok("t", provider="SomeHost", cost=0.02))
-    with pytest.raises(openrouter.FatalParseError) as exc:
-        openrouter.parse_page(settings, PAGE)
+def test_http_200_choice_fatal_error_stops_at_once(monkeypatch, settings):
+    api = install(monkeypatch, generation_error(402), ok("must not retry"))
+    with pytest.raises(openrouter.FatalParseError, match="402") as exc:
+        openrouter.request(settings, BODY)
+    assert len(api.bodies) == 1
     assert exc.value.cost == 0.02

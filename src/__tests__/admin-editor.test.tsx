@@ -91,7 +91,11 @@ function setupFetchMock(
   documentOverride?: Record<string, any>,
   queueItems: any[] = [],
   history: { total: number; entries: any[] } = { total: 0, entries: [] },
-  opts: { tags?: any[]; allTags?: any[] } = {},
+  opts: {
+    tags?: any[]
+    allTags?: any[]
+    detailExtra?: Record<string, any>
+  } = {},
 ) {
   // Never mutate mockDetail — it is shared across every test in the file.
   const detail = {
@@ -100,6 +104,7 @@ function setupFetchMock(
       ? { document: { ...mockDocument, ...documentOverride } }
       : {}),
     ...(opts.tags ? { tags: opts.tags } : {}),
+    ...(opts.detailExtra ?? {}),
   }
   const fetchMock = jest.fn((url: string, init?: RequestInit) => {
     // adminFetch calls fetch with the path directly; auth/me uses raw fetch
@@ -1277,5 +1282,91 @@ describe('DocumentEditorPage', () => {
     })
     expect(addSpy.mock.calls.some(([e]) => e === 'beforeunload')).toBe(true)
     addSpy.mockRestore()
+  })
+
+  it('Re-ingest leaves parsing to the nightly batch; Re-ingest now asks for it at once', async () => {
+    const fetchMock = setupFetchMock()
+    render(
+      <ChakraProvider>
+        <DocumentEditorPage />
+      </ChakraProvider>,
+    )
+    const reingests = () =>
+      fetchMock.mock.calls.filter(
+        (c: any[]) => c[0] === '/api/admin/documents/test-doc-id-123/reingest',
+      )
+    fireEvent.click(await screen.findByText('Re-ingest now'))
+    await waitFor(() => expect(reingests()).toHaveLength(1))
+    expect(JSON.parse(reingests()[0][1].body)).toEqual({ immediate: true })
+    expect(
+      await screen.findByText('Re-queued: parsing now at full price.'),
+    ).toBeInTheDocument()
+    await waitFor(() =>
+      expect(screen.getByText('Re-ingest')).not.toBeDisabled(),
+    )
+    fireEvent.click(screen.getByText('Re-ingest'))
+    await waitFor(() => expect(reingests()).toHaveLength(2))
+    expect(JSON.parse(reingests()[1][1].body)).toEqual({ immediate: false })
+    expect(
+      await screen.findByText(
+        /an unchanged one re-uses its stored text and runs at once/,
+      ),
+    ).toBeInTheDocument()
+  })
+
+  it("Re-ingest now says switched pages come back with tonight's batch", async () => {
+    // switched: the POST converted an already-open job, so any pages already in
+    // tonight's batch are not re-sent — the document finishes when it returns.
+    const fetchMock = setupFetchMock()
+    const original = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((url: string, init?: RequestInit) =>
+      url === '/api/admin/documents/test-doc-id-123/reingest'
+        ? Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({ ok: true, jobId: 'job-1', switched: true }),
+          } as any)
+        : original(url, init),
+    )
+    render(
+      <ChakraProvider>
+        <DocumentEditorPage />
+      </ChakraProvider>,
+    )
+    fireEvent.click(await screen.findByText('Re-ingest now'))
+    expect(
+      await screen.findByText(
+        /Pages already in tonight's batch come back at the normal time/,
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByText('Re-queued: parsing now at full price.'),
+    ).not.toBeInTheDocument()
+  })
+
+  it('shows the parse status', async () => {
+    setupFetchMock(undefined, [], undefined, {
+      detailExtra: {
+        latestJob: {
+          status: 'queued',
+          stage: null,
+          error: null,
+          attempts: 0,
+          parseMode: 'nightly',
+          awaitingBatch: true,
+        },
+        parse: { pendingPages: 12, submittedPages: 0 },
+      },
+    })
+    render(
+      <ChakraProvider>
+        <DocumentEditorPage />
+      </ChakraProvider>,
+    )
+    expect(
+      await screen.findByText(
+        "Waiting for tonight's parse batch (12 pages), sent at midnight US Eastern.",
+      ),
+    ).toBeInTheDocument()
   })
 })

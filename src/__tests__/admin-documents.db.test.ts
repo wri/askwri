@@ -108,6 +108,7 @@ d('documentsAdmin (DB integration)', () => {
     expect(detail?.document.externalId).toBe(externalId)
     expect(Array.isArray(detail?.summaries)).toBe(true)
     expect(Array.isArray(detail?.tags)).toBe(true)
+    expect(detail?.parse).toEqual({ pendingPages: 0, submittedPages: 0 })
   })
 
   it('updates whitelisted fields and audits the diff', async () => {
@@ -310,6 +311,47 @@ d('documentsAdmin (DB integration)', () => {
     expect(second).toEqual({ error: 'an open ingestion job already exists' })
     const third = await reenqueueIngestion(docId, identity)
     expect(third).toEqual({ error: 'an open ingestion job already exists' })
+  })
+
+  it('Re-ingest now switches an open nightly job to immediate and clears the wait', async () => {
+    await reenqueueIngestion(docId, identity) // ensure an open job (error if one exists: fine)
+    await AppDataSource.query(
+      `UPDATE ingestion_jobs SET awaiting_batch = true
+       WHERE document_id = $1 AND status IN ('queued', 'running')`,
+      [docId],
+    )
+    const result = await reenqueueIngestion(docId, identity, {
+      immediate: true,
+    })
+    expect(result).toMatchObject({ switched: true })
+    const [job] = await AppDataSource.query(
+      `SELECT parse_mode AS "parseMode", awaiting_batch AS "awaitingBatch" FROM ingestion_jobs
+       WHERE document_id = $1 AND status IN ('queued', 'running')`,
+      [docId],
+    )
+    expect(job).toEqual({ parseMode: 'immediate', awaitingBatch: false })
+  })
+
+  it('a new job records the parse mode it was asked for', async () => {
+    const close = () =>
+      AppDataSource.query(
+        `UPDATE ingestion_jobs SET status = 'done' WHERE document_id = $1 AND status IN ('queued', 'running')`,
+        [docId],
+      )
+    const mode = async () =>
+      (
+        await AppDataSource.query(
+          `SELECT parse_mode AS "parseMode" FROM ingestion_jobs
+           WHERE document_id = $1 AND status = 'queued'`,
+          [docId],
+        )
+      )[0].parseMode
+    await close()
+    await reenqueueIngestion(docId, identity)
+    expect(await mode()).toBe('nightly')
+    await close()
+    await reenqueueIngestion(docId, identity, { immediate: true })
+    expect(await mode()).toBe('immediate')
   })
 
   // --- E1: promote restriction (needs_review → searchable only) ---
@@ -618,6 +660,30 @@ d('documentsAdmin (DB integration)', () => {
     } finally {
       for (const id of ids)
         await AppDataSource.query(`DELETE FROM documents WHERE id=$1`, [id])
+    }
+  })
+
+  it('counts parse pages by status, scoped to the current content hash', async () => {
+    const stamp = Date.now()
+    const [row] = await AppDataSource.query(
+      `INSERT INTO documents (external_id, s3_key, title, status, content_hash)
+       VALUES ($1, $2, 'Parse State Test', 'needs_review', 'hash-a') RETURNING id`,
+      [`parse_state_${stamp}`, `documents/parse_state_${stamp}.pdf`],
+    )
+    try {
+      // 2 pending + 1 submitted on the current file, plus one pending row on a
+      // stale hash. A query that dropped a FILTER, swapped the two statuses, or
+      // ignored content_hash cannot return 2/1.
+      await AppDataSource.query(
+        `INSERT INTO parse_pages (document_id, content_hash, page_number, status, s3_key)
+         VALUES ($1, 'hash-a', 1, 'pending', 'k'), ($1, 'hash-a', 2, 'pending', 'k'),
+                ($1, 'hash-a', 3, 'submitted', 'k'), ($1, 'hash-old', 4, 'pending', 'k')`,
+        [row.id],
+      )
+      const detail = await getAdminDocumentDetail(row.id)
+      expect(detail?.parse).toEqual({ pendingPages: 2, submittedPages: 1 })
+    } finally {
+      await AppDataSource.query(`DELETE FROM documents WHERE id=$1`, [row.id])
     }
   })
 })

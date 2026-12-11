@@ -246,6 +246,19 @@ resource "aws_iam_role_policy" "ecs_task_s3" {
           "s3:PutObject"
         ]
         Resource = "arn:aws:s3:::${var.documents_s3_bucket}/${var.documents_s3_prefix}*"
+      },
+      # Single-page PDFs written by the split, read by the nightly batch and the
+      # recovery ladder, deleted once the document's text is stitched. Prefix is
+      # PARSE_PAGES_S3_PREFIX's default; keep the two in step.
+      {
+        Sid    = "WorkerParsePages"
+        Effect = "Allow"
+        Action = [
+          "s3:GetObject",
+          "s3:PutObject",
+          "s3:DeleteObject"
+        ]
+        Resource = "arn:aws:s3:::${var.documents_s3_bucket}/derived/parse-pages/*"
       }
     ]
   })

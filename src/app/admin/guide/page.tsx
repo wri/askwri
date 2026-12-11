@@ -36,7 +36,10 @@ const GuidePage = () => (
       and indexes the document for search (embed). Every new document then lands
       in the Review queue. Open it from there (or from Documents) to check its
       metadata and the tags the AI suggested, then click Promote to make it
-      publicly searchable.
+      publicly searchable. New uploads are parsed in the nightly batch at
+      midnight US Eastern, at half the cost, so check back in the morning. Tick
+      Parse now (full price) on the Upload page only when you need the document
+      today.
     </p>
     <p>
       If you have metadata for many documents at once — from a spreadsheet or
@@ -284,15 +287,19 @@ const GuidePage = () => (
       retries automatically before the document is marked error.
     </p>
     <p>
-      Re-ingesting a document runs it through this pipeline again. AI-written
-      summaries and AI-extracted metadata are regenerated from the current PDF,
-      so re-ingest is the right move after a parsing problem is fixed. Anything
-      a person has edited by hand — a corrected title, a rewritten summary, an
-      accepted or rejected tag — is preserved exactly as it was set and is never
-      overwritten by re-ingestion. A document that was already publicly
-      searchable comes back searchable after re-ingest (it is not pulled from
-      search) unless the new extraction looks degraded, in which case it lands
-      in needs_review for a person to check first.
+      Re-ingesting a document runs it through this pipeline again. Re-ingest
+      waits for the nightly batch when the PDF has changed. An unchanged PDF
+      re-uses its stored text and runs at once. Re-ingest now parses at once at
+      full price. On a document already waiting for tonight&apos;s batch, it
+      moves the document to the front. AI-written summaries and AI-extracted
+      metadata are regenerated from the current PDF, so re-ingest is the right
+      move after a parsing problem is fixed. Anything a person has edited by
+      hand — a corrected title, a rewritten summary, an accepted or rejected tag
+      — is preserved exactly as it was set and is never overwritten by
+      re-ingestion. A document that was already publicly searchable comes back
+      searchable after re-ingest (it is not pulled from search) unless the new
+      extraction looks degraded, in which case it lands in needs_review for a
+      person to check first.
     </p>
 
     <h2
@@ -316,19 +323,28 @@ const GuidePage = () => (
       back up.
     </p>
     <p style={{ marginBottom: 4 }}>
+      <strong>My upload is registered but still has no text.</strong>
+    </p>
+    <p style={{ marginBottom: 12 }}>
+      It is waiting for the nightly batch, which is sent at midnight US Eastern
+      and usually returns by morning. The document page shows &ldquo;Waiting for
+      tonight&rsquo;s parse batch&rdquo; while it waits. Use Re-ingest now on
+      that page if you need it today.
+    </p>
+    <p style={{ marginBottom: 4 }}>
       <strong>My PDF is over 100MB and won&apos;t upload.</strong>
     </p>
     <p style={{ marginBottom: 12 }}>
       Uploads are capped at 100MB. You do not need to compress anything below
-      that: files too large for the OCR service are downsampled automatically
-      before processing, and the original you uploaded is what gets stored and
-      served. If your file is over 100MB, compress it first: in Adobe Acrobat
-      use File → Reduce File Size (or Save as Other → Optimized PDF); on a Mac,
-      open the PDF in Preview and export with the &quot;Reduce File Size&quot;
-      Quartz filter; or use a reputable web compressor such as iLovePDF or
-      Smallpdf (fine here — these are published, public documents). Nearly all
-      the bulk in a large report is imagery, so downsampling images typically
-      shrinks it several-fold with no visible loss in the text.
+      that: a page too large for the parser is sent as an image instead, and the
+      original you uploaded is what gets stored and served. If your file is over
+      100MB, compress it first: in Adobe Acrobat use File → Reduce File Size (or
+      Save as Other → Optimized PDF); on a Mac, open the PDF in Preview and
+      export with the &quot;Reduce File Size&quot; Quartz filter; or use a
+      reputable web compressor such as iLovePDF or Smallpdf (fine here — these
+      are published, public documents). Nearly all the bulk in a large report is
+      imagery, so downsampling images typically shrinks it several-fold with no
+      visible loss in the text.
     </p>
     <p style={{ marginBottom: 4 }}>
       <strong>The Promote button is missing.</strong>
