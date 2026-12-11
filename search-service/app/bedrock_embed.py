@@ -12,6 +12,8 @@ MinIO (S3), which boto3 would otherwise apply to Bedrock too.
 import json
 import logging
 import threading
+import time
+from collections import deque
 from functools import lru_cache
 from typing import List
 
@@ -23,6 +25,7 @@ logger = logging.getLogger(__name__)
 COHERE_EMBED_MODEL_NAME = "cohere-embed-v4"   # document_chunks.embedding_model value
 COHERE_EMBED_DIMENSION = 1536
 _MAX_TEXTS_PER_CALL = 96                       # Cohere embed API cap
+_WINDOW_S = 60.0                               # Bedrock quota window
 
 
 def _batch_size() -> int:
@@ -32,6 +35,67 @@ def _batch_size() -> int:
     burst; the Cohere API cap (96) is the ceiling."""
     return max(1, min(get_settings().bedrock_embed_batch_size,
                       _MAX_TEXTS_PER_CALL))
+
+
+class _TokenPacer:
+    """Rolling-window pacer for bulk document embeds.
+
+    Bedrock's on-demand embed-v4 bucket is 150k tokens/min (300k on the
+    cross-region inference profile). A single large document can exceed that
+    on its own — sample hindi document is 560 chunks = 252,058 billed tokens
+    — so firing batches back-to-back throttles no matter how many retries are
+    configured: retries only help when the burst fits the bucket. Pacing on
+    the REAL billed count (the x-amzn-bedrock-input-token-count header) makes
+    a large document take longer instead of failing the job.
+
+    A budget of 0 disables pacing (tests, or a provisioned-throughput setup).
+    """
+
+    def __init__(self, budget_per_minute: int):
+        self._budget = budget_per_minute
+        self._window: deque = deque()
+        self._lock = threading.Lock()
+
+    def wait_for(self, estimated_tokens: int) -> None:
+        """Block until `estimated_tokens` more fit in the rolling window."""
+        if self._budget <= 0:
+            return
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                while self._window and now - self._window[0][0] >= _WINDOW_S:
+                    self._window.popleft()
+                used = sum(t for _, t in self._window)
+                if used + estimated_tokens <= self._budget or not self._window:
+                    return
+                sleep_for = _WINDOW_S - (now - self._window[0][0])
+            time.sleep(max(sleep_for, 0.05))
+
+    def record(self, tokens: int) -> None:
+        if self._budget <= 0 or tokens <= 0:
+            return
+        with self._lock:
+            self._window.append((time.monotonic(), tokens))
+
+
+_pacer = None
+_pacer_budget = None
+_pacer_lock = threading.Lock()
+
+
+def _get_pacer() -> _TokenPacer:
+    """Process-wide pacer, rebuilt only when the configured budget changes.
+
+    Shared across documents on purpose: the quota is per account/region, so
+    two documents embedded back-to-back must share one window.
+    """
+    global _pacer, _pacer_budget
+    budget = get_settings().bedrock_embed_tpm
+    with _pacer_lock:
+        if _pacer is None or _pacer_budget != budget:
+            _pacer = _TokenPacer(budget)
+            _pacer_budget = budget
+        return _pacer
 
 _client = None
 _client_lock = threading.Lock()
@@ -72,7 +136,8 @@ def get_client():
     return _client
 
 
-def _invoke(texts: List[str], input_type: str) -> List[List[float]]:
+def _invoke(texts: List[str], input_type: str) -> tuple[List[List[float]], int]:
+    """One InvokeModel call -> (vectors, billed input tokens)."""
     settings = get_settings()
     body = json.dumps({
         "texts": texts,
@@ -87,26 +152,44 @@ def _invoke(texts: List[str], input_type: str) -> List[List[float]]:
     # payload. A missing header records 0 tokens — visible in usage.calls
     # rather than silently absent.
     headers = response.get("ResponseMetadata", {}).get("HTTPHeaders", {})
+    tokens = int(headers.get("x-amzn-bedrock-input-token-count") or 0)
     usage_meter.record_tokens(
         f"embed:{input_type}", settings.bedrock_embed_model_id,
-        input_tokens=int(headers.get("x-amzn-bedrock-input-token-count") or 0),
+        input_tokens=tokens,
     )
     payload = json.loads(response["body"].read())
-    return payload["embeddings"]["float"]
+    return payload["embeddings"]["float"], tokens
 
 
 def embed_documents(texts: List[str]) -> List[List[float]]:
-    """Encode document chunks (input_type=search_document), batched at 96."""
+    """Encode document chunks (input_type=search_document), batched + paced.
+
+    Batches are paced against BEDROCK_EMBED_TPM so one large document cannot
+    exceed the Bedrock tokens/min bucket (see _TokenPacer). Without pacing a
+    560-chunk document fires 252k tokens in seconds against a 150k bucket and
+    every retry fails the same way.
+    """
     vectors: List[List[float]] = []
     step = _batch_size()
+    pacer = _get_pacer()
+    total_tokens = 0
     for i in range(0, len(texts), step):
-        vectors.extend(_invoke(texts[i:i + step], "search_document"))
+        batch = texts[i:i + step]
+        # Conservative estimate (~2 chars/token). Real counts are recorded
+        # after each call, so the window self-corrects.
+        pacer.wait_for(max(1, sum(len(t) for t in batch) // 2))
+        batch_vectors, tokens = _invoke(batch, "search_document")
+        pacer.record(tokens)
+        total_tokens += tokens
+        vectors.extend(batch_vectors)
+    if total_tokens:
+        logger.info(f"embed_documents: {len(texts)} texts, {total_tokens} billed tokens")
     return vectors
 
 
 @lru_cache(maxsize=256)
 def _embed_query_cached(text: str) -> tuple:
-    return tuple(_invoke([text], "search_query")[0])
+    return tuple(_invoke([text], "search_query")[0][0])
 
 
 def embed_query(text: str) -> List[float]:
@@ -123,7 +206,7 @@ def embed_one(text: str) -> List[float]:
     tag embeddings match the same input_type as document chunks, making
     doc↔tag cosine similarity meaningful. Not cached — tag embedding builds
     are infrequent and always replace the prior vector."""
-    return _invoke([text], "search_document")[0]
+    return _invoke([text], "search_document")[0][0]
 
 
 class BedrockCohereQueryEmbedding:
