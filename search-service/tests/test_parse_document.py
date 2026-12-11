@@ -124,6 +124,50 @@ def test_no_file_returns_none(env):
     assert run(loader=lambda: None) is None
 
 
+@pytest.mark.parametrize("state", ["pending", "submitted", "returned", "done"])
+def test_force_reparse_preserves_an_unfinished_parse_but_restarts_finished_text(env, monkeypatch, state):
+    """The stage runs again after collect; FORCE_REPARSE must not erase that work."""
+    from worker import queue
+    from worker.stages import parse
+
+    fs, files, seen = env
+    run("nightly")
+    for r in fs.rows.values():
+        r.status, r.text, r.finish = state, "batch text", "stop"
+    original_ids = set(fs.rows)
+    settings = _settings(force_reparse=True, parse_batch_enabled=True)
+    monkeypatch.setattr(document, "get_settings", lambda: settings)
+    monkeypatch.setattr(parse, "get_settings", lambda: settings)
+
+    class Conn:
+        def execute(self, sql, params=None):
+            return self
+
+        def fetchone(self):
+            return [None] * len(parse._EXTRACT_FIELDS)
+
+    pool = type("Pool", (), {"connection": lambda self: contextlib.nullcontext(Conn())})()
+    monkeypatch.setattr(parse, "get_pool", lambda: pool)
+    monkeypatch.setattr(parse, "fetch_document", lambda c, d: {**DOC, "external_id": "test"})
+    monkeypatch.setattr(parse, "_cached_parse", lambda c, d: None)
+    monkeypatch.setattr(queue, "parse_mode_for", lambda c, d: "nightly")
+    monkeypatch.setattr(parse, "_load_pdf_bytes", lambda d: b"pdf")
+    monkeypatch.setattr(parse, "_office_vocabulary", lambda c: set())
+    monkeypatch.setattr(parse, "_extract_metadata_llm", lambda *a: {})
+    monkeypatch.setattr(store, "delete_for_documents", lambda c, ds: fs.rows.clear())
+    monkeypatch.setattr(pagefiles, "delete", lambda keys: None)
+
+    result = parse.run(DOC["id"])
+    if state == "done":
+        assert result == document.DEFERRED
+        assert set(fs.rows).isdisjoint(original_ids), "a completed parse must still be forced afresh"
+    else:
+        assert set(fs.rows) == original_ids, "a resumed parse must retain its paid and pending pages"
+        assert result == (None if state == "returned" else document.DEFERRED)
+        if state == "returned":
+            assert all(first.text == "batch text" for _, first in seen)
+
+
 def test_notes_list_image_fallback_and_low_quality_pages(env, monkeypatch):
     outs = {1: PageOutcome("done", "image", "a", "stop", 3, 0.0, flags=["low_quality"]),
             3: PageOutcome("fallback", "text_layer", "b", "refusal", 2, 0.0, flags=["fallback"])}

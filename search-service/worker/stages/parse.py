@@ -55,7 +55,7 @@ from psycopg.types.json import Jsonb
 
 from app.config import get_settings
 from app.db import get_pool
-from worker.parsing import document, store
+from worker.parsing import document
 from worker.stages import audit_system_event, fetch_document, stage
 
 logger = logging.getLogger(__name__)
@@ -369,11 +369,6 @@ def run(document_id):
     with get_pool().connection() as conn:
         doc = fetch_document(conn, document_id)
         cached = _cached_parse(conn, doc)
-        if cached is None and settings.force_reparse and settings.parse_backend == "sonnet":
-            # FORCE_REPARSE must reach the model: the finished pages would be
-            # re-stitched with no model call and stamped as current policy.
-            # Same rows `reingest_all --reparse` clears.
-            store.delete_for_documents(conn, [document_id])
         mode = parse_mode_for(conn, document_id)
     # The sonnet parse makes many model calls: no connection is held across it.
     parsed = None
@@ -447,17 +442,23 @@ def run(document_id):
                          (document_id,))
             return "needs_review"
 
+        office_vocab = _office_vocabulary(conn) if from_pdf else set()
+
+    # Metadata extraction is a model call too: release the read connection
+    # before calling it, then use a fresh transaction for the guarded writes.
+    meta = None
+    if from_pdf:
+        try:
+            meta = _extract_metadata_llm(full_text, settings.worker_llm_model, office_vocab)
+        except Exception:
+            logger.warning(f"{doc['external_id']}: LLM metadata extraction failed (non-fatal)", exc_info=True)
+
+    with get_pool().connection() as conn:
         # LLM metadata extraction (best-effort). Overwrites a field only when its
         # provenance is NULL or 'llm' — never CSV ('external') or human ('human').
         # On re-ingest, a prior LLM extraction is overwritten (self-correcting).
-        if from_pdf and full_text.strip():
+        if meta is not None:
             try:
-                settings = get_settings()
-                office_vocab = _office_vocabulary(conn)
-                meta = _extract_metadata_llm(
-                    full_text, settings.worker_llm_model, office_vocab
-                )
-
                 # DOI: prefer the regex hit (more reliable when present) over the LLM.
                 regex_doi = _extract_doi(full_text[:12000])
                 if regex_doi:

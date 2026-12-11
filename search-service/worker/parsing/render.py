@@ -8,10 +8,16 @@ text_layer(): the page's own text layer, as the evaluation reads it
 quality check's reference.
 """
 import io
+import threading
+from contextlib import closing
 
 import pypdfium2 as pdfium
 
 from worker.parsing import policy
+
+# PDFium forbids concurrent calls even on different documents. Close native
+# handles under the same lock so their finalizers cannot race another page.
+_pdfium_lock = threading.Lock()
 
 
 class RenderError(RuntimeError):
@@ -30,9 +36,11 @@ def _encode(img) -> bytes:
 def render(pdf: bytes) -> bytes:
     """JPEG of the page."""
     try:
-        page = pdfium.PdfDocument(pdf)[0]
-        scale = policy.IMAGE_LONG_EDGE_PX / max(page.get_size())
-        img = page.render(scale=scale).to_pil().convert("RGB")
+        with _pdfium_lock, pdfium.PdfDocument(pdf) as doc:
+            page = doc[0]
+            scale = policy.IMAGE_LONG_EDGE_PX / max(page.get_size())
+            with closing(page.render(scale=scale)) as bitmap:
+                img = bitmap.to_pil().convert("RGB")
     except Exception as exc:  # noqa: BLE001: a damaged page is a render failure, not a crash
         raise RenderError(f"pdfium could not render the page: {type(exc).__name__}") from exc
     return _encode(img)
@@ -40,6 +48,7 @@ def render(pdf: bytes) -> bytes:
 
 def text_layer(pdf: bytes) -> str:
     try:
-        return pdfium.PdfDocument(pdf)[0].get_textpage().get_text_range() or ""
+        with _pdfium_lock, pdfium.PdfDocument(pdf) as doc:
+            return doc[0].get_textpage().get_text_range() or ""
     except Exception:  # noqa: BLE001: no readable layer = no fallback text
         return ""

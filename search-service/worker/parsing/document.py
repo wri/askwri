@@ -145,6 +145,11 @@ def parse_with_pages(doc: dict, mode: str, load_bytes):
         content_hash = hashlib.sha256(content).hexdigest()
     with _conn() as conn:
         rows = store.load(conn, doc["id"], content_hash)
+        # A forced new parse discards completed text, but a deferred/retried
+        # parse must resume its pages (especially replies already paid for).
+        if settings.force_reparse and rows and all(r.status in FINISHED for r in rows):
+            store.delete_for_documents(conn, [doc["id"]])
+            rows = []
     if not rows:
         if content is None:
             content = load_bytes()

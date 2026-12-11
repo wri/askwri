@@ -57,3 +57,51 @@ def test_stamp_names_model_and_policy_version(monkeypatch):
     monkeypatch.setenv("PARSE_BACKEND", "pypdf")
     get_settings.cache_clear()
     assert parse._parse_model(get_settings()) == ""
+
+
+def test_metadata_model_call_releases_the_parse_connection(monkeypatch):
+    import contextlib
+    from worker import queue
+    from worker.stages import parse
+
+    held, observed, writes = [], [], []
+
+    class Conn:
+        rowcount = 1
+
+        def execute(self, sql, params=None):
+            writes.append((sql, params))
+            return self
+
+        def fetchone(self):
+            return [None] * len(parse._EXTRACT_FIELDS)
+
+        def fetchall(self):
+            return []
+
+        def transaction(self):
+            return contextlib.nullcontext()
+
+    class Pool:
+        @contextlib.contextmanager
+        def connection(self):
+            held.append(True)
+            try:
+                yield Conn()
+            finally:
+                held.pop()
+
+    doc = {"id": "d", "external_id": "ext", "content_hash": "h"}
+    monkeypatch.setattr(parse, "get_pool", Pool)
+    monkeypatch.setattr(parse, "fetch_document", lambda c, d: doc)
+    monkeypatch.setattr(parse, "_cached_parse", lambda c, d: ("cached text", [], "sonnet", "m"))
+    monkeypatch.setattr(queue, "parse_mode_for", lambda c, d: "immediate")
+
+    def extract(*args):
+        observed.append(len(held))
+        return {"title": "Extracted title"}
+
+    monkeypatch.setattr(parse, "_extract_metadata_llm", extract)
+    assert parse.run("d") is None
+    assert any(params == ("Extracted title", "d") for _, params in writes)
+    assert observed == [0], "metadata extraction must not hold a pooled connection"
