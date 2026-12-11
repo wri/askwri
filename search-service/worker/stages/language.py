@@ -52,11 +52,24 @@ def detect(text: str) -> str:
     # (2026-07-22: docs flipped zh->en on re-ingest). A substantial CJK
     # fraction across the samples is unambiguous — no genuinely-English
     # doc is 15% CJK characters.
+    #
+    # Devanagari gets the same guard for the same reason: a Hindi report with
+    # an English cover can lose the vote [en, en, hi] the same way. Hindi prose
+    # is ~84% Devanagari characters and English prose is 0%, so the threshold
+    # is not close. This does NOT rescue a legacy-font PDF (Kruti Dev /
+    # Chanakya), whose text layer is Latin codepoints standing in for
+    # Devanagari glyphs — pypdf extracts mojibake ('Hkw–”; cgkyh ;kstukdkjksa')
+    # and no character test can see the script. That document needs a re-parse
+    # under a model backend, which reads the rendered glyphs instead
+    # (found 2026-12-11: documentsask-hin0.pdf, 224k chars, 0 Devanagari).
     sample = "".join(windows)
     if sample:
         cjk = sum(1 for c in sample if "一" <= c <= "鿿")
         if cjk / len(sample) >= 0.15:
             return "zh"
+        devanagari = sum(1 for c in sample if "\u0900" <= c <= "\u097f")
+        if devanagari / len(sample) >= 0.15:
+            return "hi"
 
     votes = [c for c in (_one(w) for w in windows) if c]
     if not votes:
