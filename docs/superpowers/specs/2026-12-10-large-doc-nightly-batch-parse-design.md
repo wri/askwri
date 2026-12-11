@@ -89,11 +89,14 @@ parse that merely stopped would resume at `language` against old or missing text
 
 - New stage outcome `'deferred'`, returned only by parse.
 - New `queue.defer(job_id)`:
-  `UPDATE ingestion_jobs SET status='queued', awaiting_batch=true, updated_at=now()
-  WHERE id=%s AND status='running' AND parse_mode='nightly'`. It leaves `stage` (NULL)
-  and `attempts` untouched. If it matches no row (an "immediate" switch landed mid-parse),
-  the job is simply re-queued without `awaiting_batch` and parses in real time on the
-  next claim.
+  `UPDATE ingestion_jobs SET status='queued',
+  awaiting_batch=(parse_mode='nightly' OR EXISTS (a `submitted` page for the document)),
+  updated_at=now() WHERE id=%s AND status='running'`. It leaves `stage` (NULL) and
+  `attempts` untouched. It always re-queues a running job; `awaiting_batch` alone decides
+  whether the claim picks it up. An "immediate" switch that landed mid-parse therefore
+  re-queues the job un-parked, and it parses in real time on the next claim; a job holding
+  a `submitted` page stays parked in either mode until the collector clears the flag, so
+  nothing is left to the reaper.
 - The claim SQL adds `AND NOT awaiting_batch`.
 
 `awaiting_batch` has three writers, with one rule: **only the collector, the 30-hour
@@ -112,7 +115,9 @@ is always safe (the parse stage re-checks pages); setting is always guarded.
    status is untouched, so a searchable document keeps serving its old text overnight (the
    switch to `processing` happens at the end of parse, `parse.py:548`).
 4. Immediate mode: parse pending pages in real time, persisting each result as it returns.
-   Pages already `submitted` are never re-sent; the stage defers until they return.
+   Pages already `submitted` are never re-sent: `defer` parks the job with `awaiting_batch`
+   while it holds one, so the claim skips it instead of re-running the split on every loop.
+   The collector clears the flag once that batch's pages are back, and the job resumes.
 5. When every page is `done`/`fallback`: run the ladder (section 4) on batch-failed pages
    in real time, stitch to `document_texts` (same `(full_text, page_boundaries)` contract,
    original page numbers), stamp `parse_model = '<model>+p4'`, write `parse_notes`. The

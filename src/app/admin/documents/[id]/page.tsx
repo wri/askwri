@@ -17,7 +17,7 @@ import { Flash } from '../../components/Flash'
 import { RelationsPanel } from '../../components/RelationsPanel'
 import { JudgePanel } from '../../components/JudgePanel'
 import { PROVENANCE_KEY, PROVENANCE_LABEL } from '@/lib/metadataProvenance'
-import { NIGHTLY_NOTE, parseStatusLine } from '../../../../lib/parseStatus'
+import { REINGEST_NOTE, parseStatusLine } from '../../../../lib/parseStatus'
 import type { LatestJudgment } from '@/lib/judge'
 
 interface Detail {
@@ -829,9 +829,7 @@ const DocumentEditorPage = () => {
         body: JSON.stringify({ immediate }),
       })
       setNotice(
-        immediate
-          ? 'Re-queued: parsing now at full price.'
-          : `Re-queued. ${NIGHTLY_NOTE}`,
+        immediate ? 'Re-queued: parsing now at full price.' : REINGEST_NOTE,
       )
       await load()
     } catch (err: any) {

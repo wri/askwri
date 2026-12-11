@@ -5,6 +5,10 @@
 export const NIGHTLY_NOTE =
   'New documents are parsed in the nightly batch (midnight US Eastern) at half the cost. Please check back in the morning. Use Parse now only if you need the document today.'
 
+// Shown after a re-ingest, where NIGHTLY_NOTE's "new documents" framing is wrong.
+export const REINGEST_NOTE =
+  'Re-queued. A changed PDF waits for the nightly batch (midnight US Eastern); an unchanged one re-uses its stored text and runs at once.'
+
 export interface ParseState {
   job: { status: string; parseMode?: string; awaitingBatch?: boolean } | null
   pendingPages: number

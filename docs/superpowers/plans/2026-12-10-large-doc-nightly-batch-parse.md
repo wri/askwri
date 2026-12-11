@@ -28,6 +28,7 @@
   5. The collector only stores batch replies (status `returned`). The ladder finalizes them on the next claim, including the quality record and the page-problem checks. One code path finishes every page, whichever path produced it.
   6. A submit that fails for any reason (rejected, timed out, a page file that cannot be read), a batch that is orphaned, and a batch past 30 hours all send their documents to real time (`parse_mode='immediate'`). Without that, they would park again for another night. There is no reconcile step: a row a crash leaves `submitting` is orphaned by the 30-hour rule.
   7. Left out on purpose, to be added only if the evidence asks for it: splitting a page into top/bottom halves (the 64k retry then text-layer fallback covers long pages), reconciling uncertain submits (accepting a rare double charge), several batches per night (one night is one batch, bounded by page count and bytes), and a parse-notes row in the admin UI (`parse_notes` stays in the database).
+  8. The document page's Re-ingest notice is its own sentence (`REINGEST_NOTE`), not the upload page's `NIGHTLY_NOTE` as spec 7 says: a re-ingest of an unchanged PDF runs at once, so the "new documents" framing is wrong there.
 
 ## File map
 

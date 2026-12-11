@@ -1306,7 +1306,7 @@ describe('DocumentEditorPage', () => {
     expect(JSON.parse(reingests()[1][1].body)).toEqual({ immediate: false })
     expect(
       await screen.findByText(
-        /parsed in the nightly batch \(midnight US Eastern\)/,
+        /an unchanged one re-uses its stored text and runs at once/,
       ),
     ).toBeInTheDocument()
   })

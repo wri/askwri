@@ -1,4 +1,4 @@
-import { NIGHTLY_NOTE, parseStatusLine } from '@/lib/parseStatus'
+import { NIGHTLY_NOTE, REINGEST_NOTE, parseStatusLine } from '@/lib/parseStatus'
 
 const job = (over: Record<string, unknown> = {}) => ({
   status: 'queued',
@@ -44,5 +44,8 @@ describe('parseStatusLine', () => {
 it('keeps the agreed nightly wording', () => {
   expect(NIGHTLY_NOTE).toBe(
     'New documents are parsed in the nightly batch (midnight US Eastern) at half the cost. Please check back in the morning. Use Parse now only if you need the document today.',
+  )
+  expect(REINGEST_NOTE).toBe(
+    'Re-queued. A changed PDF waits for the nightly batch (midnight US Eastern); an unchanged one re-uses its stored text and runs at once.',
   )
 })
