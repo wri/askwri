@@ -8,8 +8,11 @@ local endpoint. `AWS_ENDPOINT_URL` selects the endpoint but not the identity.
 
 `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` let the S3 client carry MinIO
 credentials explicitly, independent of the ambient AWS_* credentials Bedrock
-uses. Both must be set; a half-configured pair is ignored so a typo cannot
-silently fall back to the wrong identity.
+uses. Both must be set; a half-configured pair is ignored, which falls back to
+boto3's default chain (the ambient AWS_* keys, or the task role when deployed).
+That fallback is the pre-existing behaviour, not a guarantee: a lone
+`S3_ACCESS_KEY_ID` is a configuration error, and the resulting client signs
+with whatever the default chain resolves.
 
 Unset (deployed ECS): no explicit credentials -> boto3's default chain (task
 role), and `AWS_ENDPOINT_URL` is unset too, so this is plain S3.
