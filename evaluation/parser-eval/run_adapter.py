@@ -7,7 +7,8 @@ where score_text_layer.py and score_v2_method.py read them.
 
 Usage (repo root, search-service venv):
   search-service/venv/bin/python evaluation/parser-eval/run_adapter.py <set_dir> \
-      [--transport openrouter|anthropic|openrouter-batch] [--limit N] [--concurrency N]
+      [--transport openrouter|anthropic|openrouter-batch] [--limit N] [--concurrency N] \
+      [--batch-id ID]
 
 openrouter-batch sends the set as one nightly-style OpenRouter batch with the
 worker's own builder (worker/parsing/batch.py), so the parity gate measures
@@ -15,6 +16,8 @@ exactly what the nightly batch stores.
 
 --concurrency N (default 4) caps simultaneous real-time requests; use 1 when
 concurrent in-flight credit reservations 402.
+
+--batch-id ID collects this batch instead of submitting a new one (openrouter-batch).
 
 Keys, never printed or written to output:
   openrouter  OPENROUTER_API_KEY if set, else the login-Keychain item
@@ -47,6 +50,7 @@ ap.add_argument("set_dir", type=pathlib.Path)
 ap.add_argument("--transport", choices=["openrouter", "anthropic", "openrouter-batch"], default="openrouter")
 ap.add_argument("--limit", type=int)
 ap.add_argument("--concurrency", type=int, default=4)
+ap.add_argument("--batch-id", dest="batch_id")
 a = ap.parse_args()
 SET = a.set_dir
 manifest = json.loads((SET / "manifest.json").read_text())
@@ -138,11 +142,39 @@ def run_batch(idents: list) -> list:
             pagefiles.put(key, page.pdf)
             src = {"type": "url", "url": pagefiles.url(key)}
         items.append({"custom_id": f"p{k}", "body": policy.batch_message_params(src)})
-    created = batch_client.create(settings.parse_batch_route, items)
-    print("batch", created["id"], "submitted; polling every 60s", flush=True)
-    while (b := batch_client.get(created["id"])).get("status") not in batch_client.TERMINAL:
+    if a.batch_id:
+        batch_id = a.batch_id
+        print("batch", batch_id, "adopted; polling every 60s", flush=True)
+    else:
+        batch_id = batch_client.create(settings.parse_batch_route, items)["id"]
+        print("batch", batch_id, "submitted; polling every 60s", flush=True)
+    # OpenRouter 503s a status GET for the first seconds after a submit; the worker's
+    # own collector just waits out the next poll, so a paid batch must not be lost here.
+    failures = 0
+    while True:
+        try:
+            b = batch_client.get(batch_id)
+            failures = 0
+        except batch_client.BatchAPIError as e:
+            failures += 1
+            if failures >= 30:
+                raise
+            print("batch", batch_id, "poll failed:", e, "- retry", failures, "of 30", flush=True)
+            time.sleep(60)
+            continue
+        if b.get("status") in batch_client.TERMINAL:
+            break
         time.sleep(60)
-    results = {str(it.get("custom_id")): it for it in batch_client.results(created["id"])}
+    for attempt in range(1, 11):
+        try:
+            got = list(batch_client.results(batch_id))  # a generator: read it whole
+            break
+        except batch_client.BatchAPIError as e:
+            if attempt == 10:
+                raise
+            print("results read failed:", e, "- retry", attempt, "of 10", flush=True)
+            time.sleep(60)
+    results = {str(it.get("custom_id")): it for it in got}
     rows = []
     for cid, (ident, page) in pages.items():
         row = {"id": ident, "transport": a.transport, "policy": policy.POLICY_VERSION,
