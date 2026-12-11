@@ -1,9 +1,10 @@
 """Stage: detect document language; record on documents.
 
 LANGUAGE_MAP extends Phase 0's with Indonesian ('id') — the 2 'Bahasa' docs
-mislabeled as 'en' get corrected on re-ingest. zh text is NOT mutated here;
-Traditional->Simplified normalization happens at chunk time (embed stage) so
-document_texts keeps the original for display (capture-rich principle).
+mislabeled as 'en' get corrected on re-ingest. French, Russian and Hindi were
+added alongside it. zh text is NOT mutated here; Traditional->Simplified
+normalization happens at chunk time (embed stage) so document_texts keeps the
+original for display (capture-rich principle).
 """
 import logging
 
@@ -12,7 +13,7 @@ from worker.stages import fetch_document, stage
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED = {"en", "es", "zh", "pt", "id"}
+SUPPORTED = {"en", "es", "zh", "pt", "id", "fr", "ru", "hi"}
 
 
 def detect(text: str) -> str:
@@ -51,11 +52,24 @@ def detect(text: str) -> str:
     # (2026-07-22: docs flipped zh->en on re-ingest). A substantial CJK
     # fraction across the samples is unambiguous — no genuinely-English
     # doc is 15% CJK characters.
+    #
+    # Devanagari gets the same guard for the same reason: a Hindi report with
+    # an English cover can lose the vote [en, en, hi] the same way. Hindi prose
+    # is ~84% Devanagari characters and English prose is 0%, so the threshold
+    # is not close. This does NOT rescue a legacy-font PDF (Kruti Dev /
+    # Chanakya), whose text layer is Latin codepoints standing in for
+    # Devanagari glyphs — pypdf extracts mojibake ('Hkw–”; cgkyh ;kstukdkjksa')
+    # and no character test can see the script. That document needs a re-parse
+    # under a model backend, which reads the rendered glyphs instead
+    # (found 2026-12-11: documentsask-hin0.pdf, 224k chars, 0 Devanagari).
     sample = "".join(windows)
     if sample:
         cjk = sum(1 for c in sample if "一" <= c <= "鿿")
         if cjk / len(sample) >= 0.15:
             return "zh"
+        devanagari = sum(1 for c in sample if "\u0900" <= c <= "\u097f")
+        if devanagari / len(sample) >= 0.15:
+            return "hi"
 
     votes = [c for c in (_one(w) for w in windows) if c]
     if not votes:

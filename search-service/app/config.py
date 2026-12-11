@@ -249,6 +249,15 @@ class Settings(BaseSettings):
     # Attempts per page before the document fails (retryable HTTP, truncation,
     # empty output on a page with text). A non-retryable error stops at once.
     parse_page_attempts: int = 3
+    # pypdf's per-content-stream parsing budget (tokens: operands, operators,
+    # array/dict elements). pypdf's own default is 2_000_000, which InDesign
+    # exports blow past — they position every glyph, so one page's stream can
+    # need several million (measured 4.8M on a 22 MB stream) and
+    # the whole document failed with LimitReachedError. 20M covers the largest
+    # stream pypdf will accept at all (maximum_declared_stream_length 75 MB at
+    # the observed ~0.22 tokens/byte); the declared-length and decoding caps
+    # still bound memory independently. Raise it for a corpus that still trips.
+    parse_pypdf_stream_budget: int = 20_000_000
     # Worker-wide escape hatch: bypass the parse cache for every job. For one
     # document, use `reingest_all --ids <id> --reparse` instead.
     force_reparse: bool = False
@@ -294,6 +303,14 @@ class Settings(BaseSettings):
     # worker jobs — bulk re-ingests/re-embeds set 24 (with
     # AWS_RETRY_MODE=adaptive).
     bedrock_embed_batch_size: int = 96
+    # Tokens/min budget the bulk embed path paces itself against. On-demand
+    # embed-v4 is 150k TPM; the cross-region inference profile
+    # (us.cohere.embed-v4:0) is 300k. A single large document can exceed the
+    # on-demand bucket on its own (sample hindi document: 560 chunks = 252,058
+    # billed tokens), so embed_documents paces batches instead of relying on
+    # retries — retries only help when the burst fits the bucket. 0 disables
+    # pacing.
+    bedrock_embed_tpm: int = 150000
 
     # Bedrock placement for Cohere Rerank 3.5 (spec v3 §5): not hosted in
     # us-east-2 — call the nearest hosting region.

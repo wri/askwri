@@ -285,8 +285,8 @@ def _load_pdf_bytes(doc) -> bytes | None:
         if local.exists():
             return local.read_bytes()
     if settings.documents_s3_bucket:
-        import boto3
-        s3 = boto3.client("s3")
+        from app.s3_client import s3_client
+        s3 = s3_client()
         try:
             return s3.get_object(Bucket=settings.documents_s3_bucket, Key=doc["s3_key"])["Body"].read()
         except s3.exceptions.NoSuchKey:
@@ -298,11 +298,36 @@ def _load_pdf_bytes(doc) -> bytes | None:
 
 def _parse_pdf_pypdf(content: bytes) -> tuple[str, list]:
     from llama_index.readers.file import PDFReader
+    from pypdf import apply_configuration
+    from pypdf.errors import LimitReachedError
 
+    budget = get_settings().parse_pypdf_stream_budget
     with tempfile.NamedTemporaryFile(suffix=".pdf") as tmp:
         tmp.write(content)
         tmp.flush()
-        pages = PDFReader().load_data(tmp.name)
+        try:
+            # pypdf caps content-stream parsing at 2M tokens by default. A
+            # desktop-publishing export positions every glyph, so a single
+            # page's stream can need several million and the whole document
+            # failed with LimitReachedError (sample PDF: 4.8M tokens on a
+            # 22 MB stream). Raise the per-stream budget; pypdf's declared-
+            # length and decoding caps still bound memory independently.
+            with apply_configuration(
+                stream_parsing_work_maximum_count=budget
+            ):
+                pages = PDFReader().load_data(tmp.name)
+        except Exception as exc:
+            # llama_index retries under tenacity, so the real cause is chained.
+            # Name the knob: the bare "Reached maximum number of tokens per
+            # stream" gives an operator nothing to act on.
+            cause = exc.__cause__
+            if isinstance(cause, LimitReachedError):
+                raise RuntimeError(
+                    f"PDF content stream exceeds PARSE_PYPDF_STREAM_BUDGET="
+                    f"{budget} tokens ({cause}); raise the budget, or re-parse "
+                    "this document with PARSE_BACKEND=sonnet"
+                ) from exc
+            raise
     page_texts, boundaries, pos = [], [], 0
     for i, page in enumerate(pages):
         text = page.text.strip()

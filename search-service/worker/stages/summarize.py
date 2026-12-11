@@ -24,7 +24,11 @@ _TITLE_SCHEMA = {
     "properties": {"title_en": {"type": "string"}},
     "required": ["title_en"],
 }
-_LANG_NAMES = {"en": "English", "es": "Spanish", "zh": "Simplified Chinese", "pt": "Portuguese", "id": "Indonesian"}
+_LANG_NAMES = {
+    "en": "English", "es": "Spanish", "zh": "Simplified Chinese",
+    "pt": "Portuguese", "id": "Indonesian", "fr": "French",
+    "ru": "Russian", "hi": "Hindi",
+}
 
 
 def _summarize(text: str, title: str, lang: str, model: str) -> dict:
