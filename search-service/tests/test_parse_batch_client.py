@@ -81,6 +81,24 @@ def test_results_follow_a_next_cursor_without_has_more(calls):
     assert log[1]["params"] == {"cursor": "c2"}
 
 
+def test_results_continue_past_an_empty_page_that_has_a_cursor(calls):
+    log, replies = calls
+    replies += [Resp(200, {"object": "list", "data": [], "has_more": True, "next_cursor": "c2"}),
+                Resp(200, {"object": "list", "data": [{"custom_id": "b"}], "has_more": False,
+                           "next_cursor": None})]
+    assert [i["custom_id"] for i in batch_client.results("b1")] == ["b"]
+    assert log[1]["params"] == {"cursor": "c2"}
+
+
+def test_results_raise_when_has_more_has_no_cursor(calls):
+    """Truncating the result set silently loses pages; say so instead."""
+    log, replies = calls
+    replies.append(Resp(200, {"object": "list", "data": [{"custom_id": "a"}],
+                              "has_more": True, "next_cursor": None}))
+    with pytest.raises(batch_client.BatchAPIError, match="next_cursor"):
+        list(batch_client.results("b1"))
+
+
 def test_results_accept_a_bare_list(calls):
     log, replies = calls
     replies.append(Resp(200, [{"custom_id": "a"}]))

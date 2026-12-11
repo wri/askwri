@@ -52,15 +52,22 @@ def get(batch_id: str) -> dict:
 
 
 def results(batch_id: str):
-    """Every result item, across pages, in whatever order OpenRouter returns them."""
-    params = None
+    """Every result item, across pages, in whatever order OpenRouter returns them.
+
+    The cursor decides when to stop, not the page's payload: an empty page with a
+    cursor still has more behind it, and a page that claims more with no cursor
+    cannot be followed (raise rather than hand back a truncated set).
+    """
+    cursor = None
     while True:
-        b = _call("GET", f"{API}/{batch_id}/results", params=params, timeout=120)
-        data = b.get("data", []) if isinstance(b, dict) else b
-        yield from data
-        if not isinstance(b, dict) or not data:
+        b = _call("GET", f"{API}/{batch_id}/results",
+                  params={"cursor": cursor} if cursor else None, timeout=120)
+        if not isinstance(b, dict):
+            yield from b
             return
+        yield from b.get("data", [])
         cursor = b.get("next_cursor")
+        if b.get("has_more") and not cursor:
+            raise BatchAPIError("results page has_more with no next_cursor; the rest is unreachable")
         if not cursor:
             return
-        params = {"cursor": cursor}
