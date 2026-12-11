@@ -267,6 +267,30 @@ Note: a doc ingested while `keyword_corpus_stats` is empty (backfill never
 run) gets `sparse = NULL` and is keyword-lane-dark until the next backfill —
 the worker logs a warning when this happens.
 
+### Nightly parse batch lane
+
+To exercise the batch cycle locally rather than waiting for midnight, start the
+worker with `PARSE_BACKEND=sonnet`, `PARSE_BATCH_ENABLED=true`,
+`PARSE_BATCH_FILE_TRANSPORT=inline` (OpenRouter cannot fetch MinIO links),
+`PARSE_BATCH_POLL_MINUTES=1` and `PARSE_BATCH_SUBMIT_LOCAL=00:00` — `00:00`
+means the day's batch is always "missed", so the first loop submits at once.
+
+Inline needs a real OpenRouter key; `./scripts/with-worker-key.sh production
+<command>` runs a command with the WRI org key. The WRI account currently
+rejects the Batch API with 403 (a guardrail — see
+`docs/runbooks/pdf-parser-migration.md` §16), so the cycle can only be exercised
+with a key that has batch access.
+
+The observed cycle (`docs/research/2026-12-10-parse-batch-local-validation.md`):
+the parse stage returns `deferred` and the job parks (`awaiting_batch=true`),
+submit marks the pages `submitted`, the collector fills
+`parse_batches.billed_cost` ($0.0054 for a page the real-time path parsed for
+$0.0107), and the next claim finalizes the page from the batch reply. A
+one-page canary from `scripts.make_canary_pdf` is enough.
+
+Setting `PARSE_BATCH_ENABLED=false` (or stopping the worker) gives the
+kill-switch behaviour: parked jobs are released and parse in real time.
+
 ---
 
 ## 6. Admin lane checks
