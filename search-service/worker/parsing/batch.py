@@ -104,13 +104,16 @@ def _apportion(billed: float, weights: list) -> list:
     return [billed * w / total for w in weights]
 
 
-# A document's current pages that a batch has not finished. Oversized pages
-# never go in a batch, so a pending oversized page does not hold a job back.
+# A document's current pages that a batch has not finished and that hold its
+# job back. A submitted page always holds it. Oversized pages never go in a
+# batch, and an immediate job's pending pages are parsed in real time on the next
+# claim, so neither waits.
 _STILL_WAITING = """EXISTS (
     SELECT 1 FROM parse_pages p JOIN documents d ON d.id = p.document_id
     WHERE p.document_id = j.document_id
       AND (d.content_hash IS NULL OR p.content_hash = d.content_hash)
-      AND (p.status = 'submitted' OR (p.status = 'pending' AND NOT p.oversized)))"""
+      AND (p.status = 'submitted'
+           OR (j.parse_mode <> 'immediate' AND p.status = 'pending' AND NOT p.oversized)))"""
 
 _SELECT_PENDING = """
     SELECT p.id, p.s3_key FROM parse_pages p

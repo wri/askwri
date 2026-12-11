@@ -436,6 +436,35 @@ def test_release_with_no_documents_is_a_noop(env):
     with psycopg.connect(db) as conn:
         assert batch._release(conn, []) == 0
 
+def test_immediate_switch_releases_cap_held_pages_after_inflight_batch_returns(env):
+    batch, fake, configure, db = env
+    configure(parse_batch_max_pages=1)
+    d = seed(db, 2)
+    batch.submit(NIGHT)
+    from worker import queue
+    with psycopg.connect(db) as conn:
+        j = queue.enqueue(conn, d, parse_mode="immediate")
+    assert queue.claim_job()[0] == j
+    assert queue.defer(j) is True  # must wait for the already-paid page
+    finish_batch(fake, "or-1", [ok_item(page_ids(db, d)[0])])
+    batch.collect(NIGHT + timedelta(hours=2))
+    assert page_states(db, d) == ["returned", "pending"]
+    assert job(db, d) == ("queued", False, "immediate")
+    assert queue.claim_job()[0] == j
+
+def test_a_nightly_job_with_cap_held_pages_stays_parked(env):
+    """The same shape, still nightly: page 2 waits for the next night."""
+    batch, fake, configure, db = env
+    configure(parse_batch_max_pages=1)
+    d = seed(db, 2)
+    batch.submit(NIGHT)
+    from worker import queue
+    finish_batch(fake, "or-1", [ok_item(page_ids(db, d)[0])])
+    batch.collect(NIGHT + timedelta(hours=2))
+    assert page_states(db, d) == ["returned", "pending"]
+    assert job(db, d) == ("queued", True, "nightly")
+    assert queue.claim_job() is None
+
 
 @pytest.mark.parametrize("broken", ["an item that is not an object", "data: null"])
 def test_a_malformed_results_body_abandons_a_stale_terminal_batch(env, monkeypatch, broken):
