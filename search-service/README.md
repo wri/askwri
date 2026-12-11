@@ -200,6 +200,8 @@ Once running: http://localhost:8000/docs
 | `CITE_SUBSTITUTE_SUMMARY_PASSAGE` | `false` | Cite mode: show a real passage for documents whose best chunk is the synthetic summary node, carrying its score and tier over (issue #233). Ranking is unchanged by construction; only `content`/`page`/`chunk_id` move, for ~1% of golden-set and ~3% of cross-lingual result rows |
 | `PARSE_BACKEND` | `pypdf` | Worker parse stage: `pypdf` (text layer, validation oracle) or `sonnet` (Claude Sonnet 5.5 via OpenRouter, one page per request under `worker/parsing/policy.py` policy `p2`); any other value fails at worker startup |
 | `OPENROUTER_API_KEY` | — | Required when `PARSE_BACKEND=sonnet` (WRI org key). `parse_model`/`parse_openrouter_model` are config, not env vars — see `app/config.py` |
+| `BEDROCK_EMBED_TPM` | `150000` | Tokens/min the bulk embed path paces itself against. On-demand embed-v4 is 150k TPM, the cross-region profile 300k. A single large document can exceed the on-demand bucket on its own (sample hindi document: 560 chunks = 252,058 billed tokens), so `embed_documents` paces batches on the REAL billed count instead of relying on retries — retries only help when the burst fits the bucket. `0` disables pacing |
+| `BEDROCK_EMBED_BATCH_SIZE` | `96` | Per-call text batch for bulk embeds (Cohere API cap 96 is the ceiling). Lower to 24 for bulk re-ingests alongside `AWS_RETRY_MODE=adaptive` |
 | `BEDROCK_EMBED_MODEL_ID` | `cohere.embed-v4:0` | Bedrock invoke target for embed; set `us.cohere.embed-v4:0` (cross-region profile, 2× quota) for bulk re-embeds/re-ingests |
 
 ## Docs

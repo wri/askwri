@@ -109,8 +109,6 @@ def _save(directory: Path, name: str, obj) -> None:
 
 
 def cmd_plan(work: Path, bucket: str, ids_file: str | None) -> None:
-    import boto3
-
     from app.db import get_pool
     (work / "pdfs").mkdir(parents=True, exist_ok=True)
     ids = [l.strip() for l in Path(ids_file).read_text().splitlines() if l.strip()] if ids_file else None
@@ -124,7 +122,9 @@ def cmd_plan(work: Path, bucket: str, ids_file: str | None) -> None:
     sql += " ORDER BY content_hash, updated_at DESC"
     with get_pool().connection() as conn:
         rows = conn.execute(sql, params).fetchall()
-    s3 = boto3.client("s3")
+    from app.s3_client import s3_client
+
+    s3 = s3_client()
     docs, skipped = {}, []
     for doc_id, ext, h, key in rows:
         path = work / "pdfs" / f"{h}.pdf"

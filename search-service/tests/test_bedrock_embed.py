@@ -200,3 +200,101 @@ def test_model_name_constant():
     # document_chunks.embedding_model value (spec §8.1)
     assert be.COHERE_EMBED_MODEL_NAME == "cohere-embed-v4"
     assert be.COHERE_EMBED_DIMENSION == 1536
+
+
+# --- token pacing ---------------------------------------------------------
+
+def test_embed_tpm_setting_defaults_to_on_demand_bucket(monkeypatch):
+    """The pacer's budget must default to the ON-DEMAND bucket (150k), the
+    smaller of the two — pacing against the larger cross-region figure would
+    still throttle on the default model id."""
+    from app.config import Settings
+
+    monkeypatch.delenv("BEDROCK_EMBED_TPM", raising=False)
+    settings = Settings(_env_file=None)
+    assert settings.bedrock_embed_tpm == 150000
+
+
+def test_pacer_disabled_at_zero_budget():
+    """BEDROCK_EMBED_TPM=0 must not sleep at all (tests, provisioned throughput)."""
+    import app.bedrock_embed as be
+
+    pacer = be._TokenPacer(0)
+    pacer.record(10_000_000)
+    start = __import__("time").monotonic()
+    pacer.wait_for(10_000_000)
+    assert __import__("time").monotonic() - start < 0.1
+
+
+def test_pacer_blocks_when_window_is_full(monkeypatch):
+    """A full window must make the next batch wait rather than fire — this is
+    the ask-hin0 failure: 6 back-to-back batches of ~43k tokens against a
+    150k/min bucket."""
+    import app.bedrock_embed as be
+
+    now = [0.0]
+    slept = []
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        now[0] += seconds          # advance the fake clock, so the loop exits
+
+    monkeypatch.setattr(be.time, "sleep", fake_sleep)
+    monkeypatch.setattr(be.time, "monotonic", lambda: now[0])
+    pacer = be._TokenPacer(150_000)
+    pacer.record(140_000)
+    pacer.wait_for(43_000)          # 140k + 43k > 150k -> must wait
+    assert slept, "a batch that would overflow the window must sleep"
+    assert slept[0] > 0
+
+
+def test_pacer_allows_batch_that_fits(monkeypatch):
+    import app.bedrock_embed as be
+
+    slept = []
+    monkeypatch.setattr(be.time, "sleep", lambda s: slept.append(s))
+    monkeypatch.setattr(be.time, "monotonic", lambda: 0.0)
+    pacer = be._TokenPacer(150_000)
+    pacer.record(50_000)
+    pacer.wait_for(43_000)          # 50k + 43k < 150k -> no wait
+    assert not slept
+
+
+def test_embed_documents_paces_and_records_real_tokens(monkeypatch):
+    """embed_documents must feed the pacer the REAL billed count from the
+    response header, not the chars/4 estimate (ask-hin0: 484k chars estimated
+    at 121k tokens, actually billed 252,058)."""
+    import app.bedrock_embed as be
+
+    class _PacedStub:
+        def __init__(self):
+            self.calls = []
+
+        def invoke_model(self, modelId, body, **kw):
+            payload = json.loads(body)
+            self.calls.append(len(payload["texts"]))
+            return {
+                "body": _StubStream(json.dumps(
+                    {"embeddings": {"float": [[0.5] * 1536
+                                              for _ in payload["texts"]]}}
+                )),
+                "ResponseMetadata": {"HTTPHeaders": {
+                    "x-amzn-bedrock-input-token-count": "42902"}},
+            }
+
+    stub = _PacedStub()
+    monkeypatch.setattr(be, "get_client", lambda: stub)
+    monkeypatch.setenv("BEDROCK_EMBED_BATCH_SIZE", "96")
+    monkeypatch.setenv("BEDROCK_EMBED_TPM", "100000000")   # non-zero: still records
+    from app.config import get_settings
+    get_settings.cache_clear()
+    be._pacer = None
+
+    vectors = be.embed_documents([f"text {i}" for i in range(200)])
+    assert len(vectors) == 200
+    assert stub.calls == [96, 96, 8]
+    # The pacer saw the header value, not an estimate.
+    assert be._get_pacer()._window, "real billed tokens must be recorded"
+    assert sum(t for _, t in be._get_pacer()._window) == 3 * 42902
+    get_settings.cache_clear()
+    be._pacer = None

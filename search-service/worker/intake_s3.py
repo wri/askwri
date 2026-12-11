@@ -106,10 +106,10 @@ def _sweep_local(intake_dir: Path) -> bool:
 
 
 def _sweep_s3() -> bool:
-    import boto3
+    from app.s3_client import s3_client
 
     settings = get_settings()
-    s3 = boto3.client("s3")
+    s3 = s3_client()
     bucket = settings.documents_s3_bucket
     # Collect the full listing first (paginate), then process. Paginating while
     # mutating the listing (deleting processed objects) makes continuation tokens
