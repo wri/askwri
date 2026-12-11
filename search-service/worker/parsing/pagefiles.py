@@ -19,8 +19,12 @@ def _local(key: str) -> Path:
 
 
 def _s3():
-    import boto3
-    return boto3.client("s3")
+    # app.s3_client, not boto3.client: local dev runs this in the same process
+    # as Bedrock, which needs REAL AWS credentials exported in the shell. A bare
+    # boto3.client("s3") would sign MinIO requests with those real keys and fail
+    # InvalidAccessKeyId. The factory prefers S3_* (MinIO) when both are set.
+    from app.s3_client import s3_client
+    return s3_client()
 
 
 def put(key: str, data: bytes) -> None:
