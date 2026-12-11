@@ -6,7 +6,8 @@ enqueue); status transitions: queued -> running -> queued (next stage) ...
 -> done | needs_review | error.
 A deferred parse (`defer`) waits in queued with awaiting_batch=true; the claim
 skips it until worker/parsing/batch.py or an admin 'Re-ingest now' clears the
-flag.
+flag. A re-upload of the document also clears it (a new content_hash has no
+pages in the batch, so nothing else ever would).
 """
 import logging
 import uuid
@@ -45,6 +46,12 @@ def enqueue(conn, document_id, model_versions: dict | None = None, parse_mode: s
     parse_mode='immediate' on an already-open job switches it: the parse stage
     reads the mode off the running job, so the switch has to land here.
 
+    An existing open job is also released from the nightly batch: a re-upload of
+    changed content returns this job, and the batch only ever selects pages
+    matching the document's CURRENT content_hash, so a job parked for the old
+    one would wait forever. Clearing the flag is safe — the parse stage
+    re-evaluates on the next claim and re-defers if pages are still outstanding.
+
     The switch reaches the parse stage only. A job that has already completed
     'parse' is not interrupted: it publishes the text it already has, and the
     document is parsed again only by a later ingest.
@@ -65,12 +72,14 @@ def enqueue(conn, document_id, model_versions: dict | None = None, parse_mode: s
         (document_id,),
     ).fetchone()
     if existing:
-        if parse_mode == "immediate":
-            # "Parse now" on a document already waiting for the batch: clear
-            # awaiting_batch or the claim would keep skipping it.
-            conn.execute("""UPDATE ingestion_jobs
-                            SET parse_mode = 'immediate', awaiting_batch = false, updated_at = now()
-                            WHERE id = %s""", (existing[0],))
+        conn.execute(
+            """UPDATE ingestion_jobs
+               SET awaiting_batch = false, updated_at = now(),
+                   parse_mode = CASE WHEN %s::text = 'immediate' THEN 'immediate'
+                                     ELSE parse_mode END
+               WHERE id = %s""",
+            (parse_mode, existing[0]),
+        )
         return existing[0]
     # The open job that blocked the INSERT finished between the INSERT and the
     # SELECT — retry the INSERT once.

@@ -501,6 +501,27 @@ class TestWorkerQueue:
         assert self._job(worker_test_db, j) == ("queued", None, 0, False)
         assert queue.claim_job()[0] == j
 
+    def test_a_reupload_of_changed_content_releases_the_parked_job(self, worker_test_db):
+        """intake_s3's ON CONFLICT updates documents.content_hash and returns the
+        open job unchanged. Nothing else clears awaiting_batch for the new hash
+        (the batch only selects pages matching it), so enqueue must."""
+        from worker import queue
+        with psycopg.connect(worker_test_db) as conn:
+            d = _insert_document(conn)
+            conn.execute("UPDATE documents SET content_hash = 'old' WHERE id = %s", (d,))
+            j = queue.enqueue(conn, d)
+            conn.execute("UPDATE ingestion_jobs SET awaiting_batch = true WHERE id = %s", (j,))
+            conn.execute("""INSERT INTO parse_pages (document_id, content_hash, page_number, s3_key)
+                            VALUES (%s, 'old', 1, 'k')""", (d,))
+            conn.commit()
+        assert queue.claim_job() is None                       # parked behind the batch
+        with psycopg.connect(worker_test_db) as conn:
+            conn.execute("UPDATE documents SET content_hash = 'new' WHERE id = %s", (d,))
+            assert queue.enqueue(conn, d) == j
+            conn.commit()
+        assert self._job(worker_test_db, j) == ("queued", None, 0, False)
+        assert queue.claim_job()[0] == j
+
     def test_deferred_outcome_parks_the_job(self, worker_test_db, monkeypatch):
         from worker import queue
         from worker.main import process_one_job
