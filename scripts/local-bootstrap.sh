@@ -67,9 +67,11 @@ CATALOG_SOURCE=postgres
 SEARCH_SERVICE_URL=http://127.0.0.1:8000
 # S3 -> local MinIO (docker-compose.local.yml). Console: http://localhost:9001
 # Host port 9002 (not 9000 — a Windows process can hold 9000 under WSL2).
+# S3_* carries the MinIO identity so real AWS creds can stay exported for
+# Bedrock in the same shell (see search-service/app/s3_client.py).
 AWS_ENDPOINT_URL=http://localhost:9002
-AWS_ACCESS_KEY_ID=local-askwri
-AWS_SECRET_ACCESS_KEY=local-askwri-secret
+S3_ACCESS_KEY_ID=local-askwri
+S3_SECRET_ACCESS_KEY=local-askwri-secret
 AWS_REGION=us-east-2
 DOCUMENTS_S3_BUCKET=askwri-data
 DOCUMENTS_S3_PREFIX=
@@ -110,9 +112,13 @@ DOCUMENTS_LOCAL_DIR=./data
 CACHE_DIR=./data/cache
 # S3 -> local MinIO (docker-compose.local.yml). Host port 9002 (not 9000 —
 # a Windows process can hold 9000 under WSL2).
+# S3_* (not AWS_*) carries the MinIO identity: the worker needs REAL AWS creds
+# for Bedrock in the same process, and boto3 resolves both from AWS_*. With
+# real keys exported, every MinIO call fails InvalidAccessKeyId. app/s3_client.py
+# prefers S3_* when both are set, so the two identities coexist.
 AWS_ENDPOINT_URL=http://localhost:9002
-AWS_ACCESS_KEY_ID=local-askwri
-AWS_SECRET_ACCESS_KEY=local-askwri-secret
+S3_ACCESS_KEY_ID=local-askwri
+S3_SECRET_ACCESS_KEY=local-askwri-secret
 AWS_REGION=us-east-2
 DOCUMENTS_S3_BUCKET=askwri-data
 # DOCUMENTS_S3_PREFIX stays at its 'documents/' default: the worker records the

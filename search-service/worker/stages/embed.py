@@ -213,8 +213,11 @@ def run(document_id):
         model = get_settings().embedding_model
         dimension = EMBEDDING_DIMENSIONS[model]
         contents = [n.get_content(metadata_mode=MetadataMode.EMBED) for n in nodes]
+        # chars/4 is a poor token estimate (sample hindi document measured 1.9 chars/token,
+        # so it under-reported 257k billed tokens as ~73k). Log the size, and
+        # let bedrock_embed log the REAL billed count after the calls.
         logger.info(f"embed {doc['external_id']}: {len(nodes)} chunks, "
-                    f"~{sum(len(n.text) for n in nodes)//4} tokens to {model}")
+                    f"{sum(len(c) for c in contents)} chars to {model}")
         if model == "cohere-embed-v4":
             vectors = _embed_texts_bedrock(contents)
         else:
