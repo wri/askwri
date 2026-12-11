@@ -1,4 +1,5 @@
 import contextlib
+import uuid
 
 import pytest
 
@@ -39,6 +40,46 @@ def test_sweep_passes_the_objects_parse_mode(monkeypatch, metadata, mode):
                         lambda conn, filename, content, parse_mode="nightly": seen.append(parse_mode) or "new")
     assert intake_s3._sweep_s3() is True
     assert seen == [mode]
+
+
+def _duplicate_conn(doc_id, audit):
+    """A connection whose dedup lookup finds doc_id; audit collects the rows."""
+    class R:
+        def __init__(self, row):
+            self._row = row
+
+        def fetchone(self):
+            return self._row
+
+    class Conn:
+        def execute(self, sql, params=None):
+            if "content_hash = %s" in sql:
+                return R((doc_id, "ext-a"))
+            if "INSERT INTO audit_log" in sql:
+                audit.append(params[0].obj)
+            return R(None)
+
+    return Conn()
+
+
+def test_a_duplicate_upload_with_parse_now_switches_its_open_job(monkeypatch):
+    """'Parse now' on an already-ingested PDF must not be swallowed by the dedup."""
+    doc_id, calls, audit = uuid.uuid4(), [], []
+    monkeypatch.setattr(intake_s3.queue, "enqueue",
+                        lambda conn, d, parse_mode="nightly": calls.append((d, parse_mode)))
+
+    assert intake_s3._register(_duplicate_conn(doc_id, audit), "a.pdf", b"%PDF",
+                               parse_mode="immediate") == "duplicate"
+    assert calls == [(doc_id, "immediate")]
+    assert audit[0]["result"] == "duplicate_skipped" and audit[0]["parse_mode"] == "immediate"
+
+
+def test_a_duplicate_upload_without_parse_now_enqueues_nothing(monkeypatch):
+    calls = []
+    monkeypatch.setattr(intake_s3.queue, "enqueue", lambda *a, **kw: calls.append(a))
+
+    assert intake_s3._register(_duplicate_conn(uuid.uuid4(), []), "a.pdf", b"%PDF") == "duplicate"
+    assert calls == []
 
 
 def test_register_enqueues_with_the_mode(monkeypatch):

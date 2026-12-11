@@ -26,14 +26,23 @@ def _register(conn, filename: str, content: bytes, parse_mode: str = "nightly") 
     """Returns 'new' | 'duplicate'. Inserts documents+job+audit when new."""
     content_hash = hashlib.sha256(content).hexdigest()
     dup = conn.execute(
-        "SELECT external_id FROM documents WHERE content_hash = %s", (content_hash,)
+        "SELECT id, external_id FROM documents WHERE content_hash = %s", (content_hash,)
     ).fetchone()
     if dup:
-        logger.info(f"intake: {filename} duplicates {dup[0]} — skipping")
+        dup_id, dup_external = dup
+        logger.info(f"intake: {filename} duplicates {dup_external} — skipping")
+        after = {"intake": filename, "result": "duplicate_skipped", "of": dup_external}
+        if parse_mode == "immediate":
+            # "Parse now" on an already-ingested PDF: the documents row exists, so
+            # switch its open job (or open one) instead of registering a new
+            # document. Without this the sweep drops the object and the request
+            # leaves no trace beyond this audit row's parse_mode.
+            queue.enqueue(conn, dup_id, parse_mode=parse_mode)
+            after["parse_mode"] = parse_mode
         conn.execute(
             """INSERT INTO audit_log (source, action, entity_type, after)
                VALUES ('system', 'import', 'documents', %s)""",
-            (Jsonb({"intake": filename, "result": "duplicate_skipped", "of": dup[0]}),),
+            (Jsonb(after),),
         )
         return "duplicate"
 
