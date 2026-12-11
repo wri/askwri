@@ -20,19 +20,39 @@ services:
       retries: 30
 
   askwri-minio:
-    image: minio/minio
+    # Docker Hub's minio/minio and quay.io/minio/minio are no longer pullable
+    # (404 / 401 as of 2026-12); this GHCR mirror is the same server build and
+    # also bundles the `mc` client the bootstrap uses to seed the bucket.
+    # Pinned to the mirror's newest release tag (not `latest`) so local setups
+    # stay reproducible. Bump by listing tags:
+    #   curl -s "https://ghcr.io/token?scope=repository:coollabsio/minio:pull&service=ghcr.io"
+    # then GET https://ghcr.io/v2/coollabsio/minio/tags/list with that token.
+    image: ghcr.io/coollabsio/minio:RELEASE.2025-10-15T17-29-55Z
     container_name: askwri-minio
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: local-askwri
       MINIO_ROOT_PASSWORD: local-askwri-secret
     ports:
-      - '127.0.0.1:9000:9000' # S3 API
+      # Host port 9002, not 9000: under WSL2 a Windows process can hold
+      # 127.0.0.1:9000, which makes Docker silently drop the binding (the
+      # container starts "healthy" but nothing is published). The container
+      # port stays 9000 so the healthcheck and the bootstrap's mc seed are
+      # unaffected. AWS_ENDPOINT_URL in the .env.local files must use 9002.
+      - '127.0.0.1:9002:9000' # S3 API
       - '127.0.0.1:9001:9001' # web console
     volumes:
       - askwri-minio-data:/data
     healthcheck:
-      test: ['CMD', 'curl', '-f', 'http://localhost:9000/minio/health/live']
+      # No curl/wget in this image (RHEL UBI base) — probe with bash's /dev/tcp.
+      # `$$line` is escaped so compose doesn't interpolate it.
+      test:
+        [
+          'CMD',
+          'bash',
+          '-c',
+          'exec 3<>/dev/tcp/localhost/9000; printf "GET /minio/health/live HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3; read -r line <&3; case "$$line" in *"200"*) exit 0;; *) exit 1;; esac',
+        ]
       interval: 2s
       timeout: 3s
       retries: 30

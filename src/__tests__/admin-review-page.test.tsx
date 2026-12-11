@@ -74,12 +74,22 @@ const mockHealth = {
   },
 }
 
-const setupFetchMock = (actionOverrides: Record<string, any> = {}) => {
+const setupFetchMock = (
+  actionOverrides: Record<string, any> = {},
+  queueItems: any[] = mockItems,
+  judgedItems: any[] = [],
+) => {
   const fetchMock = jest.fn((url: string) => {
     if (url === '/api/admin/review-queue') {
       return Promise.resolve({
         ok: true,
-        json: () => Promise.resolve({ ok: true, items: mockItems }),
+        json: () => Promise.resolve({ ok: true, items: queueItems }),
+      })
+    }
+    if (url === '/api/admin/review-queue?view=judge') {
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({ ok: true, items: judgedItems }),
       })
     }
     if (url === '/api/admin/corpus-health') {
@@ -284,5 +294,58 @@ describe('ReviewQueuePage (jsdom)', () => {
       name: /Start reviewing \(3\)/,
     })
     expect(link).toHaveAttribute('href', '/admin/documents/d1')
+  })
+
+  it('shows the judge verdict in Why flagged', async () => {
+    setupFetchMock({}, [
+      {
+        ...mockItems[0],
+        extractionConfidence: 0.9,
+        judge: {
+          score: 0.4,
+          threshold: 0.7,
+          promoted: false,
+          error: null,
+          fields: { title: { p: 0.4 }, authors: { p: 0.9 } },
+        },
+      },
+    ])
+    renderPage()
+
+    expect(
+      await screen.findByText('Judge: Title p=0.40 (threshold 0.70)'),
+    ).toBeInTheDocument()
+  })
+
+  it('lists judge-promoted documents weakest first', async () => {
+    setupFetchMock({}, mockItems, [
+      {
+        id: 'p1',
+        externalId: 'ext-p1',
+        title: 'Promoted Doc',
+        language: 'fr',
+        judge: {
+          score: 0.71,
+          threshold: 0.7,
+          promoted: true,
+          error: null,
+          fields: { title: { p: 0.95 }, authors: { p: 0.71 } },
+        },
+        promotedAt: '2026-01-05T00:00:00Z',
+      },
+    ])
+    renderPage()
+
+    expect(
+      await screen.findByRole('heading', {
+        name: 'Judge-promoted, not human-checked (1)',
+      }),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Promoted Doc' })).toHaveAttribute(
+      'href',
+      '/admin/documents/p1',
+    )
+    expect(screen.getByText('0.71')).toBeInTheDocument()
+    expect(screen.getByText('Authors (0.71)')).toBeInTheDocument()
   })
 })

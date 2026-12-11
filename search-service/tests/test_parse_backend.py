@@ -1,7 +1,9 @@
-"""parse_backend is validated at startup and dispatches to the right parser.
+"""parse_backend is validated at startup; the pypdf backend is the text-layer parser.
 
 Contract: _parse_pdf(content) -> (full_text, page_boundaries), boundaries
-[{"page": N, "end_pos": P}] with the ORIGINAL document's page numbers.
+[{"page": N, "end_pos": P}] with the ORIGINAL document's page numbers. The
+sonnet backend no longer dispatches from _parse_pdf: it goes page by page
+through worker.parsing.document.parse_with_pages (_parse_sonnet).
 """
 import pytest
 from pydantic import ValidationError
@@ -28,12 +30,14 @@ def test_unknown_backend_is_rejected_at_startup():
         Settings(parse_backend="mistral")
 
 
-def test_sonnet_branch_dispatches_to_the_policy_parser(monkeypatch):
+def test_sonnet_goes_through_the_page_pipeline(monkeypatch):
+    from worker.parsing import document
     from worker.stages import parse
-    monkeypatch.setenv("PARSE_BACKEND", "sonnet")
-    monkeypatch.setattr("worker.parsing.document.parse_document",
-                        lambda content: ("page one", [{"page": 1, "end_pos": 8}]))
-    assert parse._parse_pdf(b"%PDF-") == ("page one", [{"page": 1, "end_pos": 8}])
+    seen = []
+    monkeypatch.setattr(document, "parse_with_pages",
+                        lambda doc, mode, load: seen.append((doc["id"], mode)) or "deferred")
+    assert parse._parse_sonnet({"id": "d1"}, "nightly") == "deferred"
+    assert seen == [("d1", "nightly")]
 
 
 def test_pypdf_branch_untouched_by_default(monkeypatch):
@@ -53,3 +57,51 @@ def test_stamp_names_model_and_policy_version(monkeypatch):
     monkeypatch.setenv("PARSE_BACKEND", "pypdf")
     get_settings.cache_clear()
     assert parse._parse_model(get_settings()) == ""
+
+
+def test_metadata_model_call_releases_the_parse_connection(monkeypatch):
+    import contextlib
+    from worker import queue
+    from worker.stages import parse
+
+    held, observed, writes = [], [], []
+
+    class Conn:
+        rowcount = 1
+
+        def execute(self, sql, params=None):
+            writes.append((sql, params))
+            return self
+
+        def fetchone(self):
+            return [None] * len(parse._EXTRACT_FIELDS)
+
+        def fetchall(self):
+            return []
+
+        def transaction(self):
+            return contextlib.nullcontext()
+
+    class Pool:
+        @contextlib.contextmanager
+        def connection(self):
+            held.append(True)
+            try:
+                yield Conn()
+            finally:
+                held.pop()
+
+    doc = {"id": "d", "external_id": "ext", "content_hash": "h"}
+    monkeypatch.setattr(parse, "get_pool", Pool)
+    monkeypatch.setattr(parse, "fetch_document", lambda c, d: doc)
+    monkeypatch.setattr(parse, "_cached_parse", lambda c, d: ("cached text", [], "sonnet", "m"))
+    monkeypatch.setattr(queue, "parse_mode_for", lambda c, d: "immediate")
+
+    def extract(*args):
+        observed.append(len(held))
+        return {"title": "Extracted title"}
+
+    monkeypatch.setattr(parse, "_extract_metadata_llm", extract)
+    assert parse.run("d") is None
+    assert any(params == ("Extracted title", "d") for _, params in writes)
+    assert observed == [0], "metadata extraction must not hold a pooled connection"

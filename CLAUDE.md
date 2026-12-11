@@ -21,14 +21,14 @@ whole push, not each commit, so any non-docs file in the push deploys. `307d930`
 `76a9ae9` deployed because their pushes carried `evaluation/` result JSON
 (re-checked 2026-12-03; an earlier note here called them docs-only, which was wrong).
 
-**Pushing to `main` or `production` deploys PRODUCTION immediately — no promotion
-step, no approval gate.** Merging a PR whose base is `main` *is* a production
-deploy (GitHub fires `deploy-production.yml` on any non-docs push within seconds).
-Never target `main` with a PR, and never push or sync it, unless releasing to
-production is the explicit intent — releases go through the `production` branch
-per the runbook. Trap edge to know: docs-only pushes (`.md`, `docs/**`) deploy
-*nothing* on either branch, so a "safe-looking" main push can hide the fact that
-the next code push there ships straight to prod.
+**Pushing to `production` deploys PRODUCTION immediately — no promotion step, no
+approval gate.** `deploy-production.yml` triggers on `production` only (`main` was
+removed from the trigger on 2026-10-02, `072ab6a`), so a push or a merge to `main`
+deploys nothing today — but `main` is stale and is no release path, so still never
+target it with a PR and never push or sync it. Releases are `qa` → `production` per
+the runbook. Trap edge to know: docs-only pushes (`.md`, `docs/**`) deploy
+*nothing*, so a "safe-looking" push can hide the fact that the next code push
+ships straight to prod.
 
 **Releasing to production? Read `docs/runbooks/production-release.md` first, start to
 finish.** It is the standing procedure: branch reconciliation, pending-ops discovery,
@@ -100,9 +100,14 @@ flow; it was removed in #498 and README now points at the release runbook.
 - Write ownership: app tier owns relational tables (`documents`, `document_summaries`, `tags`,
   `document_tags`, `collections`, `document_collections`, `ingestion_jobs`, `users`, `audit_log`).
   The Python side (search-service / ingestion worker) owns `document_chunks`, `document_texts`,
-  `document_summaries` (worker-generated), `keyword_vocab` (raw SQL), and may also write
-  `documents` (draft rows + status/language/title_en/extraction_confidence updates),
+  `parse_pages` and `parse_batches` (the page store and nightly batch),
+  `document_summaries` (worker-generated), `keyword_vocab` (raw SQL),
+  `metadata_judgments` (judge stage, append-only), and may also write
+  `documents` (draft rows + status/language/title_en/extraction_confidence updates, and
+  `verified_by='judge'` on a judge promotion),
   `document_tags` (`source='llm'` only), `ingestion_jobs`, and `audit_log`.
+  The app tier may set `ingestion_jobs.parse_mode` and clear `awaiting_batch` (Re-ingest
+  now); only the worker's `queue.defer` sets `awaiting_batch`.
   Never modify `document_tags` rows with `source='human'` or `source='external'`.
   One owner per domain; two-writer tables are managed by precedence invariants.
 - Path alias `@/*` → `src/*`.
@@ -121,6 +126,10 @@ Worker parse: `PARSE_BACKEND` (`pypdf`|`sonnet`) and `OPENROUTER_API_KEY`
 (required for `sonnet` — the WRI org key); the parser model lives in
 `search-service/app/config.py`, and a deliberate re-parse is
 `reingest_all --ids … --reparse`.
+Nightly parse batch: `PARSE_BATCH_ENABLED` (`false` default: every job parses in real time;
+it is also the kill switch), `PARSE_BATCH_FILE_TRANSPORT` (`url`|`inline`),
+`PARSE_BATCH_MAX_PAGES`; the rest are in `app/config.py`. Operations:
+`docs/runbooks/pdf-parser-migration.md` §16.
 Admin auth: `SESSION_SECRET` (>= 32 chars, required for `/admin`), `ADMIN_API_TOKEN` (optional bearer).
 Assistant-facing search: `MCP_SHARED_KEY` — the shared key for `/api/mcp`. Empty means
 that endpoint refuses everything. See `docs/runbooks/askwri-mcp-connector.md`.
@@ -137,7 +146,9 @@ deploy-day reference.
 | `.env.test.local` | Jest only — `NODE_ENV=test` makes Next.js skip `.env.local` |
 | `search-service/.env.local` | pydantic Settings (`app/config.py`) AND `app/env.py` → `os.environ` (boto3 reads the process env, not Settings) |
 
-S3 locally = MinIO (`AWS_ENDPOINT_URL=http://localhost:9000`, console :9001).
+S3 locally = MinIO (`AWS_ENDPOINT_URL=http://localhost:9002`, console :9001).
+Host port 9002, not 9000: under WSL2 a Windows process can hold 9000 and
+docker silently drops the binding.
 Testing the worker's S3 intake lane requires `INTAKE_LOCAL_DIR` to be UNSET.
 Worker e2e PDFs: generate with `scripts.make_canary_pdf` (content-hash dedup
 rejects re-dropped identical files).

@@ -12,6 +12,12 @@ describe('Admin guide page', () => {
     expect(screen.getByText(/who last set each field/i)).toBeInTheDocument()
   })
 
+  it('explains the nightly parse batch', () => {
+    render(<GuidePage />)
+    expect(screen.getAllByText(/nightly batch/i).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(/Re-ingest now/).length).toBeGreaterThan(0)
+  })
+
   it('renders every status from the shared glossary', () => {
     render(<GuidePage />)
     for (const s of [

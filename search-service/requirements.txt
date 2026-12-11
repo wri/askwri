@@ -242,6 +242,8 @@ pypdf==6.21.4
     # via
     #   -r requirements.in
     #   llama-index-readers-file
+pypdfium2==5.15.2
+    # via -r requirements.in
 pystemmer==2.2.0.3
     # via llama-index-retrievers-bm25
 python-dateutil==2.9.0.post0

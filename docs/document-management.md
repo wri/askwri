@@ -47,7 +47,7 @@ Per design §20 lean-core cut:
 
 ## 3. Schema — Phase 0's 11 tables
 
-Phase 0 migration history (TypeORM raw-SQL under `src/db/migrations/`): `1781280000000` (initial 11 tables), `1781290000000` (`corpus_order` column + index), `1781300000000` (open-job unique index + FK cascade), `1781310000000` (keyword-lane tables), `1781320000000` (authors/url/date_published columns, title/summary data fixes, content-hash dedup index, drops dead `abstract`), `1781330000000` (`metadata_source` provenance), `1781340000000` (`metadata_source` key normalization). That is not the whole set — 27 migrations exist; run `ls src/db/migrations/` for the authoritative list. Tables added after Phase 0 are covered where they are used rather than here: keyword lane `keyword_vocab`/`keyword_corpus_stats` (§5), `document_relations` (§12), and the topic-taxonomy set `tag_aliases`/`tag_embeddings`/`reclassify_jobs` plus the `tags` extensions (`parent_tag_id`, `description`, `needs_reembed`, migration `1787160000000`) in [admin-guide.md](admin-guide.md) §2.1. `search_vocab` (migration `1787480000000`) is query-expansion support — Python-owned, retrieval workstream, not DMS metadata.
+Phase 0 migration history (TypeORM raw-SQL under `src/db/migrations/`): `1781280000000` (initial 11 tables), `1781290000000` (`corpus_order` column + index), `1781300000000` (open-job unique index + FK cascade), `1781310000000` (keyword-lane tables), `1781320000000` (authors/url/date_published columns, title/summary data fixes, content-hash dedup index, drops dead `abstract`), `1781330000000` (`metadata_source` provenance), `1781340000000` (`metadata_source` key normalization). That is not the whole set — 29 migrations exist; run `ls src/db/migrations/` for the authoritative list. Tables added after Phase 0 are covered where they are used rather than here: keyword lane `keyword_vocab`/`keyword_corpus_stats` (§5), `document_relations` (§12), and the topic-taxonomy set `tag_aliases`/`tag_embeddings`/`reclassify_jobs` plus the `tags` extensions (`parent_tag_id`, `description`, `needs_reembed`, migration `1787160000000`) in [admin-guide.md](admin-guide.md) §2.1. `search_vocab` (migration `1787480000000`) is query-expansion support — Python-owned, retrieval workstream, not DMS metadata.
 
 ### Write ownership rule
 
@@ -127,7 +127,7 @@ This matters because `document_chunks.node_metadata` — and therefore every fie
 | `sparse` (default) | No BM25 build; sparse vectors already in `document_chunks.sparse` | Per-query SQL with `WHERE status='searchable'` filter; requires `build_sparse_keyword.py` to have run |
 | `memory` | Hydrates `BM25Retriever` from Postgres chunk rows at boot or `/reindex` | In-memory lookup; stale until next boot or `/reindex` |
 
-Under `KEYWORD_BACKEND=sparse`, the `/reindex` endpoint no longer rebuilds the BM25 index. It refreshes in-memory passage-context texts and metadata (build-then-swap, ~11 s) used for answer synthesis — the admin promote route calls it on every flip to `searchable`, and the worker publish stage calls it only when restoring a re-ingested previously-searchable doc (retrying once on `409 already_running`; issue #310 removed the auto-publish path).
+Under `KEYWORD_BACKEND=sparse`, the `/reindex` endpoint no longer rebuilds the BM25 index. It refreshes in-memory passage-context texts and metadata (build-then-swap, ~11 s) used for answer synthesis — the admin promote route calls it on every flip to `searchable`, the worker publish stage calls it only when restoring a re-ingested previously-searchable doc, and the judge stage calls it when it promotes (retrying once on `409 already_running`; issue #310 removed the worker's own auto-publish path, which is now the judge stage's alone).
 
 **English handles (`SPARSE_EN_HANDLES`, default `false` — cross-lingual, 2026-07-26):** when on, both sparse write sites (`scripts/build_sparse_keyword.py` and the worker embed stage) append English handle text to the **sparse tokenization string only** for `language != 'en'` docs: `documents.title_en` per chunk (skipped when it equals the indexed title after normalization — most zh docs) plus the curated English `long` summary on the summary chunk. Dense embeddings, stored chunk text, `node_metadata`, and `/query` are untouched; nothing on the query path reads the flag. The flag must be set consistently in the backfill shell AND the ingestion-worker env (two deploy surfaces) or the next re-ingest strips the handles. Rollback: flag off + one rebuild restores byte-identical sparse vectors (`keyword_vocab` keeps residual zero-weight rows — harmless). `scripts/sparse_parity_check.py` refuses to run flag-on (stored vectors intentionally diverge from raw-text BM25). Gate record: `docs/plans/2026-07-26-sparse-en-handles-gate-results.md`; design: `docs/plans/2026-07-26-sparse-lane-english-handles-design.md`.
 
@@ -205,7 +205,7 @@ The original Phase 1 prediction in this section was partially wrong. Actual outc
 
 ### 10.1 Overview
 
-Phase 1 ships a persistent ingestion worker (`search-service/worker/`) that drives every new document through a six-stage pipeline: parse → language → summarize → classify → embed → publish. Two intake paths feed it: S3/local file drop and a CSV import API.
+Phase 1 ships a persistent ingestion worker (`search-service/worker/`) that drives every new document through a seven-stage pipeline: parse → language → summarize → classify → embed → publish → judge (`STAGE_ORDER` in `search-service/worker/stages/__init__.py`). Two intake paths feed it: S3/local file drop and a CSV import API.
 
 ### 10.2 Intake paths
 
@@ -238,7 +238,7 @@ queued → running → queued (next stage) → … → done | needs_review | err
 ```
 
 - The worker polls with `SELECT … FOR UPDATE SKIP LOCKED ORDER BY created_at` (oldest first).
-- On stage success: `stage` is updated to the completed stage, `status` reset to `queued` for the next stage (or `done` after publish).
+- On stage success: `stage` is updated to the completed stage, `status` reset to `queued` for the next stage (or `done` after judge, the last stage).
 - On stage failure: same stage is requeued with `attempts+1`. After `WORKER_MAX_ATTEMPTS` (default 3) failures the job moves to `status='error'`.
 - `--once` flag: runs one intake sweep and one job-stage step, then exits. Useful for local iteration and smoke tests (run repeatedly until the job reaches `done`).
 - Stale-job reaper: each poll cycle requeues `running` jobs idle longer than `worker_reap_minutes` (default 15) — recovers jobs orphaned by a worker crash or deploy-time task replacement.
@@ -247,23 +247,46 @@ queued → running → queued (next stage) → … → done | needs_review | err
 
 | Stage | What it does |
 |---|---|
-| **parse** | Dispatches on `PARSE_BACKEND` — `pypdf` (default — PDFReader/LlamaIndex text layer, the validation oracle) or `sonnet` (Claude Sonnet 5.5 via OpenRouter, one page per request under `worker/parsing/policy.py` policy `p2`). `PARSE_BACKEND` is a validated Literal: any other value fails at worker startup (before 2026-12 an unknown value silently fell through to pypdf). Mistral OCR — the ratified Phase C parser of 2026-07 — has been removed; its rows live on as data (see the re-use rule below). Selected per-environment via worker env. Deployment intent: production uses `sonnet` with the WRI org OpenRouter key; qa uses `pypdf` until that key exists. Writes `document_texts` (`full_text`, `page_boundaries`). Sets document `status='processing'`. Falls back to title+summary text for CSV-imported docs with no associated file. If no text can be extracted at all, advances to `needs_review`. Also runs one structured-output LLM call that extracts `title`, `title_en`, `authors`, `doi`, `year_published`, `article_type`, `wri_primary_office`, each written under the `metadata_source` provenance guard (overwrite only when NULL/`llm`). Since issue #303 this stage owns the `title`/`title_en` pair: `title` is the native-language title **alone** and `title_en` the document's own English title when the cover carries one, else a translation — asking for a single "title" returned bilingual covers concatenated into both columns.<br><br>Author names are returned as structured family/given-name parts, transliterated to Latin script, and deterministically stored as `Family, Given` entries separated by semicolons; organization and single-name authors are preserved without an invented comma. `date_published` and `publication_title` are not parse-stage model fields. **Parse cache:** each write stamps `document_texts.parsed_content_hash` / `parse_backend` / `parse_model` (pypdf leaves the model empty; sonnet stamps `parse_model='<model>+<policy>'`, e.g. `claude-sonnet-5-5+p2`). On a later run the stored text is RE-USED when `parsed_content_hash == content_hash` **and** the row came from a model parser (`mistral` or `sonnet`, whatever model/version/policy) or from the current backend — the hit KEEPS the row's original `parse_backend`/`parse_model`, so Mistral-era text stays labelled `mistral`. The hit skips the S3 download and the parse call; metadata extraction and every downstream stage still run, so prompt-tuning re-ingests re-run the cheap stages only. Misses on changed bytes, a NULL stamp (all pre-migration rows — that is what makes the migration behavior-neutral — and CSV-era rows with NULL `content_hash`), empty text, pypdf text under a model backend, or `FORCE_REPARSE=true`. Changing `parse_model`/policy in config does NOT invalidate stored text — re-parsing is deliberate: `reingest_all --ids <id>… --reparse` (clears those documents' `parsed_content_hash`) for one document or a set, `FORCE_REPARSE=true` for the worker as a whole.<br><br>**Sonnet page policy (`p2`, `worker/parsing/policy.py`):** the source PDF is split into pages and each is sent as its own one-page OpenRouter request, page-parallel with `PARSE_CONCURRENCY=8` (`parse_concurrency`). A page with no text, no XObject and a content stream ≤ 64 bytes is emitted blank rather than sent. A page that exceeds `MAX_PAGE_PDF_BYTES` (22 MB as a single-page PDF) fails the document — there is no document-size cap and no shrink/split path (the Mistral-era Ghostscript shrink and page-range split are gone; the admin upload route's `MAX_FILE_BYTES` still applies at the door). Any failed page fails the document and nothing partial is stored. HTML-table output gets one retry, then the page is kept with a warning. Every response's served model AND provider are checked exactly against config, and `check_parse_config` refuses to start the worker with a missing `OPENROUTER_API_KEY` or a `parse_model`/`parse_openrouter_model` mismatch. |
+| **parse** | Dispatches on `PARSE_BACKEND` — `pypdf` (default — PDFReader/LlamaIndex text layer, the validation oracle) or `sonnet` (Claude Sonnet 5.5 via OpenRouter, one page per request under `worker/parsing/policy.py` policy `p4`). `PARSE_BACKEND` is a validated Literal: any other value fails at worker startup (before 2026-12 an unknown value silently fell through to pypdf). Mistral OCR — the ratified Phase C parser of 2026-07 — has been removed; its rows live on as data (see the re-use rule below). Selected per-environment via worker env. Deployment intent: production uses `sonnet` with the WRI org OpenRouter key; qa uses `pypdf` until that key exists. Writes `document_texts` (`full_text`, `page_boundaries`). Sets document `status='processing'`. Falls back to title+summary text for CSV-imported docs with no associated file. If no text can be extracted at all, advances to `needs_review`. Also runs one structured-output LLM call that extracts `title`, `title_en`, `authors`, `doi`, `year_published`, `article_type`, `wri_primary_office`, each written under the `metadata_source` provenance guard (overwrite only when NULL/`llm`). Since issue #303 this stage owns the `title`/`title_en` pair: `title` is the native-language title **alone** and `title_en` the document's own English title when the cover carries one, else a translation — asking for a single "title" returned bilingual covers concatenated into both columns.<br><br>Author names are returned as structured family/given-name parts, transliterated to Latin script, and deterministically stored as `Family, Given` entries separated by semicolons; organization and single-name authors are preserved without an invented comma. `date_published` and `publication_title` are not parse-stage model fields. **Parse cache:** each write stamps `document_texts.parsed_content_hash` / `parse_backend` / `parse_model` (pypdf leaves the model empty; sonnet stamps `parse_model='<model>+<policy>'`, e.g. `claude-sonnet-5-5+p4`). On a later run the stored text is RE-USED when `parsed_content_hash == content_hash` **and** the row came from a model parser (`mistral` or `sonnet`, whatever model/version/policy) or from the current backend — the hit KEEPS the row's original `parse_backend`/`parse_model`, so Mistral-era text stays labelled `mistral`. The hit skips the S3 download and the parse call; metadata extraction and every downstream stage still run, so prompt-tuning re-ingests re-run the cheap stages only. Misses on changed bytes, a NULL stamp (all pre-migration rows — that is what makes the migration behavior-neutral — and CSV-era rows with NULL `content_hash`), empty text, pypdf text under a model backend, or `FORCE_REPARSE=true`. Changing `parse_model`/policy in config does NOT invalidate stored text — re-parsing is deliberate: `reingest_all --ids <id>… --reparse` (clears those documents' `parsed_content_hash`) for one document or a set, `FORCE_REPARSE=true` for the worker as a whole.<br><br>**Sonnet page policy (`p4`, `worker/parsing/policy.py`):** the source PDF is split into pages and each is sent as its own one-page OpenRouter request, page-parallel with `PARSE_CONCURRENCY=8` (`parse_concurrency`). A page with no text, no XObject and a content stream ≤ 64 bytes is emitted blank rather than sent. A page whose single-page PDF exceeds `MAX_PAGE_PDF_BYTES` (22 MB) is sent as a rendered JPEG instead (long edge 2000 px) — there is no document-size cap and no shrink/split path (the Mistral-era Ghostscript shrink and page-range split are gone; the admin upload route's `MAX_FILE_BYTES` still applies at the door). Each page's outcome is stored as it arrives, and a page the ladder cannot settle falls back to its own text layer (`status='fallback'`) rather than failing the document. HTML-table output gets one retry, then the page is kept with a warning. Every response's served model AND provider are checked exactly against config, and `check_parse_config` refuses to start the worker with a missing `OPENROUTER_API_KEY` or a `parse_model`/`parse_openrouter_model` mismatch. |
 | **language** | langdetect; supported set: `{en, es, zh, pt, id}` (Indonesian added in Phase 1). Unsupported languages fall back to `en`. Long docs vote across head/middle/late windows (2026-07-22): WRI zh/es/pt reports open with English cover pages, and a head-only sample flipped `documents.language` to `en` on re-ingest. |
 | **summarize** | Generates native-language + English long/short summaries via the worker's `worker_llm_model` (`gpt-6-luna`), `source='generated'`. Skips rows that already exist (including CSV-seeded `source='external'` rows). Also a **fallback** writer of `title_en`, for documents the parse extraction never reached (CSV rows with no PDF; extraction-call failures) — it fires only when `title_en` is still blank: English docs get `= title`, non-English docs an LLM translation. Provenance-guarded via `metadata_source->>'title_en'` (overwrite only when NULL/`llm`; never `human`/`external`). Since issue #303 the parse stage owns the `title`/`title_en` pair and refreshes both together on re-ingest, so they never drift. |
 | **classify** | LLM classification uses embedded topic candidates plus the complete v1 vocabularies for the other facets. Topic results are corrective: after a successful call the worker deduplicates at most five selections, deletes stale LLM-owned topic assignments, and refreshes selected LLM confidence/status/model fields. It never updates or deletes `source='human'` or `source='external'` rows. `status='accepted'` when confidence ≥ `TAG_CONFIDENCE_ACCEPT` (default 0.7), otherwise `suggested`. |
 | **embed** | Phase 0-identical chunking *parameters* (SimpleNodeParser 400/80 + summary node, legacy chunk id format). Dense model is model-aware since multilingual-v3 B1: `EMBEDDING_MODEL` selects `cohere-embed-v4` (Bedrock, the default and post-2026-07-22-cutover state) or `text-embedding-3-small` (OpenAI, rollback path); rows record `embedding_model`/`dimension`. Note: chunk *metadata* diverges from the Phase-0 migration in title source (worker uses `Publication Title` fallback, matching `indexing.build_nodes`; the migration used `Article Title`), authors (worker stores full, not truncated to 100), and `file_path` (worker stores the CSV `file_path`, not `s3_key`). `corpus_order` appended after the current global max (advisory lock for concurrency). Re-ingest deletes prior chunks first. Chinese text and summaries are OpenCC t2s-normalized in chunks only (`document_texts` retains original); page boundaries are recomputed on the Simplified text to avoid OpenCC length-change drift. Also writes sparse keyword vectors under the frozen corpus stats (new tokens get `df=1`); a token_id headroom guard **warns at 80% of `SPARSE_DIM`** and raises a clear error at the cap (run `build_sparse_keyword.py` or migrate the dimension). **After any BULK re-ingest, `scripts/build_sparse_keyword.py` must be re-run before any threshold derivation**: the stage assigns brand-new tokens `lucene_idf(1, n_chunks)` from the FROZEN `keyword_corpus_stats`, so a bulk run leaves both `n_chunks`/`avgdl` and the new tokens' IDF drifted from the real corpus. (Phase D 2026-07-23: stats were stale at 30,435 vs an actual 27,878 until rebuilt; vocab grew 190,070 -> 233,936.) If `keyword_corpus_stats` is missing (backfill never ran), it writes `NULL` sparse with a warning. When `SPARSE_EN_HANDLES=true`, English handle text (title_en per chunk; English long summary on the summary chunk) is appended to the sparse tokenization string only for non-EN docs — dense content and stored text are untouched (see §5). |
-| **publish** | Computes `extraction_confidence = 0.4·density + 0.3·(language supported) + 0.3·(chunks>0)` where density = `min(chars_per_page / QUALITY_MIN_CHARS_PER_PAGE, 1)` (`QUALITY_MIN_CHARS_PER_PAGE` default 200). Since issue #310 ingestion **never auto-publishes a new document**: it parks at `needs_review` regardless of score (the job additionally parks in the review state only when `< 0.7`, so extraction concerns stay distinguishable from routine pending review), and only the admin promote route flips it to `searchable`. Exception — **re-ingest of an already-promoted doc**: parse records the pre-ingest status on the job (`ingestion_jobs.prior_status`, first write per job wins; a new job for a doc an errored job left `processing` inherits the newest earlier job's recorded status, #563), and publish restores `prior_status='searchable'` docs to `searchable` when the score passes 0.7 (so `reingest_all` doesn't unpublish the corpus); a restore fires the same best-effort `POST SEARCH_SERVICE_URL/reindex` (one retry on `409 already_running`) as the promote route, because the live doc's chunks changed. A degraded re-parse (`< 0.7`) refuses the restore and parks. Withdrawn docs are never touched. |
+| **publish** | Computes `extraction_confidence = 0.4·density + 0.3·(language supported) + 0.3·(chunks>0)` where density = `min(chars_per_page / QUALITY_MIN_CHARS_PER_PAGE, 1)` (`QUALITY_MIN_CHARS_PER_PAGE` default 200). Publish itself **never promotes a new document** (issue #310): it parks at `needs_review` regardless of score (the job additionally parks in the review state only when `< 0.7`, so extraction concerns stay distinguishable from routine pending review); the next stage, judge, may promote it, and the admin promote route always can. Exception — **re-ingest of an already-promoted doc**: parse records the pre-ingest status on the job (`ingestion_jobs.prior_status`, first write per job wins; a new job for a doc an errored job left `processing` inherits the newest earlier job's recorded status, #563), and publish restores `prior_status='searchable'` docs to `searchable` when the score passes 0.7 (so `reingest_all` doesn't unpublish the corpus); a restore fires the same best-effort `POST SEARCH_SERVICE_URL/reindex` (one retry on `409 already_running`) as the promote route, because the live doc's chunks changed. A degraded re-parse (`< 0.7`) refuses the restore and parks. Withdrawn docs are never touched. |
+| **judge** | Metadata judge — runs after publish and only touches documents publish left at `needs_review` with `extraction_confidence >= 0.7` (a poor parse always waits for a person). One OpenRouter Decisions call asks `judge_model` (`cloudflare/clef-flash`) one Noul per judged field — `title`, `title_en`, `authors`, `doi` — plus an absence Noul for each field that is empty; `score` is the weakest field's probability. At or above `judge_threshold` (0.7) with `judge_autopromote` on, the document becomes `searchable` with `verified_by='judge'`, audited `source='judge'`, and the passage context is refreshed as by a human promote. Fields whose `metadata_source` is `human`/`external` are never asked; `year_published`, `article_type` and `wri_primary_office` are recorded as `"not judged"` and left to a person. Never fails the job, never demotes. See §10.5. |
+
+### Page store and nightly parse batch (2026-12)
+
+The sonnet parser works page by page through `parse_pages` (one row per non-blank
+page of one source file, keyed by content hash). Real time and the nightly batch
+both fill it; a recovery ladder (`worker/parsing/ladder.py`) finishes every page
+the same way: PDF → image when a page is over 22MB → a larger budget on `length`
+→ the page's own text layer. Outages and credit
+errors never fall back; they fail the stage, and finished pages are kept.
+
+Jobs carry `parse_mode` (`nightly` default, `immediate`). A nightly parse with
+pages left defers: the job goes back to `queued` with `awaiting_batch=true` and
+the claim skips it. At midnight US Eastern the worker submits those pages as an
+OpenRouter batch (`parse_batches`); every 10 minutes it collects finished
+batches and clears `awaiting_batch` for documents with nothing left in flight.
+A batch not back within 30 hours, a failed submit, and any failed batch item
+send their pages to real time; nothing waits a second night except pages held
+by the nightly page or byte cap.
+`PARSE_BATCH_ENABLED=false` makes nightly behave as immediate.
+
+`document_texts.parse_notes` lists pages that took the image or fallback
+path, or scored low on numbers kept (flag-only; nothing is retried on it).
 
 ### 10.5 Document lifecycle update
 
 ```
-draft → processing (set by parse) → needs_review → searchable (human promote only)
+draft → processing (set by parse) → needs_review → searchable (judge promote, or human promote)
                                           ↑              │
                       error (job exhausted retries)      └─ re-ingest: processing → searchable
                                                             (restored, score ≥ 0.7) | needs_review
 ```
 
-Phase 0 migration set all existing documents directly to `searchable` (bypassing the pipeline). Since issue #310 the worker never auto-publishes: every newly ingested document waits in `needs_review` until a human promotes it; only a re-ingested previously-searchable document is restored to `searchable` automatically (see the publish stage row above).
+Phase 0 migration set all existing documents directly to `searchable` (bypassing the pipeline). Since issue #310 the worker no longer auto-publishes on ingest quality alone: a newly ingested document waits in `needs_review` until the metadata judge promotes it (see "Metadata judge" below) or a human does. Publish itself only ever restores a re-ingested previously-searchable document to `searchable` (see the publish stage row above).
 
 `needs_review` documents are excluded from retrieval (`status='searchable'` filter in all retrieval SQL). To review and promote:
 
@@ -280,6 +303,28 @@ UPDATE documents SET status = 'searchable' WHERE id = '<uuid>';
 ```
 
 A review UI shipped in Phase 2; see §11 below.
+
+### Metadata judge (2026-12)
+
+After `publish`, the `judge` stage asks a System One decision model
+(`judge_model`, via OpenRouter's Decisions API on the WRI key) one Noul per
+judged field — title, English title, authors, DOI — plus an absence Noul for each
+of those fields that is empty. It reads the document's own text, the same
+12,000-character window the extractor read (`judge_text_chars`), with PII
+redacted (emails, phone numbers, card-like digit runs, SSNs, IPs) because
+OpenRouter's guardrail blocks requests carrying them. `score` = the weakest
+field's probability. A `needs_review` document with a clean parse
+(extraction_confidence >= 0.7) and `score >= judge_threshold` becomes
+`searchable` with `verified_by='judge'`, audited `source='judge'`. Fields with
+`human`/`external` provenance are not asked; `year_published`, `article_type`
+and `wri_primary_office` are recorded as `"not judged"` and left to a person.
+Every run appends to `metadata_judgments` (one row per run, error or verdict).
+Judge-promoted documents are listed on the review page until a person confirms
+or edits them, and a person's edit, a Confirm, or a catalogue CSV import clears
+the marker (`verified_by='human'`). Threshold calibration:
+`worker/judge_calibrate.py`, results in `evaluation/judge/`. Backfill:
+`python -m worker.judge_backlog [--apply]` in the worker container. Spec:
+`docs/superpowers/specs/2026-12-08-metadata-judge-autopromote-design.md`.
 
 ### 10.6 Worker env vars
 
@@ -300,8 +345,12 @@ A review UI shipped in Phase 2; see §11 below.
 | `CLASSIFY_TOPIC_ONLY` | `false` | Restrict an ordinary classify run to the topic facet; reclassification jobs are topic-only regardless |
 | `RECLASSIFY_POLL_FIRST` | `true` | Poll reclassification before ingestion after topic-embedding maintenance |
 | `QUALITY_MIN_CHARS_PER_PAGE` | `200` | Chars/page baseline for extraction_confidence density term |
+| `JUDGE_MODEL` | unset (config default `cloudflare/clef-flash`) | Model the judge stage asks (OpenRouter Decisions API); calibrated in `evaluation/judge/` |
+| `JUDGE_THRESHOLD` | `0.7` | Judge score at or above which a clean `needs_review` document is promoted; calibrated against `judge_model` |
+| `JUDGE_AUTOPROMOTE` | `true` | `false` scores and records to `metadata_judgments` but never promotes (kill switch) |
+| `JUDGE_TEXT_CHARS` | `12000` | Characters of redacted document text the judge reads — the same window the extractor read |
 | `SPARSE_EN_HANDLES` | `false` | English handles into sparse weights for non-EN docs (embed stage; must match the backfill's setting — see §5) |
-| `SEARCH_SERVICE_URL` | — | Used by publish stage to trigger `/reindex` |
+| `SEARCH_SERVICE_URL` | — | Used by the publish and judge stages to trigger `/reindex` |
 | `OPENAI_API_KEY` | — | Required for summarize and embed stages |
 | `DATABASE_URL` | — | Postgres connection string |
 | `FORCE_REPARSE` | `false` | Bypass the parse cache and re-parse every document (see the parse stage; for one document or a set use `reingest_all --ids … --reparse`) |
@@ -324,7 +373,7 @@ re-parse after a parser change.
 It runs the same parse policy as the worker (`worker/parsing/policy.py`,
 `pages.py`): same model, prompt, budget, effort, page split, blank rule and
 validation. It writes `document_texts` stamped exactly as the worker stamps
-them — `parse_backend='sonnet'`, `parse_model='<model>+<p2>'`,
+them — `parse_backend='sonnet'`, `parse_model='<model>+<p4>'`,
 `parsed_content_hash=<content_hash>` — and enqueues each document, so the
 follow-up pipeline pass runs language→summarize→classify→embed→publish against
 a guaranteed cache hit and never pays for a parser call twice.
@@ -502,8 +551,48 @@ self-edges. Rejected rows persist as don't-re-suggest memory.
 
 Mirrors `document_tags`: the worker only INSERTs `source='system',
 status='suggested'` rows and never modifies human-touched rows. The app tier owns
-confirm/reject/flip/unlink/manual-create; every state change writes an `audit_log`
-row (`action='relation_review'`, `entity_type='document_relation'`).
+confirm/reject/flip/unlink/manual-create; every successful mutation writes its
+`audit_log` row (`action='relation_review'`, `entity_type='document_relation'`,
+`source='human'`, reviewer recorded in the before payload) in the SAME
+transaction as the state change, locking the relation row before reading its
+before-state. An audit failure rolls the mutation back; a failed request
+commits neither state nor a success audit.
+
+The full transition table, enforced at the write boundary
+(`src/db/queries/documentRelations.ts`):
+
+| Current status | Action | Result |
+|---|---|---|
+| suggested | confirm | confirmed |
+| suggested | reject | rejected |
+| suggested | flip | suggested, endpoints swapped |
+| confirmed | unlink | rejected (soft delete) |
+| confirmed | flip | confirmed, endpoints swapped |
+| rejected | confirm | confirmed (restore, displayed direction) |
+| rejected | flip | rejected, endpoints swapped |
+
+Any other combination is an `invalid_state` conflict (HTTP 409 with
+"This action is no longer available for the pair's current status. Refresh
+relations and try again."). Concurrent requests are evaluated against the
+locked, current state: exactly one wins; the loser gets the conflict and
+refreshes. Missing id is 404; unknown action 400.
+
+Provenance rules: review actions (confirm/reject/flip/unlink) preserve the
+row's `source`, `confidence`, and `signals` and stamp reviewer/time; manual
+revival (re-adding a rejected pair) sets `source='human'` while retaining id,
+`created_at`, and evidence. Rejected rows - whether from reject, unlink, or a
+stale suggestion - persist as don't-re-suggest memory and suppress worker
+re-suggestion in either direction; restoring is an explicit human override,
+not permission for the worker to retry. Flip never changes status.
+
+Unique-index conflicts stay typed 409s: `UQ_document_relations_pair`
+(`pair_exists` - "A relation for this pair already exists. Review it in this
+document's Relations panel.") and `UQ_document_relations_confirmed`
+(`already_confirmed` - "This translation already has a confirmed original.
+Open the translation's document page to review its Relations panel."). Manual
+creation resolves the pair under `FOR UPDATE` and, when a concurrent insert
+wins the pair index, retries once in a fresh transaction that re-locks and
+revives only if the row is still rejected.
 
 ### 12.3 Suggestion generation
 
@@ -553,19 +642,46 @@ gen-1 `eval:answer-retrieval` gate was deleted with the gen-1 answer eval.)
 
 ### 12.5 DMS surfaces
 
-- **Review queue** (`/admin/review`, "Translation suggestions" section): pending
-  suggestions with both docs side by side, the signals that fired, and confirm /
-  reject / flip-direction actions. Confirmed rows show Unlink.
-- **Document detail page** (`/admin/documents/[id]`): a RelationsPanel showing the
-  doc's relations, a manual-link form, and an orphan warning when the doc is the
-  original of a confirmed edge (withdrawing it also removes its translation).
+- **Review queue** (`/admin/review`, "Translation suggestions" section): the
+  global scope is unchanged - suggested suggestions with confirm / reject /
+  flip, confirmed rows with Unlink and flip. Rejected history and the
+  manual-link form stay out of the queue.
+- **Document detail page** (`/admin/documents/[id]`): RelationsPanel fetches
+  ONE document-filtered GET (`?docId=<uuid>`, all statuses, both endpoint
+  positions, `created_at DESC, id DESC`, no pagination) so a stored pair can
+  never become invisible by changing status. Every row shows explicit roles
+  (Original:/Translation:), both endpoints as links to their document pages,
+  a "- this document" marker, status badge, `Source:` (not "suggested by" -
+  system suggestions and human revival differ visibly), confidence/signals,
+  and reviewer/time when present. Rejected rows explain themselves ("Inactive.
+  This pair will not be suggested again automatically."; "Restore confirms the
+  pair in the direction shown above.") and offer Restore pair + flip. The
+  manual-link form's radio labels state the direction explicitly ("This
+  document is the translation; counterpart is the original" / "This document
+  is the original; counterpart is the translation") and map 1:1 onto the POST
+  fields; self-linking is rejected client- and server-side.
+- **Loading and errors:** initial load shows "Loading relations..."; failure
+  shows "Could not load relations." with Retry (never a fake empty state);
+  an empty document shows "No translation-pair relations for this document.".
+  A committed mutation whose reload failed keeps the returned state and its
+  success notice, shows "Relations could not be refreshed." with Retry, and
+  disables all writes until the retry succeeds. A 409 conflict shows the
+  server's message and refreshes so the conflicting row is visible; the row
+  and any entered input are retained. Loads are aborted and generation-guarded
+  per document, so a late response for a previous document changes nothing.
+- **Orphan warning:** appears only when this document is the ORIGINAL of at
+  least one confirmed relation (withdrawing it also removes its translation);
+  recomputed after every returned state and refresh.
 - **Corpus health:** `pendingRelationSuggestions` and `confirmedTranslationPairs`
   counts surface an unworked queue.
 
 ### 12.6 Ownership
 
 Worker (Python) inserts `source='system', status='suggested'` rows only. App tier
-(Node) owns confirm/reject/flip/unlink/manual-create and the review UI. Same
+(Node) owns confirm/reject/flip/unlink/manual-create and the review UI, via
+`src/db/queries/documentRelations.ts` behind the authenticated
+`/api/admin/relations` routes (GET list with validated `docId`/`status`
+filters; POST manual link; PATCH `confirm|reject|flip|unlink`). Same
 two-writer precedence as `document_tags`; the worker never touches human-reviewed
 rows.
 
@@ -604,7 +720,8 @@ truth, in order: `src/db/migrations/` (DDL), `src/db/entities/Document.entity.ts
 | `external_id` | S3 intake (filename stem); CSV import (`external_id` column, else derived from `file_path`) | unique; this is the legacy `doc_id` and `/query`'s `metadata.doc_id` |
 | `s3_key` | S3 intake (`DOCUMENTS_S3_PREFIX` + filename); CSV import | not the CSV `file_path` — that lives in `source_metadata` |
 | `content_hash` | S3 intake only (SHA-256 of the bytes); CSV-imported rows keep it NULL | unique partial index; drives intake dedup and the parse cache (a NULL hash is always a cache miss) |
-| `status` | `draft` (intake) → `processing` (parse) → `needs_review` (publish) → `searchable` (admin promote, or publish restore for a re-ingested previously-searchable doc); `withdrawn` (admin only, never overwritten by the worker) | §10.5 |
+| `status` | `draft` (intake) → `processing` (parse) → `needs_review` (publish) → `searchable` (judge promote or admin promote, or publish restore for a re-ingested previously-searchable doc); `withdrawn` (admin only, never overwritten by the worker) | §10.5 |
+| `verified_by` | judge stage (`'judge'` on a promotion); admin (`'human'` on a metadata edit, a Confirm of a judge-promoted doc, or a promote; CSV import) | `'judge'` or `'human'`, or NULL for pre-judge rows; a `'judge'` row is what the review page's spot-check list shows |
 | `extraction_confidence` | publish stage only: `0.4·density + 0.3·(language supported) + 0.3·(chunks>0)` | numeric 0–1 |
 | `source_metadata` | CSV import only; never written by the worker | §13.3 |
 | `metadata_source` | import (`external`), admin (`human`), parse/summarize (`llm`) | §13.2 |
@@ -692,7 +809,7 @@ No TypeORM entity — the app reads it in raw SQL (`getCatalogItems.ts`,
 | Column | Written by |
 |---|---|
 | `full_text`, `page_boundaries` (jsonb array), `char_count` | parse stage / `batch_parse.py` |
-| `parsed_content_hash`, `parse_backend`, `parse_model` | parse stage — the cache stamps; sonnet rows carry the policy suffix (`parse_model='<model>+<policy>'`, e.g. `claude-sonnet-5-5+p2`; see the parse row in §10.4) |
+| `parsed_content_hash`, `parse_backend`, `parse_model` | parse stage — the cache stamps; sonnet rows carry the policy suffix (`parse_model='<model>+<policy>'`, e.g. `claude-sonnet-5-5+p4`; see the parse row in §10.4) |
 
 ### 13.6 `document_chunks.node_metadata` — what `/query` returns
 
@@ -737,7 +854,7 @@ contain is written as NULL rather than becoming a new dropdown option
 | Surface | Contents | Use it when |
 |---|---|---|
 | catalog `meta.dms` | 16 keys, §5 | any research-UI field — this is the authoritative one |
-| `documents` (admin detail) | all 22 columns | admin/ops work, exports |
+| `documents` (admin detail) | all 23 columns | admin/ops work, exports |
 | `/query` result `metadata` | `node_metadata`, §13.6 | citation rendering only — never for catalog fields |
 | catalog `meta.metadata` | raw `source_metadata.metadata` JSON string | back-compat only |
 

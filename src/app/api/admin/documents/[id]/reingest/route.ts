@@ -21,7 +21,10 @@ export async function POST(
         { status: 404 },
       )
     await initializeDatabase()
-    const result = await reenqueueIngestion(id, identity!)
+    // Body is optional: the review bar and bulk re-ingest POST nothing (nightly).
+    const body = await req.json().catch(() => ({}))
+    const immediate = body?.immediate === true
+    const result = await reenqueueIngestion(id, identity!, { immediate })
     if (!result)
       return NextResponse.json(
         { ok: false, error: 'not found' },
@@ -32,7 +35,11 @@ export async function POST(
         { ok: false, error: result.error },
         { status: 409 },
       )
-    return NextResponse.json({ ok: true, jobId: result.jobId })
+    return NextResponse.json({
+      ok: true,
+      jobId: result.jobId,
+      switched: result.switched ?? false,
+    })
   } catch (err) {
     return internalError(err)
   }

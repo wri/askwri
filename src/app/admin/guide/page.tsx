@@ -36,7 +36,10 @@ const GuidePage = () => (
       and indexes the document for search (embed). Every new document then lands
       in the Review queue. Open it from there (or from Documents) to check its
       metadata and the tags the AI suggested, then click Promote to make it
-      publicly searchable.
+      publicly searchable. New uploads are parsed in the nightly batch at
+      midnight US Eastern, at half the cost, so check back in the morning. Tick
+      Parse now (full price) on the Upload page only when you need the document
+      today.
     </p>
     <p>
       If you have metadata for many documents at once — from a spreadsheet or
@@ -134,11 +137,12 @@ const GuidePage = () => (
     </h2>
     <p style={{ marginBottom: 8 }}>
       <strong>Review queue</strong> — documents the pipeline flagged for human
-      review, usually because the PDF text didn&apos;t extract cleanly. A
-      corpus-health panel at the top shows worker status, counts by status and
-      language, and documents missing a required rendition. Promote moves a
-      document to searchable; Re-ingest re-queues it for another pass through
-      the pipeline.
+      review, because the metadata judge was not confident about the extracted
+      fields or the PDF text didn&apos;t extract cleanly, plus judge-promoted
+      documents waiting for a spot-check. A corpus-health panel at the top shows
+      worker status, counts by status and language, and documents missing a
+      required rendition. Promote moves a document to searchable; Re-ingest
+      re-queues it for another pass through the pipeline.
     </p>
     <p style={{ marginBottom: 8 }}>
       <strong>Documents</strong> — the full catalog. Filter by status, language,
@@ -267,24 +271,35 @@ const GuidePage = () => (
       The ingestion pipeline &amp; re-ingest
     </h2>
     <p style={{ marginBottom: 8 }}>
-      Once a PDF is uploaded, the worker moves it through six stages: read the
+      Once a PDF is uploaded, the worker moves it through seven stages: read the
       PDF text (parse), detect the language, write summaries, suggest tags
-      (classify), index the document for search (embed), and a final quality
-      gate (publish) that records an extraction-confidence score. Every document
-      then waits in needs_review — nothing goes live until a person reviews and
-      promotes it. If a stage fails it retries automatically before the document
-      is marked error.
+      (classify), index the document for search (embed), a quality gate
+      (publish) that records an extraction-confidence score, and a metadata
+      check (judge). The judge is a decision model that checks four extracted
+      fields against the document&apos;s own text: title, English title, authors
+      and DOI. When it is confident all four are right, the document goes live
+      automatically and is listed on the Review page under &quot;Judge-promoted,
+      not human-checked&quot; for a spot-check. Otherwise it waits in
+      needs_review for a person, and so does any document whose text extracted
+      poorly. The judge does not check publication year, document type or office
+      — those are classifications, left to a person — and it never
+      second-guesses a field a person has set by hand. If a stage fails it
+      retries automatically before the document is marked error.
     </p>
     <p>
-      Re-ingesting a document runs it through this pipeline again. AI-written
-      summaries and AI-extracted metadata are regenerated from the current PDF,
-      so re-ingest is the right move after a parsing problem is fixed. Anything
-      a person has edited by hand — a corrected title, a rewritten summary, an
-      accepted or rejected tag — is preserved exactly as it was set and is never
-      overwritten by re-ingestion. A document that was already publicly
-      searchable comes back searchable after re-ingest (it is not pulled from
-      search) unless the new extraction looks degraded, in which case it lands
-      in needs_review for a person to check first.
+      Re-ingesting a document runs it through this pipeline again. Re-ingest
+      waits for the nightly batch when the PDF has changed. An unchanged PDF
+      re-uses its stored text and runs at once. Re-ingest now parses at once at
+      full price. On a document already waiting for tonight&apos;s batch, it
+      moves the document to the front. AI-written summaries and AI-extracted
+      metadata are regenerated from the current PDF, so re-ingest is the right
+      move after a parsing problem is fixed. Anything a person has edited by
+      hand — a corrected title, a rewritten summary, an accepted or rejected tag
+      — is preserved exactly as it was set and is never overwritten by
+      re-ingestion. A document that was already publicly searchable comes back
+      searchable after re-ingest (it is not pulled from search) unless the new
+      extraction looks degraded, in which case it lands in needs_review for a
+      person to check first.
     </p>
 
     <h2
@@ -308,19 +323,28 @@ const GuidePage = () => (
       back up.
     </p>
     <p style={{ marginBottom: 4 }}>
+      <strong>My upload is registered but still has no text.</strong>
+    </p>
+    <p style={{ marginBottom: 12 }}>
+      It is waiting for the nightly batch, which is sent at midnight US Eastern
+      and usually returns by morning. The document page shows &ldquo;Waiting for
+      tonight&rsquo;s parse batch&rdquo; while it waits. Use Re-ingest now on
+      that page if you need it today.
+    </p>
+    <p style={{ marginBottom: 4 }}>
       <strong>My PDF is over 100MB and won&apos;t upload.</strong>
     </p>
     <p style={{ marginBottom: 12 }}>
       Uploads are capped at 100MB. You do not need to compress anything below
-      that: files too large for the OCR service are downsampled automatically
-      before processing, and the original you uploaded is what gets stored and
-      served. If your file is over 100MB, compress it first: in Adobe Acrobat
-      use File → Reduce File Size (or Save as Other → Optimized PDF); on a Mac,
-      open the PDF in Preview and export with the &quot;Reduce File Size&quot;
-      Quartz filter; or use a reputable web compressor such as iLovePDF or
-      Smallpdf (fine here — these are published, public documents). Nearly all
-      the bulk in a large report is imagery, so downsampling images typically
-      shrinks it several-fold with no visible loss in the text.
+      that: a page too large for the parser is sent as an image instead, and the
+      original you uploaded is what gets stored and served. If your file is over
+      100MB, compress it first: in Adobe Acrobat use File → Reduce File Size (or
+      Save as Other → Optimized PDF); on a Mac, open the PDF in Preview and
+      export with the &quot;Reduce File Size&quot; Quartz filter; or use a
+      reputable web compressor such as iLovePDF or Smallpdf (fine here — these
+      are published, public documents). Nearly all the bulk in a large report is
+      imagery, so downsampling images typically shrinks it several-fold with no
+      visible loss in the text.
     </p>
     <p style={{ marginBottom: 4 }}>
       <strong>The Promote button is missing.</strong>
@@ -334,10 +358,26 @@ const GuidePage = () => (
       <strong>What does confidence mean?</strong>
     </p>
     <p style={{ marginBottom: 12 }}>
-      Extraction confidence is a score from 0 to 1 for how cleanly the PDF text
-      was extracted. All documents wait in needs_review for a human check before
-      they go live; a score below 0.7 is a signal to look extra closely at the
-      extracted text and metadata.
+      There are two scores. Extraction confidence (0 to 1) is how cleanly the
+      PDF text was extracted; below 0.7 the document always waits in
+      needs_review for a person. The judge score (0 to 1) is the metadata
+      judge&apos;s probability that the weakest extracted field is correct; at
+      or above its threshold the document is promoted automatically. A
+      document&apos;s page shows the judge&apos;s probability for each field it
+      checked.
+    </p>
+    <p style={{ marginBottom: 4 }}>
+      <strong>A document went live without anyone promoting it.</strong>
+    </p>
+    <p style={{ marginBottom: 12 }}>
+      The metadata judge promoted it. It is listed on the Review page under
+      &quot;Judge-promoted, not human-checked&quot;, weakest scores first. Open
+      it, check the fields, and press Confirm, or correct a field (saving an
+      edit also marks it checked). The judge checked the title, English title,
+      authors and DOI only — publication year, document type and office are
+      worth a look while you are there. To take it out of search, Withdraw it as
+      usual. URL and publication date are not extracted from the PDF, so a
+      judge-promoted document may still need them filled in.
     </p>
     <p style={{ marginBottom: 4 }}>
       <strong>Who can do what?</strong>

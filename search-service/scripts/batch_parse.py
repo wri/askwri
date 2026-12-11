@@ -291,13 +291,19 @@ def cmd_assemble(work: Path) -> None:
 
 
 def _wait_for_open_jobs(ids: list, label: str) -> None:
-    """Block until no document in the group has a queued/running ingestion job."""
+    """Block until no document in the group has a queued/running ingestion job.
+
+    Jobs parked for the nightly batch are not waited on: `load` writes text the
+    parse stage re-uses, so its own jobs never park, and an unrelated parked job
+    would otherwise block the load until morning.
+    """
     from app.db import get_pool
     while True:
         with get_pool().connection() as conn:
             still_open = conn.execute(
                 """SELECT count(*) FROM ingestion_jobs
-                   WHERE document_id = ANY(%s) AND status IN ('queued','running')""",
+                   WHERE document_id = ANY(%s) AND status IN ('queued','running')
+                     AND NOT awaiting_batch""",
                 (ids,)).fetchone()[0]
         if not still_open:
             return

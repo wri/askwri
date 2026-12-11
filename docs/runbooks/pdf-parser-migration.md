@@ -89,7 +89,7 @@ aws sts get-caller-identity --query '{Account:Account,Arn:Arn}' --output json
 
 Expected: the intended working branch and organization AWS account. Account/role identifiers are internal metadata; redact them before external sharing.
 
-**Release trap:** code pushes to `qa` deploy QA. Code pushes to `main` or `production` can immediately deploy production. Never use `main` as a staging branch. Production changes follow [Production release](production-release.md), start to finish. This runbook does not replace that release procedure.
+**Release trap:** code pushes to `qa` deploy QA. Code pushes to `production` deploy production immediately; `main` no longer triggers that workflow (`072ab6a`), but it is stale and is never a release path, so never use it as a staging branch. Production changes follow [Production release](production-release.md), start to finish. This runbook does not replace that release procedure.
 
 ### Credentials
 
@@ -479,3 +479,58 @@ Rollback commands, baseline identity and result if used:
   commit on the production branch and redeploy; note the code cannot go back to
   PARSE_BACKEND=mistral, so an emergency reversion also re-points production at pypdf.
 ```
+
+## 16. Nightly parse batch: operations
+
+**Blocker — read first.** On the WRI OpenRouter key, `POST /api/v1/batches` returns
+403: "Batch is not available under a guardrail with Sensitive Info, prompt-injection,
+or Armor rules, because Batch cannot apply them." Nothing in our request is wrong —
+plain chat completions through the same key work — and the same batch submit succeeds
+on a key without that guardrail. So while `PARSE_BATCH_ENABLED` stays `false`,
+nightly parse behaves as real time and nothing is ever submitted, which is correct
+and costs the synchronous price. Turning the nightly batch on requires that
+guardrail to be lifted on the WRI OpenRouter account; until then the flag does
+nothing but try and fail. Probe record:
+`docs/research/2026-12-10-parse-batch-probe.md`.
+
+**State.** `PARSE_BATCH_ENABLED` in the worker's environment
+(`terraform/environments/<env>.tfvars`, `ingestion_worker_environment_variables`).
+Enabling it in the middle of the day submits at once: the worker treats the day's
+batch as missed and catches up on its first loop.
+
+**Kill switch.** Set `PARSE_BATCH_ENABLED` to `"false"` and release through the
+normal path (§0 of `production-release.md`). On its next loop the worker sends
+every parked job without a page in flight to real time. Batches already
+submitted are still collected. A parked job whose pages are in a batch waits for
+that batch, or for 30 hours at most.
+
+**Health.** Read-only, through `./scripts/with-remote-env.sh production psql -X -c "…"`:
+
+    -- tonight's and recent batches
+    SELECT eastern_date, status, request_count, billed_cost, submitted_at, completed_at, error
+    FROM parse_batches ORDER BY created_at DESC LIMIT 10;
+    -- parked jobs and their pages
+    SELECT count(*) FROM ingestion_jobs WHERE status = 'queued' AND awaiting_batch;
+    SELECT status, count(*) FROM parse_pages WHERE status IN ('pending','submitted','returned') GROUP BY 1;
+    -- what took the ladder's other paths in the last week
+    SELECT method, count(*) FROM parse_pages WHERE updated_at > now() - interval '7 days' GROUP BY 1;
+
+Statuses: `submitting` lasts seconds. A row that stays `submitting` was left by
+a crash, and becomes `orphaned` after 30 hours. `abandoned` (submit failed, or
+not back within 30 hours) and `orphaned` sent their pages to real time. A
+submit that timed out may still have run at OpenRouter, so those pages can be
+billed twice; that is the accepted cost of having no reconciliation step. `empty` was a quiet
+night.
+
+**Re-parse on purpose.** `reingest_all --ids … --reparse` (nightly) or
+`--reparse --immediate` (now, full price). `--reparse` deletes the documents'
+page rows as well as the stamp.
+
+**Transport.** The default is `inline`: the page's bytes ride base64-encoded in the
+batch item. The probe measured both — a presigned-URL item came back
+`"Unable to download the file"` (unbilled) while the inline item transcribed the
+page — because a link signed with the task role's temporary credentials expires
+before the batch runs. Inline needs OpenRouter to permit it for the account. A
+`url` setting still exists and is unproven end to end: do not flip to it without
+a fresh probe, and note `PARSE_PAGE_URL_TTL_S` (48 hours) only bounds the link, not
+the credentials that sign it.

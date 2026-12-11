@@ -54,6 +54,7 @@ opencc-python-reimplemented>=0.1.7
 # named here. Delete a floor once the package that pulls it in requires the same
 # version anyway.
 pypdf>=6.21.4        # parse stage reads untrusted PDFs
+pypdfium2>=4.30.0    # parse ladder: render oversized/overflowing pages; page text layer
 nltk>=3.10.4         # via llama-index-core sentence splitting
 pillow>=13.0.0       # via llama-index-readers-file; also builds the raster-PDF
                      # fixture for test_parse_backend.py, so a llama-index bump

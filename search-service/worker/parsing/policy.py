@@ -8,7 +8,8 @@ becomes the same kind of text whichever path parsed it.
 POLICY_VERSION is stamped on every row the Sonnet parser writes
 ("<parse_model>+<POLICY_VERSION>"). Bump it whenever anything that changes
 emitted text changes: the prompt, MAX_TOKENS, EFFORT, the routing pin, the page
-split or blank rule (pages.py), or normalize(). tests/test_parse_policy.py
+split or blank rule (pages.py), the ladder constants (LENGTH_RETRY_*, IMAGE_*),
+or normalize(). tests/test_parse_policy.py
 pins a fingerprint of the constants per version, so an unbumped change to them
 fails CI; logic changes in normalize()/pages.py are not fingerprinted, so bump
 by hand. A bump does NOT re-parse stored text; that is always deliberate
@@ -21,7 +22,7 @@ import re
 
 from worker.parsing import pages
 
-POLICY_VERSION = "p3"
+POLICY_VERSION = "p4"
 
 # The 24 November 2026 evaluation's prompt, verbatim
 # (evaluation/results/parser-comparison-2026-11-24/recovery-v2/run-settings.json).
@@ -59,6 +60,13 @@ PROMPT = f"{BASE_PROMPT}\n\n{FORMAT_RULES}"
 MAX_TOKENS = 24000   # the evaluation's output budget
 EFFORT = "high"      # Sonnet 5.5's default, stated explicitly
 
+# finish=length (spec 4.2 step 3): one retry at this budget, with this timeout,
+# before the text-layer fallback. Only when settings.parse_length_retry is on.
+LENGTH_RETRY_MAX_TOKENS = 64000
+# With the 300 s first attempt one page can take ~21 min, past worker_reap_minutes
+# (15, app/config.py): a second worker can reap the job while this page is in flight.
+LENGTH_RETRY_TIMEOUT_S = 900.0
+
 # Served by Anthropic's first-party endpoint or not at all: no other host, no
 # fallback. `data_collection: "deny"` is deliberately ABSENT (p3, 2026-12-02):
 # on the WRI OpenRouter account it excludes Anthropic outright, because deny
@@ -77,6 +85,11 @@ EMPTY_OUTPUT_MIN_LAYER_CHARS = 200
 
 # Requests are capped at 32 MB, and base64 inflates the bytes 1.37x.
 MAX_PAGE_PDF_BYTES = 22 * 1024 * 1024
+
+# Image path (spec 4.2 step 2). OpenRouter batch caps an image at 5 MiB
+# decoded; the long edge is confirmed by probe 5.4.4.
+IMAGE_LONG_EDGE_PX = 2000
+IMAGE_MAX_BYTES = 5 * 1024 * 1024
 
 _FENCE = re.compile(r"\A```[A-Za-z]*\n(.*)\n```\Z", re.S)
 _HTML_TABLE = re.compile(r"<table\b", re.I)
@@ -104,11 +117,11 @@ def page_problem(text: str, finish: str, layer_chars: int) -> str | None:
     return None
 
 
-def openrouter_body(route: str, pdf: bytes) -> dict:
-    """Chat Completions body for one page."""
+def openrouter_body(route: str, pdf: bytes, max_tokens: int = MAX_TOKENS) -> dict:
+    """Chat Completions body for one page as a PDF."""
     return {
         "model": route,
-        "max_tokens": MAX_TOKENS,
+        "max_tokens": max_tokens,
         "reasoning": {"effort": EFFORT},
         "provider": PROVIDER,
         "plugins": [{"id": "file-parser", "pdf": {"engine": "native"}}],
@@ -117,6 +130,38 @@ def openrouter_body(route: str, pdf: bytes) -> dict:
             {"type": "file", "file": {
                 "filename": "page.pdf",
                 "file_data": "data:application/pdf;base64," + base64.b64encode(pdf).decode()}},
+            {"type": "text", "text": PROMPT},
+        ]}],
+    }
+
+
+def openrouter_image_body(route: str, image: bytes, max_tokens: int = MAX_TOKENS) -> dict:
+    """Chat Completions body for one page as a JPEG (render.py).
+    Same model, routing, effort and prompt as the PDF body; no PDF plugin."""
+    return {
+        "model": route,
+        "max_tokens": max_tokens,
+        "reasoning": {"effort": EFFORT},
+        "provider": PROVIDER,
+        "usage": {"include": True},
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {
+                "url": "data:image/jpeg;base64," + base64.b64encode(image).decode()}},
+            {"type": "text", "text": PROMPT},
+        ]}],
+    }
+
+
+def batch_message_params(source: dict) -> dict:
+    """/v1/messages body for one page in an OpenRouter batch (worker/parsing/batch.py).
+    `source` is an Anthropic document source: {"type": "url", "url": ...} or
+    {"type": "base64", "media_type": "application/pdf", "data": ...}. The model
+    and provider pin are set once for the whole batch, not per item."""
+    return {
+        "max_tokens": MAX_TOKENS,
+        "output_config": {"effort": EFFORT},
+        "messages": [{"role": "user", "content": [
+            {"type": "document", "source": source},
             {"type": "text", "text": PROMPT},
         ]}],
     }
@@ -145,5 +190,9 @@ def fingerprint() -> str:
         "prompt": PROMPT, "max_tokens": MAX_TOKENS, "effort": EFFORT,
         "provider": PROVIDER, "empty_min": EMPTY_OUTPUT_MIN_LAYER_CHARS,
         "blank_max_stream_bytes": pages.BLANK_MAX_STREAM_BYTES,
+        "length_retry_max_tokens": LENGTH_RETRY_MAX_TOKENS,
+        "length_retry_timeout_s": LENGTH_RETRY_TIMEOUT_S,
+        "image_long_edge_px": IMAGE_LONG_EDGE_PX,
+        "image_max_bytes": IMAGE_MAX_BYTES,
     }
     return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()[:16]

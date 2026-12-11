@@ -11,6 +11,12 @@
 # Usage:  ./scripts/local-bootstrap.sh
 # Docs:   docs/runbooks/local-testing.md   (humans)
 #         CLAUDE.md "Local development"    (agents)
+
+# Before running this script, you may want to run the following to get data from S3
+# aws s3 sync s3://askwri-data/documents/ search-service/data/
+# aws s3 sync s3://askwri-data/cache/     search-service/data/cache/
+# Note there are 990 PDFs in the baseline corpus, but only 168 rows in documents.csv
+
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -26,10 +32,10 @@ step "Preflight"
 command -v docker >/dev/null || fail "docker not installed / not on PATH"
 [ -x "$SS/venv/bin/python" ] || fail "search-service/venv missing — see docs/runbooks/phase0-cutover.md"
 pdf_count=$(find "$DATA" -maxdepth 1 -name '*.pdf' 2>/dev/null | wc -l | tr -d ' ')
-[ "$pdf_count" -eq 169 ] || fail "corpus incomplete: $pdf_count/169 PDFs in search-service/data — restore before bootstrapping"
+[ "$pdf_count" -eq 990 ] || fail "corpus incomplete: $pdf_count/990 PDFs in search-service/data — restore before bootstrapping"
 [ -f "$DATA/documents.csv" ] || fail "search-service/data/documents.csv missing"
 [ -d "$DATA/cache" ] || fail "warm cache missing (search-service/data/cache) — migration would re-embed ~30k chunks (~\$1); restore the cache or delete this check deliberately"
-echo "corpus OK: 169 PDFs + documents.csv + warm cache"
+echo "corpus OK: 990 PDFs + documents.csv + warm cache"
 
 step "Symlink /tmp/askWRI_docs -> search-service/data"
 if [ ! -e /tmp/askWRI_docs ] && [ ! -L /tmp/askWRI_docs ]; then
@@ -60,7 +66,8 @@ SESSION_SECRET=local-dev-session-secret-0123456789abcdef
 CATALOG_SOURCE=postgres
 SEARCH_SERVICE_URL=http://127.0.0.1:8000
 # S3 -> local MinIO (docker-compose.local.yml). Console: http://localhost:9001
-AWS_ENDPOINT_URL=http://localhost:9000
+# Host port 9002 (not 9000 — a Windows process can hold 9000 under WSL2).
+AWS_ENDPOINT_URL=http://localhost:9002
 AWS_ACCESS_KEY_ID=local-askwri
 AWS_SECRET_ACCESS_KEY=local-askwri-secret
 AWS_REGION=us-east-2
@@ -95,8 +102,15 @@ DATABASE_URL=postgresql://askwri:password@localhost:5432/qa
 RETRIEVAL_BACKEND=postgres
 KEYWORD_BACKEND=sparse
 REQUIRE_DB_TESTS=1
-# S3 -> local MinIO (docker-compose.local.yml)
-AWS_ENDPOINT_URL=http://localhost:9000
+# Corpus + warm cache live in the repo (gitignored). Without these the
+# defaults are /tmp/askWRI_docs and /tmp/askWRI_cache, so the migration script
+# finds no cached embeddings and re-embeds ~30k chunks via OpenAI (~$1, and it
+# fails outright with no OPENAI_API_KEY). Relative to search-service/.
+DOCUMENTS_LOCAL_DIR=./data
+CACHE_DIR=./data/cache
+# S3 -> local MinIO (docker-compose.local.yml). Host port 9002 (not 9000 —
+# a Windows process can hold 9000 under WSL2).
+AWS_ENDPOINT_URL=http://localhost:9002
 AWS_ACCESS_KEY_ID=local-askwri
 AWS_SECRET_ACCESS_KEY=local-askwri-secret
 AWS_REGION=us-east-2
@@ -113,8 +127,12 @@ step "Schema migrations"
 (cd "$REPO_ROOT" && npm run migration:run)
 
 step "Corpus -> Postgres (warm cache; skipped when already loaded)"
+# 168 = rows in search-service/data/documents.csv (the S3 corpus). The old 169
+# figure counted a duplicate PDF that S3 does not have — see
+# docs/runbooks/phase0-cutover.md "168, not 169".
+BASELINE_DOCS=168
 docs=$(psql_local "SELECT count(*) FROM documents" || echo 0)
-if [ "${docs:-0}" -ge 169 ]; then
+if [ "${docs:-0}" -ge "$BASELINE_DOCS" ]; then
   echo "skip: $docs documents already present"
 else
   (cd "$SS" && ./venv/bin/python -m scripts.migrate_csv_to_postgres)
@@ -129,7 +147,10 @@ else
 fi
 
 step "MinIO seed (bucket askwri-data; bare-filename keys matching migrated s3_key)"
-docker run --rm --network askwri-local -v "$DATA:/corpus:ro" --entrypoint /bin/sh minio/mc -c "\
+# The server image bundles `mc` at /usr/bin/mc (verified against the pinned tag),
+# so no separate minio/mc pull is needed — that repo is no longer pullable from
+# Docker Hub or quay.io. Keep this tag in sync with docker-compose.local.yml.
+docker run --rm --network askwri-local -v "$DATA:/corpus:ro" --entrypoint /bin/sh ghcr.io/coollabsio/minio:RELEASE.2025-10-15T17-29-55Z -c "\
   mc alias set local http://askwri-minio:9000 local-askwri local-askwri-secret >/dev/null && \
   mc mb --ignore-existing local/askwri-data && \
   mc mirror --exclude 'cache/*' --exclude 'feedback/*' --exclude 'documents.csv' /corpus local/askwri-data"
@@ -145,10 +166,10 @@ counts=$(psql_local "SELECT (SELECT count(*) FROM documents) || '/' ||
 echo "docs/searchable/texts/missing_embeddings = $counts"
 IFS=/ read -r docs searchable texts missing <<<"$counts"
 [ "$missing" -eq 0 ]      || fail "$missing chunks missing embeddings — re-run the sparse/embedding backfill"
-[ "$docs" -ge 169 ]       || fail "only $docs documents (baseline corpus is 169) — corpus load incomplete"
-[ "$texts" -ge 169 ]      || fail "only $texts document_texts rows — text extraction incomplete"
-[ "$searchable" -ge 169 ] || fail "only $searchable searchable docs — baseline corpus not fully indexed"
-[ "$docs" -eq 169 ] || echo "note: $((docs - 169)) doc(s) above the 169 baseline (worker e2e canaries / drafts) — expected"
+[ "$docs" -ge "$BASELINE_DOCS" ]       || fail "only $docs documents (baseline corpus is $BASELINE_DOCS) — corpus load incomplete"
+[ "$texts" -ge "$BASELINE_DOCS" ]      || fail "only $texts document_texts rows — text extraction incomplete"
+[ "$searchable" -ge "$BASELINE_DOCS" ] || fail "only $searchable searchable docs — baseline corpus not fully indexed"
+[ "$docs" -eq "$BASELINE_DOCS" ] || echo "note: $((docs - BASELINE_DOCS)) doc(s) above the $BASELINE_DOCS baseline (worker e2e canaries / drafts) — expected"
 echo "corpus verified"
 vocab=$(psql_local "SELECT count(*) FROM keyword_vocab" || echo "n/a")
 echo "sparse vocab terms: $vocab (expect ~184395)"

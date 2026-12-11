@@ -34,7 +34,7 @@ graph TB
             ECR[ECR Repositories]
             CW[CloudWatch Logs]
             S3[(S3<br/>TF State · Documents · Eval)]
-            RDS[(RDS PostgreSQL<br/>Query Logs · Feedback)]
+            RDS[(RDS PostgreSQL<br/>Corpus · Query Logs · Feedback)]
         end
 
         NextJS --> RDS
@@ -197,8 +197,9 @@ Push to the appropriate branch to trigger deployment:
 git push origin qa
 ```
 
-**`main` and `production` deploy production immediately** — no promotion step, no
-approval gate. Never target `main` with a PR. Releases go to `production` per
+**`production` deploys production immediately** — no promotion step, no approval
+gate (`deploy-production.yml` triggers on `production` only). Never target `main`
+with a PR: it is stale and is no release path. Releases go to `production` per
 [`docs/runbooks/production-release.md`](docs/runbooks/production-release.md); read
 that runbook start to finish before releasing.
 
@@ -252,7 +253,7 @@ docker run -p 3000:3000 askwri-app
 | Workflow | Trigger | Description |
 |----------|---------|-------------|
 | `deploy-qa.yml` | Push to `qa` branch | Deploy to QA environment |
-| `deploy-production.yml` | Push to `main`/`production` | **Deploy to Production — no gate** |
+| `deploy-production.yml` | Push to `production` | **Deploy to Production — no gate** |
 | `pr-check.yml` | Pull requests | Run tests and validate |
 | `destroy.yml` | Manual | Tear down infrastructure |
 

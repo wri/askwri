@@ -6,6 +6,7 @@ import { auditActor } from '../../lib/auth/identity'
 import { basename } from 'path'
 import { s3ClientConfig } from '../../lib/s3'
 import { PROVENANCE_KEY } from '../../lib/metadataProvenance'
+import type { LatestJudgment } from '../../lib/judge'
 
 // Whitelisted editable metadata fields (entity property -> column handled by TypeORM)
 export const EDITABLE_FIELDS = [
@@ -167,7 +168,13 @@ export interface AdminDocumentDetail {
     stage: string | null
     error: string | null
     attempts: number
+    parseMode: string
+    awaitingBatch: boolean
   } | null
+  /** Rows of parse_pages for the document's current source file only, so the
+   *  counts are of non-blank pages: blank pages have no row. */
+  parse: { pendingPages: number; submittedPages: number }
+  latestJudgment: LatestJudgment | null
 }
 
 export async function getAdminDocumentDetail(
@@ -197,11 +204,38 @@ export async function getAdminDocumentDetail(
     [id],
   )
   const jobs = await AppDataSource.query(
-    `SELECT status, stage, error, attempts FROM ingestion_jobs
-     WHERE document_id = $1 ORDER BY created_at DESC LIMIT 1`,
+    `SELECT status, stage, error, attempts, parse_mode AS "parseMode",
+            awaiting_batch AS "awaitingBatch"
+     FROM ingestion_jobs WHERE document_id = $1 ORDER BY created_at DESC LIMIT 1`,
     [id],
   )
-  return { document, summaries, tags, collections, latestJob: jobs[0] ?? null }
+  const [pageCounts] = await AppDataSource.query(
+    `SELECT count(*) FILTER (WHERE p.status = 'pending')::int AS "pendingPages",
+            count(*) FILTER (WHERE p.status = 'submitted')::int AS "submittedPages"
+     FROM parse_pages p JOIN documents d ON d.id = p.document_id
+     WHERE p.document_id = $1
+       AND (d.content_hash IS NULL OR p.content_hash = d.content_hash)`,
+    [id],
+  )
+  const judgments: LatestJudgment[] = await AppDataSource.query(
+    `SELECT score::float AS score, threshold::float AS threshold, promoted, error,
+            fields, model, created_at AS "createdAt"
+     FROM metadata_judgments WHERE document_id = $1
+     ORDER BY created_at DESC LIMIT 1`,
+    [id],
+  )
+  return {
+    document,
+    summaries,
+    tags,
+    collections,
+    latestJob: jobs[0] ?? null,
+    parse: {
+      pendingPages: pageCounts?.pendingPages ?? 0,
+      submittedPages: pageCounts?.submittedPages ?? 0,
+    },
+    latestJudgment: judgments[0] ?? null,
+  }
 }
 
 /** Columns the document editor renders as a dropdown of values already in use
@@ -288,6 +322,9 @@ export async function updateDocumentFields(
   }
   const updated = Object.keys(after)
   if (updated.length === 0) return { updated }
+
+  // A person editing a judge-promoted document has now checked it (judge spec §4.2).
+  if (doc.verifiedBy === 'judge') doc.verifiedBy = 'human'
 
   // Provenance: mark every edited metadata field 'human' so the worker
   // (parse/summarize) and CSV import never overwrite an admin edit. Both writers
@@ -378,6 +415,12 @@ export async function setDocumentStatus(
     return { error: 'can only promote needs_review → searchable' }
   }
   doc.status = toStatus
+  // A person promoting (or restoring) a document vouches for its metadata.
+  // Only a move to searchable clears the marker; a withdraw leaves it alone, so the
+  // audit must describe the flip only when it actually happens.
+  const verifiedByChanged =
+    doc.verifiedBy === 'judge' && toStatus === 'searchable'
+  if (toStatus === 'searchable') doc.verifiedBy = 'human'
   // Transactional: mutation + audit committed atomically.
   await AppDataSource.transaction(async (em) => {
     await em.getRepository(Document).save(doc)
@@ -388,41 +431,118 @@ export async function setDocumentStatus(
         auditActor(identity).actorUserId,
         auditActor(identity).source,
         id,
-        { status: fromStatus },
-        { status: toStatus },
+        verifiedByChanged
+          ? { status: fromStatus, verifiedBy: 'judge' }
+          : { status: fromStatus },
+        verifiedByChanged
+          ? { status: toStatus, verifiedBy: 'human' }
+          : { status: toStatus },
       ],
     )
   })
   return { fromStatus }
 }
 
-/** Re-enqueue ingestion for a document unless an open job already exists. */
-export async function reenqueueIngestion(
+/**
+ * Confirm a judge-promoted document's metadata: verified_by 'judge' -> 'human'.
+ * This is the spot-check action on the review page's judge-promoted list.
+ */
+export async function verifyDocument(
   id: string,
   identity: AdminIdentity,
-): Promise<{ jobId: string } | { error: string } | null> {
+): Promise<{ ok: true } | { error: string } | null> {
   const doc = await AppDataSource.getRepository(Document).findOne({
     where: { id },
   })
   if (!doc) return null
+  if (doc.verifiedBy !== 'judge') {
+    return { error: 'only judge-promoted documents can be confirmed' }
+  }
+  const { actorUserId, source } = auditActor(identity)
+  await AppDataSource.transaction(async (em) => {
+    // Conditional on the marker still being 'judge': two concurrent Confirms then
+    // cannot both log a 'verify' audit row describing the same transition.
+    const updated: { id: string }[] = await em.query(
+      `UPDATE documents SET verified_by = 'human' WHERE id = $1 AND verified_by = 'judge' RETURNING id`,
+      [id],
+    )
+    if (updated.length === 0) return
+    await em.query(
+      `INSERT INTO audit_log (actor_user_id, source, action, entity_type, entity_id, before, after)
+       VALUES ($1, $2, 'verify', 'document', $3, $4, $5)`,
+      [
+        actorUserId,
+        source,
+        id,
+        { verifiedBy: 'judge' },
+        { verifiedBy: 'human' },
+      ],
+    )
+  })
+  return { ok: true }
+}
+
+/**
+ * Re-enqueue ingestion for a document.
+ *
+ * Default: a nightly job (parsed in the midnight-Eastern batch); refused while
+ * an open job exists. `immediate`: a job that parses at once at full price; on
+ * an open job it switches that job to immediate and clears awaiting_batch
+ * instead of refusing (spec 7). The worker never re-sends a page that is
+ * already in a batch; such a job still waits for that batch's reply.
+ *
+ * The switch affects the parse stage only. A job already past `parse` is not
+ * interrupted and publishes the text it has, so `switched: true` means the mode
+ * was recorded, not that the document will be parsed again.
+ */
+export async function reenqueueIngestion(
+  id: string,
+  identity: AdminIdentity,
+  opts: { immediate?: boolean } = {},
+): Promise<{ jobId: string; switched?: boolean } | { error: string } | null> {
+  const doc = await AppDataSource.getRepository(Document).findOne({
+    where: { id },
+  })
+  if (!doc) return null
+  const parseMode = opts.immediate ? 'immediate' : 'nightly'
   // The partial unique index ingestion_jobs_one_open_per_doc is the arbiter:
   // ON CONFLICT (document_id) WHERE <index predicate> infers it, making the
   // open-job check and the insert one atomic statement (no enqueue race).
   const [job] = await AppDataSource.query(
-    `INSERT INTO ingestion_jobs (document_id, status) VALUES ($1, 'queued')
+    `INSERT INTO ingestion_jobs (document_id, status, parse_mode) VALUES ($1, 'queued', $2)
      ON CONFLICT (document_id) WHERE status IN ('queued', 'running') DO NOTHING
      RETURNING id`,
+    [id, parseMode],
+  )
+  if (job) {
+    await writeAudit({
+      ...auditActor(identity),
+      action: 'create',
+      entityType: 'ingestion_job',
+      entityId: job.id,
+      after: { documentId: id, status: 'queued', parseMode },
+    })
+    return { jobId: job.id }
+  }
+  if (!opts.immediate) return { error: 'an open ingestion job already exists' }
+  // A CTE so the driver returns plain rows for this UPDATE … RETURNING.
+  const [open] = await AppDataSource.query(
+    `WITH u AS (
+       UPDATE ingestion_jobs SET parse_mode = 'immediate', awaiting_batch = false, updated_at = now()
+       WHERE document_id = $1 AND status IN ('queued', 'running')
+       RETURNING id
+     ) SELECT id FROM u`,
     [id],
   )
-  if (!job) return { error: 'an open ingestion job already exists' }
+  if (!open) return { error: 'the open job just finished; try again' }
   await writeAudit({
     ...auditActor(identity),
-    action: 'create',
+    action: 'update',
     entityType: 'ingestion_job',
-    entityId: job.id,
-    after: { documentId: id, status: 'queued' },
+    entityId: open.id,
+    after: { documentId: id, parseMode: 'immediate', awaitingBatch: false },
   })
-  return { jobId: job.id }
+  return { jobId: open.id, switched: true }
 }
 
 /**

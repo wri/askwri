@@ -206,6 +206,17 @@ class Settings(BaseSettings):
     reclassify_poll_first: bool = True          # poll reclassify_jobs before ingestion_jobs
     quality_min_chars_per_page: int = 200      # extraction_confidence gate input
 
+    # Metadata judge (docs/superpowers/specs/2026-12-08-metadata-judge-autopromote-design.md).
+    # A System One decision model through OpenRouter's Decisions API, on the
+    # same WRI key as the parser (openrouter_api_key). Pinned, never an alias:
+    # judge_threshold is calibrated against this exact model
+    # (worker/judge_calibrate.py, evaluation/judge/).
+    judge_model: str = "cloudflare/clef-flash"   # calibrated: evaluation/judge/calibration-2026-12-08.md
+    judge_threshold: float = 0.7                 # calibrated: same report
+    judge_autopromote: bool = True    # False: score and record, never promote
+    judge_text_chars: int = 12000     # same window the extractor reads (parse.py)
+    judge_timeout_s: float = 60.0
+
     # Dense embedding model for BOTH worker chunk writes and query-side
     # retrieval (spec v3 §4: Cohere embed-v4 via Bedrock — an API call, no
     # self-hosted model). The English bm25s sparse lane is independent of
@@ -241,6 +252,36 @@ class Settings(BaseSettings):
     # Worker-wide escape hatch: bypass the parse cache for every job. For one
     # document, use `reingest_all --ids <id> --reparse` instead.
     force_reparse: bool = False
+
+    # Nightly batch parse (docs/superpowers/specs/2026-12-10-large-doc-nightly-batch-parse-design.md).
+    # Off: every job parses in real time whatever its parse_mode (the kill
+    # switch, and the default until rollout). Results of batches already
+    # submitted are still collected while off.
+    parse_batch_enabled: bool = False
+    parse_batch_timezone: str = "America/New_York"
+    parse_batch_submit_local: str = "00:00"   # HH:MM in parse_batch_timezone
+    parse_batch_max_pages: int = 5000         # per night; the rest goes first the next night
+    parse_batch_poll_minutes: int = 10        # how often submitted batches are checked
+    parse_batch_stale_hours: int = 30         # submitted longer ago than this -> real time
+    # Same model as parse_openrouter_model (tests/test_model_pins.py).
+    parse_batch_route: str = "anthropic/claude-sonnet-5.5"
+    # How a batch item reaches its page: "inline" (base64 in the item body) or
+    # "url" (presigned S3 link). Probe 5.4.1: url items failed ("Unable to
+    # download the file") because a link signed with the task role's temporary
+    # credentials dies before the batch runs; inline succeeded. Inline needs
+    # OpenRouter to permit it for the account.
+    parse_batch_file_transport: Literal["url", "inline"] = "inline"
+    parse_page_url_ttl_s: int = 172800        # presigned link lifetime (48h)
+    # Single-page files (split once, reused by batch, recovery and resume).
+    # Deleted once the document's text is stitched.
+    parse_pages_s3_prefix: str = "derived/parse-pages/"
+    # finish=length: one retry at policy.LENGTH_RETRY_MAX_TOKENS before the
+    # text-layer fallback. Probe 5.4.3: false when the overflow is repetition,
+    # not reasoning.
+    parse_length_retry: bool = True
+    # Flag-only quality check (spec 4.3): pages under this numbers-kept ratio
+    # are flagged low_quality. Never retries or fails anything.
+    parse_quality_flag_below: float = 0.85
 
     # Bedrock placement for embed-v4 (spec v3 §5): infra is us-east-2 but
     # embed-v4 is not natively there — call the nearest hosting region

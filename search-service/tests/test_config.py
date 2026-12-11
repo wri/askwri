@@ -95,3 +95,25 @@ def test_topic_tagging_settings_defaults():
     assert s.tag_embed_batch_size == 100
     assert s.classify_topic_only is False
     assert s.reclassify_poll_first is True
+
+
+def test_batch_parse_settings_default_off_and_eastern_midnight():
+    from app.config import Settings
+    s = Settings()
+    assert s.parse_batch_enabled is False
+    assert s.parse_batch_timezone == "America/New_York"
+    assert s.parse_batch_submit_local == "00:00"
+    assert s.parse_batch_max_pages == 5000
+    assert s.parse_batch_stale_hours == 30
+    assert s.parse_batch_file_transport == "inline"
+    assert s.parse_pages_s3_prefix == "derived/parse-pages/"
+    assert s.parse_length_retry is True
+    assert s.parse_quality_flag_below == 0.85
+
+
+def test_batch_file_transport_is_validated():
+    import pytest
+    from pydantic import ValidationError
+    from app.config import Settings
+    with pytest.raises(ValidationError):
+        Settings(parse_batch_file_transport="ftp")

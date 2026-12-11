@@ -12,10 +12,12 @@ file is the *reusable* procedure distilled from it. When the two disagree, this 
 
 Read these before anything else. Each one cost real time or real risk.
 
-1. **Pushing or merging to `main` deploys production, ungated.** `main` is stale
-   (`7c91ffe`) and would *downgrade* prod over a newer schema. A release is
-   `qa` → `production` via PR. Never target `main`. This has caused two accidental
-   production deploys (PR #360 on 2026-08-25, PR #395 on 2026-09-02).
+1. **Pushing to `production` deploys production, ungated.** `deploy-production.yml`
+   fires on pushes to `production` only — `main` was removed from its trigger on
+   2026-10-02 (`072ab6a`). `main` is stale (`7c91ffe`) and would *downgrade* prod
+   over a newer schema, so a release is `qa` → `production` via PR and `main` is
+   never a target. Two accidental production deploys happened while `main` still
+   triggered the workflow (PR #360 on 2026-08-25, PR #395 on 2026-09-02).
 
 2. **A green workflow does not mean a successful deploy.** The app service has
    `deployment_circuit_breaker { rollback = true }`. A completed rollback *is* a steady

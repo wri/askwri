@@ -90,7 +90,7 @@ d('getCorpusHealth (DB integration)', () => {
     const h = await getCorpusHealth()
     expect(h.worker).toBeTruthy()
     expect(h.worker).toHaveProperty('status')
-    expect(['idle', 'processing', 'pending', 'stale']).toContain(
+    expect(['idle', 'processing', 'pending', 'stale', 'waiting']).toContain(
       h.worker.status,
     )
     expect(h.worker).toHaveProperty('queueDepth')

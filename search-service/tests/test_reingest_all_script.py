@@ -52,7 +52,9 @@ def stub_pool(monkeypatch):
                 pass
 
         monkeypatch.setattr(ra, "get_pool", lambda: _Pool())
-        monkeypatch.setattr(ra, "enqueue", lambda c, doc_id: enqueued.append(doc_id))
+        monkeypatch.setattr(
+            ra, "enqueue", lambda c, doc_id, parse_mode="nightly": enqueued.append(doc_id)
+        )
         return conn, enqueued
 
     return _install
@@ -125,3 +127,36 @@ def test_no_reparse_flag_touches_no_stamps(stub_pool):
     conn, _ = stub_pool([("doc-b",)])
     ra.reingest_all(["doc-b"])
     assert not any(s.startswith("UPDATE") for s, _ in conn.queries)
+
+
+def test_immediate_flag_parses_and_requires_ids():
+    assert ra._parse_args(["--ids", "a,b", "--immediate"]).immediate is True
+    with pytest.raises(SystemExit):
+        ra.main(["--immediate"])
+
+
+def test_reparse_clears_the_page_store_and_immediate_reaches_enqueue(monkeypatch):
+    import contextlib
+
+    executed, enqueued = [], []
+
+    class Conn:
+        def execute(self, sql, params=None):
+            executed.append(sql)
+
+            class Result:
+                def fetchall(self):
+                    return [("d1",)]
+            return Result()
+
+    class Pool:
+        def connection(self):
+            return contextlib.nullcontext(Conn())
+
+    monkeypatch.setattr(ra, "get_pool", lambda: Pool())
+    monkeypatch.setattr(
+        ra, "enqueue", lambda conn, doc_id, parse_mode="nightly": enqueued.append((doc_id, parse_mode))
+    )
+    assert ra.reingest_all(["d1"], reparse=True, immediate=True) == 1
+    assert any("DELETE FROM parse_pages" in s for s in executed)
+    assert enqueued == [("d1", "immediate")]

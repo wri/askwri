@@ -15,6 +15,7 @@ load_env()  # local dev: .env.local then .env into os.environ (see app/env.py)
 from app.config import get_settings  # noqa: E402
 from app.db import get_pool  # noqa: E402
 from worker import intake_s3, queue  # noqa: E402
+from worker.parsing import batch  # noqa: E402
 from worker.stages import STAGE_ORDER, fetch_document, run_stage  # noqa: E402
 from worker.stages.reclassify import process_reclassify_batch  # noqa: E402
 from worker.stages.embed_tags import sweep_pending, build_all_embeddings  # noqa: E402
@@ -47,6 +48,10 @@ def process_one_job() -> bool:
         outcome = run_stage(next_stage, document_id)
         if outcome == "needs_review":
             queue.mark_needs_review(job_id, next_stage)
+        elif outcome == "deferred":
+            waiting = queue.defer(job_id)
+            logger.info(f"job {job_id} doc {document_id}: parse "
+                        f"{'waits for the nightly batch' if waiting else 're-queued for real time'}")
         elif next_stage == STAGE_ORDER[-1]:
             queue.mark_done(job_id, next_stage)
         else:
@@ -79,6 +84,7 @@ def run_tick() -> bool:
 
     Order each tick:
     1. Embed sweep tick (sweep_pending + build_all_embeddings, wrapped try/except)
+    1b. Nightly parse batch maintenance, including the kill switch and 30h recovery
     2. If reclassify_poll_first: process a configured batch (return early if worked)
     3. Reap stale jobs + intake_s3 sweep + process_one_job (existing poll loop)
     """
@@ -86,6 +92,12 @@ def run_tick() -> bool:
 
     # (1) Maintain candidate embeddings before any reclassification claim.
     _embed_sweep_tick()
+
+    # Maintenance must also run on ticks that return early for reclassification.
+    try:
+        batch.tick()
+    except Exception:  # noqa: BLE001
+        logger.exception("parse batch tick failed — continuing poll loop")
 
     # (2) Reclassify-before-ingest poll, bounded by the configured concurrency.
     if settings.reclassify_poll_first:

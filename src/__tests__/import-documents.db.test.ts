@@ -495,4 +495,74 @@ d('importDocuments() DB integration — new columns + validation + audit', () =>
     // would stamp 'external' provenance and enqueue a re-ingest for cosmetics.
     expect(result.decisions![0].action).toBe('skipped')
   })
+
+  // --- verified_by: a bulk import is a human edit ---
+
+  it('flat overwrite clears the judge-promoted marker', async () => {
+    const create: FlatImportRow = {
+      file_path: `${PREFIX}judge-flat.pdf`,
+      external_id: `${PREFIX}judge-flat`,
+      title: 'Judge Flat',
+    }
+    await importDocuments([create], { dryRun: false }, adminIdentity)
+    await AppDataSource.query(
+      `UPDATE documents SET verified_by = 'judge' WHERE external_id = $1`,
+      [`${PREFIX}judge-flat`],
+    )
+
+    const fix: FlatImportRow = {
+      file_path: `${PREFIX}judge-flat.pdf`,
+      external_id: `${PREFIX}judge-flat`,
+      title: 'Judge Flat Corrected',
+    }
+    const result = await importDocuments(
+      [fix],
+      { dryRun: false },
+      adminIdentity,
+    )
+    expect(result.updated).toBe(1)
+
+    const [doc] = await AppDataSource.query(
+      `SELECT title, verified_by FROM documents WHERE external_id = $1`,
+      [`${PREFIX}judge-flat`],
+    )
+    expect(doc.title).toBe('Judge Flat Corrected')
+    expect(doc.verified_by).toBe('human')
+  })
+
+  it('legacy fill-only-empty clears the judge-promoted marker', async () => {
+    const create: ImportRow = {
+      file_path: `${PREFIX}judge-legacy.pdf`,
+      metadata: { 'Article Title': 'Judge Legacy', languages: 'English' },
+      summary: '',
+    }
+    await importDocuments([create], { dryRun: false }, adminIdentity)
+    await AppDataSource.query(
+      `UPDATE documents SET verified_by = 'judge' WHERE external_id = $1`,
+      [`${PREFIX}judge-legacy`],
+    )
+
+    const fill: ImportRow = {
+      file_path: `${PREFIX}judge-legacy.pdf`,
+      metadata: {
+        'Article Title': 'Judge Legacy',
+        languages: 'English',
+        DOI: '10.9999/judge-legacy',
+      },
+      summary: '',
+    }
+    const result = await importDocuments(
+      [fill],
+      { dryRun: false },
+      adminIdentity,
+    )
+    expect(result.updated).toBe(1)
+
+    const [doc] = await AppDataSource.query(
+      `SELECT doi, verified_by FROM documents WHERE external_id = $1`,
+      [`${PREFIX}judge-legacy`],
+    )
+    expect(doc.doi).toBe('10.9999/judge-legacy')
+    expect(doc.verified_by).toBe('human')
+  })
 })

@@ -8,12 +8,14 @@ import { Tooltip } from '../components/Tooltip'
 import { Flash } from '../components/Flash'
 import { StatusChip } from '../components/StatusChip'
 import { adminFetch } from '../lib/api'
+import { NIGHTLY_NOTE } from '../../../lib/parseStatus'
 
 interface WorkerHealth {
   queueDepth: number
+  waitingForBatch: number
   lastProcessedAt: string | null
   intakeBacklog: number
-  status: 'idle' | 'processing' | 'pending' | 'stale'
+  status: 'idle' | 'processing' | 'pending' | 'stale' | 'waiting'
 }
 
 // A file the user uploaded this session. In-memory only (gone on page leave,
@@ -49,6 +51,10 @@ const STATUS_STYLES: Record<
   stale: {
     color: '#C11101',
     label: 'NOT RUNNING — dropped files are NOT being processed',
+  },
+  waiting: {
+    color: '#555',
+    label: 'waiting for the nightly parse batch (midnight US Eastern)',
   },
 }
 
@@ -92,6 +98,7 @@ const UploadPage = () => {
     total: number
   } | null>(null)
   const [dragOver, setDragOver] = useState(false)
+  const [parseNow, setParseNow] = useState(false)
   const [health, setHealth] = useState<WorkerHealth | null>(null)
   const [entries, setEntries] = useState<UploadEntry[]>([])
 
@@ -150,6 +157,7 @@ const UploadPage = () => {
           try {
             const form = new FormData()
             form.append('files', f)
+            if (parseNow) form.append('parseMode', 'immediate')
             const res = await fetch('/api/admin/intake', {
               method: 'POST',
               body: form,
@@ -202,7 +210,7 @@ const UploadPage = () => {
         setBusy(false)
       }
     },
-    [loadHealth],
+    [loadHealth, parseNow],
   )
 
   const handlePick = () =>
@@ -321,7 +329,7 @@ const UploadPage = () => {
     <Box>
       <Heading size='lg' style={{ marginBottom: 8 }}>
         Upload PDFs to intake{' '}
-        <Tooltip help='Uploaded PDFs are placed in the S3 intake/ queue. The ingestion worker (a separate process) polls every ~10s, computes a content hash for dedup, registers a draft documents row, and drives the file through parse → language → summarize → classify → embed → publish. If the worker is not running, files sit in intake/ unprocessed — check the worker status panel below.'>
+        <Tooltip help='Uploaded PDFs are placed in the S3 intake/ queue. The ingestion worker (a separate process) polls every ~10s, computes a content hash for dedup, registers a draft documents row, and drives the file through parse → language → summarize → classify → embed → publish → judge. If the worker is not running, files sit in intake/ unprocessed — check the worker status panel below.'>
           How does upload work?
         </Tooltip>
       </Heading>
@@ -355,7 +363,11 @@ const UploadPage = () => {
             <Tooltip help='Documents currently queued or being processed by the pipeline.'>
               Queue depth
             </Tooltip>
-            : {health.queueDepth} ·{' '}
+            : {health.queueDepth}{' '}
+            <span>
+              {`Waiting for tonight's batch: ${health.waitingForBatch ?? 0}`}
+            </span>{' '}
+            ·{' '}
             <Tooltip help='Uploaded files the worker has not registered yet. A non-zero backlog right after an upload is normal.'>
               Intake backlog
             </Tooltip>
@@ -382,6 +394,26 @@ const UploadPage = () => {
           setError(null)
         }}
       />
+
+      <label
+        style={{
+          display: 'flex',
+          gap: 8,
+          alignItems: 'center',
+          marginBottom: 4,
+        }}
+      >
+        <input
+          type='checkbox'
+          checked={parseNow}
+          onChange={(e) => setParseNow(e.target.checked)}
+          disabled={busy}
+        />
+        Parse now (full price)
+      </label>
+      <Text style={{ fontSize: 13, color: '#666', marginBottom: 12 }}>
+        {NIGHTLY_NOTE}
+      </Text>
 
       <div
         role='button'

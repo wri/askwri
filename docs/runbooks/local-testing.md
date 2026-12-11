@@ -62,7 +62,7 @@ always wins. The deploy-day `.env` is never touched.
 | AWS service                         | Local substitute                                                           | How                                                                                                                                    |
 | ----------------------------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | RDS Postgres                        | docker container `askwri-pg`, db `qa`                                      | `DATABASE_URL=postgresql://askwri:password@localhost:5432/qa` in both `.env.local` and `search-service/.env.local` (bootstrap-written) |
-| S3 documents bucket                 | MinIO container `askwri-minio` (bucket `askwri-data`, seeded by bootstrap) | `AWS_ENDPOINT_URL=http://localhost:9000` in the `.env.local` files; local-dir fallback still available via `DOCUMENTS_LOCAL_DIR`       |
+| S3 documents bucket                 | MinIO container `askwri-minio` (bucket `askwri-data`, seeded by bootstrap) | `AWS_ENDPOINT_URL=http://localhost:9002` in the `.env.local` files (host port 9002, not 9000 — under WSL2 a Windows process can hold 9000 and docker silently drops the binding); local-dir fallback still available via `DOCUMENTS_LOCAL_DIR`       |
 | S3 intake drop                      | MinIO `intake/` prefix (the real S3 code path)                             | leave `INTAKE_LOCAL_DIR` unset; the worker sweeps MinIO. Legacy local-dir mode: set `INTAKE_LOCAL_DIR`                                 |
 | ECS Fargate (app / search / worker) | run each process directly                                                  | commands below                                                                                                                         |
 | Secrets Manager / task-def env      | `.env.local` (app) + `search-service/.env.local` (service & worker)        | note: the search-service reads **`search-service/.env(.local)`**, not the repo-root files                                              |
@@ -72,9 +72,8 @@ metadata extraction, summaries, tagging). `OPENAI_API_KEY` in
 `search-service/.env` or `search-service/.env.local` covers it (the bootstrap
 does not write it).
 Postgres state expected: all migrations applied — currently through
-`1781340000000` (sparse lane, authors/url/date columns, metadata-provenance
-`metadata_source` + key normalization) — and the sparse backfill run (see §7
-reset recipes if your db predates this).
+`1796688000000` (metadata judge; `src/db/migrations/` is the live list) — and the
+sparse backfill run (see §7 reset recipes if your db predates this).
 
 Cannot be tested locally (deploy-only surface):
 
@@ -123,9 +122,9 @@ and the merge process use:
 
 | Command                    | What it covers                                                                                                | Expected                               |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
-| `npm test`                 | app tier (Jest, jsdom; DB suites run via `.env.test.local`)                                                   | 33 suites / 260 tests passed, 0 failed |
-| `npm run test:db`          | the `*.db.test.ts` suites only, serialized with `--runInBand` (they share the docker pg and race in parallel) | 14 suites / 99 tests                   |
-| `npm run test:python`      | search-service + worker; DB-gated suites create **scratch databases** (`askwri_*_test`) and never touch `qa`  | 140 pass, 1 skipped                    |
+| `npm test`                 | app tier (Jest, jsdom; DB suites run via `.env.test.local`)                                                   | green, 0 failed                        |
+| `npm run test:db`          | the `*.db.test.ts` suites only, serialized with `--runInBand` (they share the docker pg and race in parallel) | green, 0 failed                        |
+| `npm run test:python`      | search-service + worker; DB-gated suites create **scratch databases** (`askwri_*_test`) and never touch `qa`  | green, 1 skipped                       |
 | `npm run lint`             | eslint                                                                                                        | clean                                  |
 | `npx next build --webpack` | prod build (**not** plain `next build` — Turbopack panics on the `search-service/venv` symlink)               | green                                  |
 
@@ -240,9 +239,11 @@ docker exec askwri-pg psql -U askwri -d qa -c \
 
 Verify the published doc end-to-end:
 
-- `documents.status = 'needs_review'` — since issue #310 the worker never
-  auto-publishes a new document; it appears in `/admin/review` for promotion
-  regardless of extraction confidence. (Only a RE-ingested doc that was
+- `documents.status = 'needs_review'` — documents wait in `needs_review` unless
+  the judge stage promotes them, and they appear in `/admin/review`
+  regardless of extraction confidence. Locally the judge only runs with
+  `OPENROUTER_API_KEY` set; without it the stage records nothing and every
+  document waits in `needs_review` as before. (Only a RE-ingested doc that was
   already `searchable` comes back as `searchable`.)
 - Metadata extracted by the parse stage: `title`, `authors`, `doi`,
   `year_published`, `article_type`, `wri_primary_office` populated with
@@ -256,13 +257,39 @@ Verify the published doc end-to-end:
 - A distinctive phrase from the PDF finds it via `/query` (both lanes — use
   `"rerank": false, "return_intermediate_results": true` and check
   `bm25_results` + `vector_results`).
-- New-doc passage context: the worker POSTs `/reindex` after publish to
-  refresh the service's in-memory texts; if the service wasn't running during
-  publish, restart it (or POST `/reindex` yourself) before checking passages.
+- New-doc passage context: `/reindex` refreshes the service's in-memory texts;
+  the worker POSTs it when the judge promotes a document (and when publish
+  restores a re-ingested one), and the admin promote route calls it too. If the
+  service wasn't running then, restart it (or POST `/reindex` yourself) before
+  checking passages.
 
 Note: a doc ingested while `keyword_corpus_stats` is empty (backfill never
 run) gets `sparse = NULL` and is keyword-lane-dark until the next backfill —
 the worker logs a warning when this happens.
+
+### Nightly parse batch lane
+
+To exercise the batch cycle locally rather than waiting for midnight, start the
+worker with `PARSE_BACKEND=sonnet`, `PARSE_BATCH_ENABLED=true`,
+`PARSE_BATCH_FILE_TRANSPORT=inline` (OpenRouter cannot fetch MinIO links),
+`PARSE_BATCH_POLL_MINUTES=1` and `PARSE_BATCH_SUBMIT_LOCAL=00:00` — `00:00`
+means the day's batch is always "missed", so the first loop submits at once.
+
+Inline needs a real OpenRouter key; `./scripts/with-worker-key.sh production
+<command>` runs a command with the WRI org key. The WRI account currently
+rejects the Batch API with 403 (a guardrail — see
+`docs/runbooks/pdf-parser-migration.md` §16), so the cycle can only be exercised
+with a key that has batch access.
+
+The observed cycle (`docs/research/2026-12-10-parse-batch-local-validation.md`):
+the parse stage returns `deferred` and the job parks (`awaiting_batch=true`),
+submit marks the pages `submitted`, the collector fills
+`parse_batches.billed_cost` ($0.0054 for a page the real-time path parsed for
+$0.0107), and the next claim finalizes the page from the batch reply. A
+one-page canary from `scripts.make_canary_pdf` is enough.
+
+Setting `PARSE_BATCH_ENABLED=false` (or stopping the worker) gives the
+kill-switch behaviour: parked jobs are released and parse in real time.
 
 ---
 

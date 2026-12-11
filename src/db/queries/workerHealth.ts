@@ -3,14 +3,16 @@ import { s3ClientConfig } from '../../lib/s3'
 import { ListObjectsV2Command, S3Client } from '@aws-sdk/client-s3'
 
 export interface WorkerHealth {
-  /** Open (queued + running) ingestion jobs. */
+  /** Open jobs the worker can run now: queued + running, not parked for the nightly batch. */
   queueDepth: number
+  /** Jobs parked until the nightly parse batch returns (awaiting_batch). */
+  waitingForBatch: number
   /** Most recent job transition (updated_at across all jobs), ISO string or null. */
   lastProcessedAt: string | null
   /** Files in the S3 intake/ prefix that have no registered documents row yet. */
   intakeBacklog: number
-  /** Worker status inferred from the above: 'idle' | 'processing' | 'pending' | 'stale'. */
-  status: 'idle' | 'processing' | 'pending' | 'stale'
+  /** 'idle' | 'processing' | 'pending' | 'stale' | 'waiting' (see deriveStatus). */
+  status: 'idle' | 'processing' | 'pending' | 'stale' | 'waiting'
 }
 
 /** Default staleness threshold for intake files (2× the worker poll cycle). */
@@ -19,11 +21,14 @@ const DEFAULT_STALE_THRESHOLD_SECONDS = 20
 /**
  * Worker health from DB + S3 state (no heartbeat needed).
  *
- * - `processing`: open jobs exist (queued/running) → the worker is active.
+ * - `processing`: runnable jobs exist (queued/running, not parked) → the worker
+ *   is active.
  * - `pending`: files sit in intake/ but were dropped < threshold ago → the
  *   worker likely just hasn't polled yet (polls every ~10s). NOT an error.
  * - `stale`: files sit in intake/ older than the threshold with no open job →
  *   the worker is down or not picking them up (the "uploads vanish" symptom).
+ * - `waiting`: nothing to run now, but jobs are parked for tonight's parse
+ *   batch → the worker is healthy, just idle by design.
  * - `idle`: no open jobs AND no intake backlog → the worker is caught up.
  *
  * The `stale` signal (vs `pending`) is what makes this diagnosable without
@@ -40,29 +45,52 @@ export async function getWorkerHealth(
 
   const [row] = await AppDataSource.query(`
     SELECT
-      count(*) FILTER (WHERE status IN ('queued', 'running'))::int AS "queueDepth",
+      count(*) FILTER (WHERE status IN ('queued', 'running') AND NOT awaiting_batch)::int AS "queueDepth",
+      count(*) FILTER (WHERE status = 'queued' AND awaiting_batch)::int AS "waitingForBatch",
       max(updated_at) AS "lastProcessedAt"
     FROM ingestion_jobs
   `)
   const queueDepth: number = row?.queueDepth ?? 0
+  const waitingForBatch: number = row?.waitingForBatch ?? 0
   const lastProcessedAt: string | null = row?.lastProcessedAt ?? null
 
   const { count, oldestAgeSeconds } = await countIntakeBacklog(
     staleThresholdSeconds,
   )
 
-  let status: WorkerHealth['status']
-  if (queueDepth > 0) {
-    status = 'processing'
-  } else if (count > 0) {
-    // Intake files exist with no job — distinguish "just dropped" from "stale"
-    // using the oldest unregistered file's age (from S3 LastModified).
-    status = oldestAgeSeconds > staleThresholdSeconds ? 'stale' : 'pending'
-  } else {
-    status = 'idle'
-  }
+  const status = deriveStatus(
+    { queueDepth, waitingForBatch, intakeBacklog: count, oldestAgeSeconds },
+    staleThresholdSeconds,
+  )
 
-  return { queueDepth, lastProcessedAt, intakeBacklog: count, status }
+  return {
+    queueDepth,
+    waitingForBatch,
+    lastProcessedAt,
+    intakeBacklog: count,
+    status,
+  }
+}
+
+/**
+ * Status from the three signals, most-urgent first: runnable work → processing;
+ * intake files → stale/pending (a stuck upload is a real fault, so it outranks
+ * parked jobs); parked jobs → waiting; otherwise idle.
+ */
+export function deriveStatus(
+  h: {
+    queueDepth: number
+    waitingForBatch: number
+    intakeBacklog: number
+    oldestAgeSeconds: number
+  },
+  staleThresholdSeconds: number,
+): WorkerHealth['status'] {
+  if (h.queueDepth > 0) return 'processing'
+  if (h.intakeBacklog > 0)
+    return h.oldestAgeSeconds > staleThresholdSeconds ? 'stale' : 'pending'
+  if (h.waitingForBatch > 0) return 'waiting'
+  return 'idle'
 }
 
 /**

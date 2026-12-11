@@ -289,8 +289,9 @@ single transaction, so a mid-run failure leaves no partial state.
 ## Known-open after the 2026-08-07 cutover
 
 - **The `production` GitHub Environment has no protection rules**, and
-  `deploy-production.yml` also fires on pushes to `main` — which is a
-  three-commit junk branch, not the release branch. Promotion is by PR from
+  `deploy-production.yml` fires on any push to `production` itself — while
+  `main` stays a three-commit junk branch, never a release path (it stopped
+  triggering the workflow on 2026-10-02, `072ab6a`). Promotion is by PR from
   `qa` to `production`. A required reviewer would remove the whole class of
   accident.
 - **Production's app task is `container_memory = 1024`** while qa runs 2048.

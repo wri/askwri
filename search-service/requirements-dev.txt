@@ -380,6 +380,10 @@ pypdf==6.21.4
     #   -c requirements.txt
     #   -r requirements.in
     #   llama-index-readers-file
+pypdfium2==5.15.2
+    # via
+    #   -c requirements.txt
+    #   -r requirements.in
 pystemmer==2.2.0.3
     # via
     #   -c requirements.txt
