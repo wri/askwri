@@ -17,7 +17,11 @@ import { Flash } from '../../components/Flash'
 import { RelationsPanel } from '../../components/RelationsPanel'
 import { JudgePanel } from '../../components/JudgePanel'
 import { PROVENANCE_KEY, PROVENANCE_LABEL } from '@/lib/metadataProvenance'
-import { REINGEST_NOTE, parseStatusLine } from '../../../../lib/parseStatus'
+import {
+  REINGEST_NOTE,
+  REINGEST_SWITCHED_NOTE,
+  parseStatusLine,
+} from '../../../../lib/parseStatus'
 import type { LatestJudgment } from '@/lib/judge'
 
 interface Detail {
@@ -824,12 +828,19 @@ const DocumentEditorPage = () => {
         )
         return
       }
-      await adminFetch(`/api/admin/documents/${id}/reingest`, {
-        method: 'POST',
-        body: JSON.stringify({ immediate }),
-      })
+      const result = await adminFetch<{ switched?: boolean }>(
+        `/api/admin/documents/${id}/reingest`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ immediate }),
+        },
+      )
       setNotice(
-        immediate ? 'Re-queued: parsing now at full price.' : REINGEST_NOTE,
+        !immediate
+          ? REINGEST_NOTE
+          : result.switched
+            ? REINGEST_SWITCHED_NOTE
+            : 'Re-queued: parsing now at full price.',
       )
       await load()
     } catch (err: any) {
