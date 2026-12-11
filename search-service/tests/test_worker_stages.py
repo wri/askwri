@@ -1562,6 +1562,41 @@ class TestDetectUnit:
         doc = (_EN_TEXT * 40) + "北京 上海 " + (_EN_TEXT * 40)
         assert detect(doc) == "en"
 
+    def test_bilingual_english_cover_does_not_mask_hi_body(self):
+        """Same cover-vs-body failure as zh/es, for Devanagari: a Hindi report
+        with English front matter must not be recorded as 'en'."""
+        from worker.stages.language import detect
+        cover = _EN_TEXT * 30          # ~7.8k chars of English front matter
+        body = _HI_TEXT * 120
+        assert detect(cover + body) == "hi"
+
+    def test_interleaved_hi_en_detects_hi_by_devanagari_fraction(self):
+        """Character evidence beats langdetect for Devanagari too: a mixed
+        window can be called 'en' while the body is plainly Hindi."""
+        from worker.stages.language import detect
+        mixed = _EN_TEXT + _HI_TEXT
+        doc = (mixed * 40) + (_EN_TEXT * 20)    # en-heavy tail (references)
+        assert detect(doc) == "hi"
+
+    def test_english_doc_mentioning_hindi_stays_en(self):
+        """A few Devanagari terms in an English doc must not trip the hi gate."""
+        from worker.stages.language import detect
+        doc = (_EN_TEXT * 40) + "नमस्ते दुनिया " + (_EN_TEXT * 40)
+        assert detect(doc) == "en"
+
+    def test_legacy_font_mojibake_is_not_rescued(self):
+        """documentsask-hin0.pdf (2026-12-11) has a legacy-font text layer:
+        Devanagari glyphs stored as Latin codepoints. pypdf extracts mojibake,
+        so no character test can see the script and it detects 'en'. This is
+        pinned as a KNOWN LIMITATION, not desired behaviour — the fix is a
+        re-parse under a model backend, which reads the rendered glyphs."""
+        from worker.stages.language import detect
+        mojibake = (
+            "Hkw–”; cgkyh ;kstukdkjksa vkSj dk;ZdrkZvksa ds fy, ,d "
+            "pj.kc) ekxZnf”kZdk A okf’kaxVu] Mhlh% oyZ~M fjlkslsZt "
+        )
+        assert detect(mojibake * 40) == "en"
+
     def test_unsupported_language_falls_back_to_en(self):
         """German (not in SUPPORTED) falls back to 'en'."""
         from worker.stages.language import detect
