@@ -124,6 +124,12 @@ def run_batch(idents: list) -> list:
     waits for it, then writes each page's text where the scorers read it."""
     import base64
 
+    # Scorers read the .md files directly. A rejected/interrupted run or a
+    # smaller --limit must not leave successful output from a previous batch.
+    for previous in out.glob("*.md"):
+        previous.unlink()
+    (out / "results.json").unlink(missing_ok=True)
+
     from worker.parsing import batch as nightly, batch_client, pagefiles
     from worker.parsing.openrouter import FINISH
     from app import config
