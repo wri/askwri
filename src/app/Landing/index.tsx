@@ -51,7 +51,7 @@ const Landing = () => {
         variant='warning'
         label='For WRI staff use only'
         size='full-width'
-        caption='This tool is being tested and is intended for WRI employees only, not for external use. It is currently limited to Knowledge Products published by the Cities program, in Bahasa Indonesian, Chinese, English, French, Hindi, Russian and Spanish.'
+        caption='This tool is being tested and is intended for WRI employees only, not for external use. It is currently limited to Knowledge Products published by the Cities program, in Bahasa Indonesian, Chinese, English, French, Hindi, Portuguese, Russian and Spanish.'
       />
 
       <section>
