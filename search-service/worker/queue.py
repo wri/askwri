@@ -44,6 +44,10 @@ def enqueue(conn, document_id, model_versions: dict | None = None, parse_mode: s
 
     parse_mode='immediate' on an already-open job switches it: the parse stage
     reads the mode off the running job, so the switch has to land here.
+
+    The switch reaches the parse stage only. A job that has already completed
+    'parse' is not interrupted: it publishes the text it already has, and the
+    document is parsed again only by a later ingest.
     """
     job_id = uuid.uuid4()
     row = conn.execute(

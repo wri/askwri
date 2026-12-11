@@ -490,6 +490,10 @@ export async function verifyDocument(
  * an open job it switches that job to immediate and clears awaiting_batch
  * instead of refusing (spec 7). The worker never re-sends a page that is
  * already in a batch; such a job still waits for that batch's reply.
+ *
+ * The switch affects the parse stage only. A job already past `parse` is not
+ * interrupted and publishes the text it has, so `switched: true` means the mode
+ * was recorded, not that the document will be parsed again.
  */
 export async function reenqueueIngestion(
   id: string,
