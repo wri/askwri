@@ -84,14 +84,20 @@ def run_tick() -> bool:
 
     Order each tick:
     1. Embed sweep tick (sweep_pending + build_all_embeddings, wrapped try/except)
+    1b. Nightly parse batch maintenance, including the kill switch and 30h recovery
     2. If reclassify_poll_first: process a configured batch (return early if worked)
-    3b. Nightly parse batch tick (submit at midnight Eastern, collect every 10 minutes)
     3. Reap stale jobs + intake_s3 sweep + process_one_job (existing poll loop)
     """
     settings = get_settings()
 
     # (1) Maintain candidate embeddings before any reclassification claim.
     _embed_sweep_tick()
+
+    # Maintenance must also run on ticks that return early for reclassification.
+    try:
+        batch.tick()
+    except Exception:  # noqa: BLE001
+        logger.exception("parse batch tick failed — continuing poll loop")
 
     # (2) Reclassify-before-ingest poll, bounded by the configured concurrency.
     if settings.reclassify_poll_first:
@@ -111,10 +117,6 @@ def run_tick() -> bool:
     except Exception:  # noqa: BLE001
         logger.exception("intake sweep failed — continuing poll loop")
         swept = False
-    try:
-        batch.tick()
-    except Exception:  # noqa: BLE001
-        logger.exception("parse batch tick failed — continuing poll loop")
     worked = process_one_job()
     return swept or worked
 

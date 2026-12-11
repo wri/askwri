@@ -113,3 +113,16 @@ def test_run_tick_survives_a_batch_failure(monkeypatch):
     monkeypatch.setattr(main, "process_one_job", lambda: False)
     monkeypatch.setattr(main.batch, "tick", lambda: (_ for _ in ()).throw(RuntimeError("openrouter down")))
     assert main.run_tick() is False
+
+
+def test_busy_reclassification_does_not_skip_parse_batch_maintenance(monkeypatch):
+    from worker import main
+    polls = []
+    monkeypatch.setattr(main, "get_settings", lambda: Settings(reclassify_poll_first=True))
+    monkeypatch.setattr(main, "_embed_sweep_tick", lambda: None)
+    monkeypatch.setattr(main, "process_reclassify_batch", lambda n: True)
+    monkeypatch.setattr(main.batch, "tick", lambda: polls.append("collected/released"))
+    monkeypatch.setattr(main, "process_one_job", lambda: pytest.fail("reclassify keeps ingestion priority"))
+    for _ in range(3):
+        assert main.run_tick() is True
+    assert len(polls) == 3, "30h recovery and the kill switch must run even while reclassifying"
