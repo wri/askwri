@@ -44,9 +44,10 @@ class TransientParseError(RuntimeError):
 
 
 class _Retryable(Exception):
-    def __init__(self, reason: str, retry_after: str | None = None):
+    def __init__(self, reason: str, retry_after: str | None = None, cost: float = 0.0):
         super().__init__(reason)
         self.retry_after = retry_after
+        self.cost = cost
 
 
 def _error_detail(r) -> str:
@@ -90,6 +91,18 @@ def _call(settings, body: dict, timeout: float) -> Attempt:
     # Read the billed cost before the checks below: a response served by the
     # wrong model or provider was still billed.
     billed = float(usage.get("cost") or 0.0)
+    choice = (data.get("choices") or [{}])[0]
+    # Headers may already be 200 when a provider fails during generation.
+    # Such errors are transport failures, never page-content problems.
+    error = data.get("error") or choice.get("error")
+    if error or choice.get("finish_reason") == "error":
+        code = error.get("code") if isinstance(error, dict) else None
+        reason = f"OpenRouter generation error {code}"
+        if code is None or code in RETRYABLE_STATUS:
+            raise _Retryable(reason, r.headers.get("Retry-After"), billed)
+        err = FatalParseError(reason)
+        err.cost = billed
+        raise err
     served = data.get("model") or ""
     if served != settings.parse_openrouter_model:
         err = FatalParseError(f"OpenRouter served {served!r}, not {settings.parse_openrouter_model!r}")
@@ -99,7 +112,6 @@ def _call(settings, body: dict, timeout: float) -> Attempt:
         err = FatalParseError(f"served by provider {data.get('provider')!r}, not Anthropic")
         err.cost = billed
         raise err
-    choice = (data.get("choices") or [{}])[0]
     native = choice.get("native_finish_reason")
     finish = FINISH.get(native, native) if native else (choice.get("finish_reason") or "unknown")
     return Attempt(text=(choice.get("message") or {}).get("content") or "", finish=finish, cost=billed,
@@ -110,14 +122,23 @@ def _call(settings, body: dict, timeout: float) -> Attempt:
 def request(settings, body: dict, timeout: float | None = None) -> Attempt:
     """One logical request. Raises TransientParseError or FatalParseError."""
     attempts, last = settings.parse_page_attempts, "no attempt made"
+    spent = 0.0
     for attempt in range(1, attempts + 1):
         retry_after = None
         try:
-            return _call(settings, body, timeout or settings.parse_page_timeout_s)
+            result = _call(settings, body, timeout or settings.parse_page_timeout_s)
+            result.cost += spent
+            return result
         except _Retryable as exc:
             last, retry_after = str(exc), exc.retry_after
+            spent += exc.cost
+        except FatalParseError as exc:
+            exc.cost += spent
+            raise
         except requests.RequestException as exc:
             last = type(exc).__name__
         if attempt < attempts:   # no backoff after the last attempt
             _backoff(attempt, retry_after)
-    raise TransientParseError(f"{last} after {attempts} attempts")
+    error = TransientParseError(f"{last} after {attempts} attempts")
+    error.cost = spent
+    raise error

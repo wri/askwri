@@ -156,3 +156,36 @@ def test_model_route_mismatch_refuses_to_start():
 
 def test_default_model_pair_passes_the_config_check():
     document.check_parse_config(Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("sk-or-test")))
+
+
+def generation_error(code, *, top_level=False):
+    response = ok("partial output", finish="error")
+    error = {"code": code, "message": "provider failed"}
+    if top_level:
+        response._body = {"id": "gen-test", "error": error}
+    else:
+        response._body["choices"][0]["error"] = error
+    return response
+
+
+def test_http_200_top_level_provider_error_retries(monkeypatch, settings):
+    install(monkeypatch, generation_error(503, top_level=True), ok("recovered"))
+    assert openrouter.request(settings, BODY).text == "recovered"
+
+
+def test_http_200_choice_provider_errors_never_become_fallback(monkeypatch, settings):
+    from worker.parsing import ladder, render
+    from worker.parsing.pages import SourcePage
+    install(monkeypatch, *(generation_error(503) for _ in range(3)))
+    monkeypatch.setattr(render, "text_layer", lambda pdf: "layer text")
+    with pytest.raises(openrouter.TransientParseError, match="503") as exc:
+        ladder.resolve(settings, SourcePage(1, b"pdf", 900, False))
+    assert exc.value.cost == pytest.approx(0.06)
+
+
+def test_http_200_choice_fatal_error_stops_at_once(monkeypatch, settings):
+    api = install(monkeypatch, generation_error(402), ok("must not retry"))
+    with pytest.raises(openrouter.FatalParseError, match="402") as exc:
+        openrouter.request(settings, BODY)
+    assert len(api.bodies) == 1
+    assert exc.value.cost == 0.02
