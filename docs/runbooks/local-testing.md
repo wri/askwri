@@ -276,10 +276,12 @@ worker with `PARSE_BACKEND=sonnet`, `PARSE_BATCH_ENABLED=true`,
 means the day's batch is always "missed", so the first loop submits at once.
 
 Inline needs a real OpenRouter key; `./scripts/with-worker-key.sh production
-<command>` runs a command with the WRI org key. The WRI account currently
-rejects the Batch API with 403 (a guardrail — see
-`docs/runbooks/pdf-parser-migration.md` §16), so the cycle can only be exercised
-with a key that has batch access.
+<command>` runs a command with the WRI org key. That key could not submit
+batches until 2026-12-12 — a guardrail on the account 403'd `POST
+/api/v1/batches` (`docs/runbooks/pdf-parser-migration.md` §16) — and it submits
+and collects normally now, so the cycle runs on it. If a submit ever 403s with
+"Batch is not available under a guardrail", the account has regressed; the
+local-validation record below was run before the guardrail lifted.
 
 The observed cycle (`docs/research/2026-12-10-parse-batch-local-validation.md`):
 the parse stage returns `deferred` and the job parks (`awaiting_batch=true`),
@@ -288,8 +290,12 @@ submit marks the pages `submitted`, the collector fills
 $0.0107), and the next claim finalizes the page from the batch reply. A
 one-page canary from `scripts.make_canary_pdf` is enough.
 
-Setting `PARSE_BATCH_ENABLED=false` (or stopping the worker) gives the
-kill-switch behaviour: parked jobs are released and parse in real time.
+Setting `PARSE_BATCH_ENABLED=false` gives the kill-switch behaviour on the next
+worker loop: waiting jobs with no page in a batch are released and parse in real
+time. Two things it does not do — **stopping the worker releases nothing** (the
+jobs keep `awaiting_batch=true` and no parse happens), and jobs whose pages are
+already `submitted` stay parked until their batch is collected, because a batch
+may still return them.
 
 ---
 

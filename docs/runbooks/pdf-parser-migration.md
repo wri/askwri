@@ -482,16 +482,18 @@ Rollback commands, baseline identity and result if used:
 
 ## 16. Nightly parse batch: operations
 
-**Blocker — read first.** On the WRI OpenRouter key, `POST /api/v1/batches` returns
-403: "Batch is not available under a guardrail with Sensitive Info, prompt-injection,
-or Armor rules, because Batch cannot apply them." Nothing in our request is wrong —
-plain chat completions through the same key work — and the same batch submit succeeds
-on a key without that guardrail. So while `PARSE_BATCH_ENABLED` stays `false`,
-nightly parse behaves as real time and nothing is ever submitted, which is correct
-and costs the synchronous price. Turning the nightly batch on requires that
-guardrail to be lifted on the WRI OpenRouter account; until then the flag does
-nothing but try and fail. Probe record:
-`docs/research/2026-12-10-parse-batch-probe.md`.
+**Blocker — resolved 2026-12-12.** Until then, on the WRI OpenRouter key `POST
+/api/v1/batches` returned 403: "Batch is not available under a guardrail with Sensitive
+Info, prompt-injection, or Armor rules, because Batch cannot apply them." Nothing in our
+request was wrong — plain chat completions through the same key worked — and the same
+submit succeeded on a key without that guardrail. The guardrail has since been lifted on
+the account: a probe batch (`batch-1797101100-7tBRWlRsxDbNuwo7quvH`) submitted 202,
+completed 1 of 2 items (the `url` item fails at fetch; `inline` is the transport), and
+billed `$0.003161` for the page. `PARSE_BATCH_ENABLED` is now `"true"` in production
+with `PARSE_BATCH_FILE_TRANSPORT="inline"`. **If a submit starts returning that 403
+again, set the flag back to `"false"`** and treat it as an account regression. Probe
+records: `docs/research/2026-12-10-parse-batch-probe.md` (pre-lift measurements) and
+`prod-release-record.md` (the post-lift evidence).
 
 **State.** `PARSE_BATCH_ENABLED` in the worker's environment
 (`terraform/environments/<env>.tfvars`, `ingestion_worker_environment_variables`).
