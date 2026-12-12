@@ -74,6 +74,11 @@ search_service_environment_variables = {
 # English handles and it would stop surfacing for English queries.
 ingestion_worker_environment_variables = {
   "SPARSE_EN_HANDLES" = "true"
+  # Nightly batch parse, enabled 2026-12-12 once the WRI OpenRouter guardrail was lifted;
+  # transport must stay inline (a presigned URL dies before the batch runs) — see
+  # docs/research/2026-12-10-parse-batch-probe.md. Kill switch: set this back to "false".
+  "PARSE_BATCH_ENABLED"        = "true"
+  "PARSE_BATCH_FILE_TRANSPORT" = "inline"
 }
 
 # =============================================================================
