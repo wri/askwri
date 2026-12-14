@@ -1,5 +1,5 @@
 {
-  "_comment": "Labeled facet-extraction set (design 2026-08-19 §7). Direction-only n. today_year is pinned so tests are stable.",
+  "_comment": "Labeled facet-extraction set (design 2026-08-19 §7). Direction-only n. today_year is pinned so tests are stable. 2026-12-14: exclusion instructions are parsed (excluding X / except for X / 'please exclude anything to do with X'). 'without X' and 'minus X' are deliberately NOT parsed - they read identically in ordinary prose ('cities without public transport'), so a rule for them buys false filters; the last trap case pins that decision. See app/facet_parsers.py.",
   "today_year": 2026,
   "queries": [
     {"q": "what have we published on hydrogen since 2020", "facets": [{"facet": "year_min", "value": "2020"}]},
@@ -38,6 +38,24 @@
     {"q": "pre-2018 studies on bus electrification", "facets": [{"facet": "year_max", "value": "2018"}]},
     {"q": "studies on air quality 2018 and earlier", "facets": [{"facet": "year_max", "value": "2018"}]},
     {"q": "materials 2019 and before on freight", "facets": [{"facet": "year_max", "value": "2019"}]},
+
+    {"q": "Have we published anything to do with urban finance – please exclude anything to do with electric buses?", "facets": [{"facet": "excluded_keyword", "value": "electric buses"}]},
+    {"q": "urban finance excluding electric buses", "facets": [{"facet": "excluded_keyword", "value": "electric buses"}]},
+    {"q": "reports on urban transport except for electric buses", "facets": [{"facet": "excluded_keyword", "value": "electric buses"}]},
+    {"q": "What has WRI published on electric bus adoption and operations, excluding anything specific to school buses?", "facets": [{"facet": "excluded_keyword", "value": "school buses"}]},
+    {"q": "transport reports excluding aviation since 2020", "facets": [{"facet": "excluded_keyword", "value": "aviation"}, {"facet": "year_min", "value": "2020"}]},
+    {"q": "urban finance reports other than electric buses", "facets": [{"facet": "excluded_keyword", "value": "electric buses"}]},
+    {"q": "transit studies aside from electric buses", "facets": [{"facet": "excluded_keyword", "value": "electric buses"}]},
+    {"q": "adaptation work apart from coastal flooding", "facets": [{"facet": "excluded_keyword", "value": "coastal flooding"}]},
+    {"q": "transport publications not including electric buses", "facets": [{"facet": "excluded_keyword", "value": "electric buses"}]},
+    {"q": "urban finance excluding electric buses and focus on finance", "facets": [{"facet": "excluded_keyword", "value": "electric buses and focus on finance"}], "_note": "KNOWN GAP, pinned 2026-12-14: the term runs to the next punctuation mark, so a trailing instruction is swallowed. Not fixed on purpose - 'and' is genuinely ambiguous ('excluding Brazil and Mexico' is two exclusions)."},
+    {"q": "flower deliveries excluding Brazil and Mexico", "facets": [{"facet": "excluded_keyword", "value": "Brazil and Mexico"}], "_note": "KNOWN GAP, pinned 2026-12-14: two exclusions captured as one phrase, so neither matches on its own. Same 'and' ambiguity as the case above."},
+    {"q": "freight decarbonization since 2022, please exclude aviation", "facets": [{"facet": "year_min", "value": "2022"}, {"facet": "excluded_keyword", "value": "aviation"}]},
+
+    {"q": "how can cities exclude cars from city centres", "facets": []},
+    {"q": "why do cities exclude informal settlements from planning", "facets": []},
+    {"q": "cities besides Jakarta and Surabaya", "facets": []},
+    {"q": "cities without public transport and how they cope", "facets": []},
 
     {"q": "net zero by 2050 pathways", "facets": []},
     {"q": "2030 emission reduction targets for cities", "facets": []},

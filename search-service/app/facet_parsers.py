@@ -81,6 +81,71 @@ _LANG_RE = re.compile(
 )
 
 
+# Exclusion instructions ("everything on X except Y"). "without"/"minus" are
+# deliberately not parsed: they read identically in ordinary prose ("cities
+# without public transport"), so a rule for them buys false filters more often
+# than real ones. Decision recorded 2026-12-14.
+# shortcut: "without X" / "minus X" exclusion wording is not honoured, upgrade
+# when a false-positive audit of those two markers shows they earn their keep.
+_EXCLUDE_FILLER = (
+    r"(?:anything\s+(?:to\s+do\s+with|about|on|else\s+on|related\s+to|specific\s+to)\s+"
+    r"|any\s+(?:papers?|docs?|documents?|work|research)\s+"
+    r"|papers?\s+|docs?\s+|documents?\s+)?"
+)
+# The term ends at punctuation, at the end of the query, or before a time
+# qualifier — "excluding aviation since 2020" excludes aviation, not the phrase
+# "aviation since 2020", and stripping the qualifier out of the search string
+# would silently drop "since 2020" from the query. Territory qualifiers ("in
+# India") are left in: they are not separable from an entity name here.
+_TEMPORAL_QUALIFIER = (
+    rf"(?:since|after|before|until|from|between|during|in)\s+(?:the\s+)?"
+    rf"(?:last\s+)?{_Y}\b|{_Y}\s*[-–]\s*{_Y}\b"
+)
+_EXCLUDE_TERM = rf"([^,.;:?!–—]+?)(?=\s+(?:{_TEMPORAL_QUALIFIER})|[,.;:?!–—]|$)"
+# Subordinating forms read as instructions anywhere in the sentence.
+_EXCLUDING_RE = re.compile(rf"\bexcluding\s+{_EXCLUDE_FILLER}{_EXCLUDE_TERM}", re.I)
+# ExcluIR's annotators produced these cues too (AAAI 2025). "besides" is left
+# out on purpose: it as often means "in addition to".
+_CUE_PHRASE_RE = re.compile(
+    rf"\b(?:other\s+than|aside\s+from|apart\s+from|not\s+including)\s+"
+    rf"{_EXCLUDE_FILLER}{_EXCLUDE_TERM}",
+    re.I,
+)
+_EXCEPT_RE = re.compile(
+    rf"\bexcept(?:\s+for)?\s+{_EXCLUDE_FILLER}{_EXCLUDE_TERM}", re.I
+)
+# Bare "exclude" is usually the clause's own verb ("how can cities exclude
+# cars"), so it counts only after a clause break or "please".
+_EXCLUDE_IMPERATIVE_RE = re.compile(
+    rf"(?:\bplease\s+|(?:^|[,;:–—])\s*(?:please\s+)?)exclude\s+"
+    rf"{_EXCLUDE_FILLER}{_EXCLUDE_TERM}",
+    re.I,
+)
+_EXCLUSION_RES = (_EXCLUDE_IMPERATIVE_RE, _EXCLUDING_RE, _CUE_PHRASE_RE, _EXCEPT_RE)
+
+
+def _exclusion_facets(query: str) -> list[Facet]:
+    out: list[Facet] = []
+    for pattern in _EXCLUSION_RES:
+        for m in pattern.finditer(query):
+            term = " ".join(m.group(1).split())
+            if term and not any(f.value == term for f in out):
+                out.append(_facet("excluded_keyword", term))
+    return out
+
+
+def strip_exclusion_clauses(query: str) -> str:
+    """The query without its exclusion instructions — what alias expansion reads.
+
+    Left in, the excluded words come back as related search terms ("electric
+    buses" → "e-buses", "electric transit"), so the query asks for the very
+    thing the user excluded.
+    """
+    for pattern in _EXCLUSION_RES:
+        query = pattern.sub(" ", query)
+    return " ".join(query.split())
+
+
 def _facet(name: str, value: str) -> Facet:
     return Facet(facet=name, value=value, confidence=0.9, source="parser", action="hard")
 
@@ -139,5 +204,7 @@ def parse_facets(query: str, today_year: int) -> list[Facet]:
     if m:
         lang_word = (m.group(1) or m.group(2)).lower()
         facets.append(_facet("language", _LANGUAGES[lang_word]))
+
+    facets.extend(_exclusion_facets(query))
 
     return facets

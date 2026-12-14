@@ -1459,6 +1459,35 @@ async def hybrid_query(request: QueryRequest):
         # P2 (design §4.3): lanes_on implies understanding is not None.
         lanes_on = lanes_active(settings, request)
 
+        # Exclusions must not reach the searches. Both lanes are negation-blind
+        # (NevIR: at or below random), so an excluded phrase left in the query
+        # text pulls exactly the documents the user excluded into the fused
+        # pool, where they hold slots until the facet drop frees them. The
+        # reranker keeps the original wording — the one stage with measured
+        # negation skill — so `query_bundle` stays untouched below.
+        retrieval_query = request.query
+        variants_for_search = understanding.variants if understanding is not None else []
+        has_exclusion = bool(
+            (understanding is not None
+             and any(f.facet == "excluded_keyword" for f in understanding.facets))
+            or getattr(request, "excluded_keywords", None)
+        )
+        if has_exclusion:
+            from app.facet_parsers import strip_exclusion_clauses
+            stripped = strip_exclusion_clauses(request.query)
+            # An all-exclusion query leaves nothing to search for; keep the
+            # original rather than embedding an empty string.
+            if stripped:
+                retrieval_query = stripped
+                variants_for_search = [
+                    s for s in (strip_exclusion_clauses(v) for v in variants_for_search) if s
+                ]
+        retrieval_bundle = (
+            query_bundle
+            if retrieval_query == request.query
+            else QueryBundle(query_str=retrieval_query)
+        )
+
         # Capture individual retriever results if diagnostic mode
         vector_only_results = None
         bm25_only_results = None
@@ -1467,7 +1496,7 @@ async def hybrid_query(request: QueryRequest):
             # Stage 1a: Vector search only
             vector_retriever_temp = make_dense_retriever(request.vector_top_k)
             vector_only_results = await asyncio.to_thread(
-                vector_retriever_temp.retrieve, query_bundle
+                vector_retriever_temp.retrieve, retrieval_bundle
             )
             logger.info(f"Diagnostic - Vector only: {len(vector_only_results)} results")
 
@@ -1476,7 +1505,7 @@ async def hybrid_query(request: QueryRequest):
             from app.query_expansion import sparse_query_for as _sqf
             bm25_only_results = await asyncio.to_thread(
                 service_state["bm25_retriever"].retrieve,
-                QueryBundle(query_str=_sqf(request.query, domain_expansion=not lanes_on)),
+                QueryBundle(query_str=_sqf(retrieval_query, domain_expansion=not lanes_on)),
             )
             if request.bm25_top_k is not None:
                 bm25_only_results = bm25_only_results[:request.bm25_top_k]
@@ -1522,12 +1551,12 @@ async def hybrid_query(request: QueryRequest):
             # the LLM sidecar merge above. Dedupe vs the original query is done
             # inside build_variant_lanes (§4.1).
             if getattr(settings, "query_understanding_llm_enabled", False) \
-                    and understanding.variants:
+                    and variants_for_search:
                 if extra_lanes is None:
                     extra_lanes = []
                 extra_lanes.extend(build_variant_lanes(
-                    variants=understanding.variants,
-                    query=request.query,
+                    variants=variants_for_search,
+                    query=retrieval_query,
                     dense_retriever_factory=make_dense_retriever,
                     bm25_retriever=service_state["bm25_retriever"],
                     lanes_on=True,
@@ -1551,7 +1580,7 @@ async def hybrid_query(request: QueryRequest):
         # Retrieve with hybrid fusion (worker thread — keeps the event loop
         # free for /health and concurrent requests)
         stage1_results = await asyncio.to_thread(
-            hybrid_retriever.retrieve, query_bundle
+            hybrid_retriever.retrieve, retrieval_bundle
         )
         stage1_elapsed = time.time() - stage1_start
 
