@@ -1412,7 +1412,9 @@ async def hybrid_query(request: QueryRequest):
         # flag off ⇒ byte-identical legacy pipeline.
         understanding = None
         if understanding_active(settings, request):
-            from datetime import datetime
+            # `datetime` is the module-level import (line 4): a function-local
+            # import here would make the name local for the whole handler and
+            # shadow it on the flag-off path, which parses exclusions too.
             u_start = time.time()
             # Blocking (spell-suggest DB round trips) — worker thread, like
             # every other blocking stage in this handler.
@@ -1467,10 +1469,27 @@ async def hybrid_query(request: QueryRequest):
         # negation skill — so `query_bundle` stays untouched below.
         retrieval_query = request.query
         variants_for_search = understanding.variants if understanding is not None else []
+        # Explicit exclusions. With understanding on they arrive on its facets;
+        # with it off the deterministic parser still reads them, because an
+        # exclusion is a constraint the user stated, not an inference. Only the
+        # exclusion facet is taken here — year/language parsing stays
+        # flag-gated, so the flag-off arm changes for exclusion phrasings alone.
+        if understanding is not None:
+            exclusion_facets = [
+                f for f in understanding.facets if f.facet == "excluded_keyword"
+            ]
+        else:
+            from app.facet_parsers import parse_facets
+
+            try:
+                exclusion_facets = [
+                    f for f in parse_facets(request.query, datetime.now().year)
+                    if f.facet == "excluded_keyword"
+                ]
+            except Exception:  # noqa: BLE001 — fail-soft: no exclusion, request lives
+                exclusion_facets = []
         has_exclusion = bool(
-            (understanding is not None
-             and any(f.facet == "excluded_keyword" for f in understanding.facets))
-            or getattr(request, "excluded_keywords", None)
+            exclusion_facets or getattr(request, "excluded_keywords", None)
         )
         if has_exclusion:
             from app.facet_parsers import strip_exclusion_clauses
@@ -1665,13 +1684,18 @@ async def hybrid_query(request: QueryRequest):
             from app.facet_filter import apply_facet_filters, excluded_doc_ids, legacy_request_facets
             all_facets = understanding.facets + legacy_request_facets(request)
         elif (request.facets or request.min_year or request.max_year
-              or request.excluded_keywords or request.required_program):
+              or request.excluded_keywords or request.required_program
+              or exclusion_facets):
             # Explicit chips and legacy params are user input, not inferred
             # understanding: apply them with understanding off too (production
             # runs that way), at the same point with the same semantics —
             # year_int is the single year source for chips and legacy params.
             from app.facet_filter import apply_facet_filters, excluded_doc_ids, legacy_request_facets
-            all_facets = user_facets(request.facets) + legacy_request_facets(request)
+            all_facets = (
+                user_facets(request.facets)
+                + legacy_request_facets(request)
+                + exclusion_facets
+            )
         else:
             all_facets = []
         # Excluded doc ids for the whole request: computed once here so the

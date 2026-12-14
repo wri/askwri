@@ -29,7 +29,11 @@ DOC_TEXTS = {**{d: "t" for d in DOCS_META}, "es_doc": "coal power"}
 
 
 class _Retriever:
+    def __init__(self):
+        self.seen = []
+
     def retrieve(self, bundle):
+        self.seen.append(bundle.query_str)
         return [
             NodeWithScore(
                 node=TextNode(id_=f"c-{d}", text=DOC_TEXTS[d],
@@ -330,3 +334,26 @@ def test_unknown_facet_mode_fails_at_startup():
     from app.config import Settings
     with _pytest.raises(ValidationError):
         Settings(facet_mode="boos")
+
+
+def test_flag_off_parses_an_exclusion_out_of_the_query(monkeypatch):
+    """A stated exclusion is a constraint, not an inferred understanding — so
+    the deterministic parser honours it on production's arm too. The excluded
+    words must also leave the string the search sees."""
+    retriever = _Retriever()
+    payload = _post(
+        monkeypatch,
+        retriever=retriever,
+        query="urban finance mechanisms, please exclude anything to do with coal",
+        return_intermediate_results=True,
+    )
+    assert "es_doc" not in _doc_ids(payload)  # its text is "coal power"
+    assert payload["debug"]["excluded_doc_ids"] == ["es_doc"]
+    assert not any("please exclude" in q.lower() for q in retriever.seen)
+
+
+def test_flag_off_still_ignores_year_cues(monkeypatch):
+    """Only the exclusion facet crosses the flag boundary. A year cue must not
+    start filtering production queries behind everyone's back."""
+    payload = _post(monkeypatch, query="hydrogen since 2020 stats")
+    assert _doc_ids(payload) == set(DOCS_META)
