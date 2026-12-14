@@ -29,3 +29,18 @@ def test_parser_facets_are_hard_parser_sourced():
         assert f.source == "parser"
         assert f.action == "hard"
         assert f.confidence == 0.9
+
+
+def test_exclusion_clause_leaves_the_alias_residue():
+    from app.facet_parsers import strip_exclusion_clauses
+
+    residue = strip_exclusion_clauses(
+        "urban finance – please exclude anything to do with electric buses?"
+    )
+    assert "electric buses" not in residue.lower()
+    assert "urban finance" in residue.lower()
+
+    # "exclude" as the clause's own verb is subject matter, not an instruction:
+    # its words must survive for the alias expander.
+    trap = "how can cities exclude cars from city centres"
+    assert strip_exclusion_clauses(trap) == trap

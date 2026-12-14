@@ -135,7 +135,9 @@ def build_understanding(
         # no expansions means no extra lane — degrade toward P1 behavior.
         try:
             from app.alias_expand import db_expander
-            u.alias_expansions = db_expander().expand(query)
+            from app.facet_parsers import strip_exclusion_clauses
+            # The excluded words must never become related search terms.
+            u.alias_expansions = db_expander().expand(strip_exclusion_clauses(query))
         except Exception:  # noqa: BLE001
             u.degraded.append("alias_expansion")
 
