@@ -191,7 +191,7 @@ jobs:
 
       - name: Corpus coverage regressions
         working-directory: search-service
-        run: pytest tests/test_core_topic_abstain.py tests/test_core_topic_abstain_db.py tests/test_understanding_llm.py tests/test_abstention_exact.py -v
+        run: pytest tests/test_core_topic_abstain.py tests/test_core_topic_abstain_db.py tests/test_understanding_llm.py tests/test_abstention_exact.py tests/test_facet_parsers.py tests/test_facet_filter.py tests/test_lane_wiring.py -v
 
   # ==========================================================================
   # Docker Build Test
