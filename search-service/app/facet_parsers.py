@@ -92,7 +92,16 @@ _EXCLUDE_FILLER = (
     r"|any\s+(?:papers?|docs?|documents?|work|research)\s+"
     r"|papers?\s+|docs?\s+|documents?\s+)?"
 )
-_EXCLUDE_TERM = r"([^,.;:?!–—]+)"
+# The term ends at punctuation, at the end of the query, or before a time
+# qualifier — "excluding aviation since 2020" excludes aviation, not the phrase
+# "aviation since 2020", and stripping the qualifier out of the search string
+# would silently drop "since 2020" from the query. Territory qualifiers ("in
+# India") are left in: they are not separable from an entity name here.
+_TEMPORAL_QUALIFIER = (
+    rf"(?:since|after|before|until|from|between|during|in)\s+(?:the\s+)?"
+    rf"(?:last\s+)?{_Y}\b|{_Y}\s*[-–]\s*{_Y}\b"
+)
+_EXCLUDE_TERM = rf"([^,.;:?!–—]+?)(?=\s+(?:{_TEMPORAL_QUALIFIER})|[,.;:?!–—]|$)"
 # Subordinating forms read as instructions anywhere in the sentence.
 _EXCLUDING_RE = re.compile(rf"\bexcluding\s+{_EXCLUDE_FILLER}{_EXCLUDE_TERM}", re.I)
 # ExcluIR's annotators produced these cues too (AAAI 2025). "besides" is left

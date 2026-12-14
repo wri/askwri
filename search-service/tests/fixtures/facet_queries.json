@@ -43,6 +43,7 @@
     {"q": "urban finance excluding electric buses", "facets": [{"facet": "excluded_keyword", "value": "electric buses"}]},
     {"q": "reports on urban transport except for electric buses", "facets": [{"facet": "excluded_keyword", "value": "electric buses"}]},
     {"q": "What has WRI published on electric bus adoption and operations, excluding anything specific to school buses?", "facets": [{"facet": "excluded_keyword", "value": "school buses"}]},
+    {"q": "transport reports excluding aviation since 2020", "facets": [{"facet": "excluded_keyword", "value": "aviation"}, {"facet": "year_min", "value": "2020"}]},
     {"q": "urban finance reports other than electric buses", "facets": [{"facet": "excluded_keyword", "value": "electric buses"}]},
     {"q": "transit studies aside from electric buses", "facets": [{"facet": "excluded_keyword", "value": "electric buses"}]},
     {"q": "adaptation work apart from coastal flooding", "facets": [{"facet": "excluded_keyword", "value": "coastal flooding"}]},
