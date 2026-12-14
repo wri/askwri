@@ -199,3 +199,50 @@ def test_lanes_on_no_geo_match_no_geo_lane(monkeypatch):
     # Only topic lane (geography had no matches → no lane)
     assert len(_RecordingTagRetriever.instances) == 1
     assert _RecordingTagRetriever.instances[0].kwargs.get("facet") == "topic"
+
+
+class _RecordingReranker:
+    def __init__(self):
+        self.seen = []
+
+    def postprocess_nodes(self, nodes, query_bundle, top_n=None):
+        self.seen.append(query_bundle.query_str)
+        return nodes
+
+
+def _with_exclusion(monkeypatch):
+    from app.understanding import Facet
+
+    def _build(query, explicit_facets, today_year, expansion_lanes=False, embed_model=None):
+        u = QueryUnderstanding()
+        u.facets = [Facet(facet="excluded_keyword", value="electric buses",
+                          confidence=0.9, source="parser", action="hard")]
+        return u
+
+    monkeypatch.setattr(app_main, "build_understanding", _build)
+
+
+def test_exclusion_is_stripped_from_the_search_query(monkeypatch):
+    """The two searches are negation-blind: the excluded words must not be in
+    the string they see, or the excluded documents hold fusion slots."""
+    stub = _stubbed(monkeypatch, lanes_on=True)
+    _with_exclusion(monkeypatch)
+    client = TestClient(app_main.app)
+    resp = client.post("/query", json={
+        "query": "urban finance excluding electric buses", "mode": "cite", "rerank": False})
+    assert resp.status_code == 200
+    assert stub.seen_queries, "the sparse lane must have run"
+    assert all("electric buses" not in q.lower() for q in stub.seen_queries)
+    assert any("urban finance" in q.lower() for q in stub.seen_queries)
+
+
+def test_exclusion_keeps_the_original_query_for_the_reranker(monkeypatch):
+    _stubbed(monkeypatch, lanes_on=True)
+    _with_exclusion(monkeypatch)
+    rrk = _RecordingReranker()
+    monkeypatch.setitem(app_main.service_state, "reranker_cite", rrk)
+    client = TestClient(app_main.app)
+    resp = client.post("/query", json={
+        "query": "urban finance excluding electric buses", "mode": "cite", "rerank": True})
+    assert resp.status_code == 200
+    assert rrk.seen and rrk.seen[0] == "urban finance excluding electric buses"

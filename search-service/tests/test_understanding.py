@@ -259,3 +259,28 @@ def test_matched_tags_empty_when_lanes_off():
     u = build_understanding("urban finance", explicit_facets=None, today_year=2026)
     assert u.matched_tags == {}
     assert u.topic_tags == []
+
+
+def test_excluded_words_never_reach_the_alias_expander(monkeypatch):
+    import app.alias_expand as ae
+    from app.understanding import build_understanding
+
+    seen = []
+
+    class _Stub:
+        def expand(self, query):
+            seen.append(query)
+            return ["transit financing"]
+
+    monkeypatch.setattr(ae, "db_expander", lambda: _Stub())
+    u = build_understanding(
+        "urban finance – please exclude anything to do with electric buses?",
+        explicit_facets=None,
+        today_year=2026,
+        expansion_lanes=True,
+    )
+    assert "electric buses" not in seen[0].lower()
+    assert "urban finance" in seen[0].lower()
+    assert [(f.facet, f.value) for f in u.facets] == [
+        ("excluded_keyword", "electric buses")
+    ]
