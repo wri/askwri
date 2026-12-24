@@ -42,6 +42,11 @@ def notify_batch_failure(*, succeeded_documents: int, retry_next_night_documents
     )
     try:
         import boto3
-        boto3.client("sns").publish(TopicArn=topic_arn, Subject=subject, Message=message)
+        arn_parts = topic_arn.split(":", 5)
+        if len(arn_parts) != 6 or arn_parts[0:2] != ["arn", "aws"] or arn_parts[2] != "sns":
+            raise ValueError("SNS_ADMIN_TOPIC_ARN is not an SNS ARN")
+        region = arn_parts[3]
+        boto3.client("sns", region_name=region).publish(
+            TopicArn=topic_arn, Subject=subject, Message=message)
     except Exception:  # noqa: BLE001
         logger.exception("failed to publish parse-batch notification to %s", topic_arn)

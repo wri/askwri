@@ -274,6 +274,7 @@ class Settings(BaseSettings):
     parse_batch_timezone: str = "America/New_York"
     parse_batch_submit_local: str = "00:00"   # HH:MM in parse_batch_timezone
     parse_batch_max_pages: int = 5000         # per night; the rest goes first the next night
+    parse_batch_retry_days: int = 3           # 402-parked pages -> real time after this many days
     parse_batch_poll_minutes: int = 10        # how often submitted batches are checked
     parse_batch_stale_hours: int = 30         # submitted longer ago than this -> real time
     # Same model as parse_openrouter_model (tests/test_model_pins.py).

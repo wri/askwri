@@ -105,6 +105,27 @@ resource "aws_iam_role" "ecs_task" {
   }
 }
 
+resource "aws_iam_role" "ecs_ingestion_task" {
+  name = "${var.project_name}-${var.environment}-ecs-ingestion-task-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Action = "sts:AssumeRole"
+        Effect = "Allow"
+        Principal = {
+          Service = "ecs-tasks.amazonaws.com"
+        }
+      }
+    ]
+  })
+
+  tags = {
+    Name = "${var.project_name}-${var.environment}-ecs-ingestion-task-role"
+  }
+}
+
 # SSM permissions for ECS Exec
 resource "aws_iam_role_policy" "ecs_task_ssm" {
   name = "${var.project_name}-${var.environment}-ecs-task-ssm-policy"
@@ -264,22 +285,92 @@ resource "aws_iam_role_policy" "ecs_task_s3" {
   })
 }
 
-# SNS publish for parse-batch failure notifications (worker/parsing/notify.py).
-# Scoped to the ASKWRI_Admins topic only.
-resource "aws_iam_role_policy" "ecs_task_sns" {
-  name = "${var.project_name}-${var.environment}-ecs-task-sns-policy"
-  role = aws_iam_role.ecs_task.id
+# Permissions used by the ingestion worker only. Keeping this separate from
+# ecs_task prevents the app and search-service tasks from publishing messages to
+# the administrator topic.
+resource "aws_iam_role_policy" "ecs_ingestion_task" {
+  name = "${var.project_name}-${var.environment}-ecs-ingestion-task-policy"
+  role = aws_iam_role.ecs_ingestion_task.id
 
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
       {
-        Sid    = "PublishAdminNotifications"
+        Sid    = "EcsExec"
         Effect = "Allow"
         Action = [
-          "sns:Publish"
+          "ssmmessages:CreateControlChannel",
+          "ssmmessages:CreateDataChannel",
+          "ssmmessages:OpenControlChannel",
+          "ssmmessages:OpenDataChannel"
         ]
+        Resource = "*"
+      },
+      {
+        Sid    = "InvokeEmbedModel"
+        Effect = "Allow"
+        Action = ["bedrock:InvokeModel"]
+        Resource = [
+          "arn:aws:bedrock:*::foundation-model/cohere.embed-v4:0",
+          "arn:aws:bedrock:*:${data.aws_caller_identity.current.account_id}:inference-profile/us.cohere.embed-v4:0"
+        ]
+      },
+      {
+        Sid      = "PublishAdminNotifications"
+        Effect   = "Allow"
+        Action   = ["sns:Publish"]
         Resource = "arn:aws:sns:${var.aws_region}:${data.aws_caller_identity.current.account_id}:ASKWRI_Admins"
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role_policy" "ecs_ingestion_task_s3" {
+  count = var.documents_s3_bucket != "" ? 1 : 0
+  name  = "${var.project_name}-${var.environment}-ecs-ingestion-task-s3-policy"
+  role  = aws_iam_role.ecs_ingestion_task.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "ListWorkerObjects"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = "arn:aws:s3:::${var.documents_s3_bucket}"
+        Condition = {
+          StringLike = {
+            "s3:prefix" = ["${var.documents_s3_prefix}*", "${var.intake_s3_prefix}*", "derived/parse-pages/*"]
+          }
+        }
+      },
+      {
+        Sid    = "ReadWorkerObjects"
+        Effect = "Allow"
+        Action = ["s3:GetObject"]
+        Resource = [
+          "arn:aws:s3:::${var.documents_s3_bucket}/${var.documents_s3_prefix}*",
+          "arn:aws:s3:::${var.documents_s3_bucket}/${var.intake_s3_prefix}*",
+          "arn:aws:s3:::${var.documents_s3_bucket}/derived/parse-pages/*"
+        ]
+      },
+      {
+        Sid    = "WriteWorkerObjects"
+        Effect = "Allow"
+        Action = ["s3:PutObject"]
+        Resource = [
+          "arn:aws:s3:::${var.documents_s3_bucket}/${var.documents_s3_prefix}*",
+          "arn:aws:s3:::${var.documents_s3_bucket}/derived/parse-pages/*"
+        ]
+      },
+      {
+        Sid    = "DeleteWorkerObjects"
+        Effect = "Allow"
+        Action = ["s3:DeleteObject"]
+        Resource = [
+          "arn:aws:s3:::${var.documents_s3_bucket}/${var.intake_s3_prefix}*",
+          "arn:aws:s3:::${var.documents_s3_bucket}/derived/parse-pages/*"
+        ]
       }
     ]
   })
@@ -961,7 +1052,11 @@ resource "aws_ecs_task_definition" "ingestion_worker" {
   cpu                      = var.ingestion_worker_container_cpu
   memory                   = var.ingestion_worker_container_memory
   execution_role_arn       = aws_iam_role.ecs_task_execution.arn
-  task_role_arn            = aws_iam_role.ecs_task.arn
+  task_role_arn            = aws_iam_role.ecs_ingestion_task.arn
+  depends_on = [
+    aws_iam_role_policy.ecs_ingestion_task,
+    aws_iam_role_policy.ecs_ingestion_task_s3
+  ]
 
   # Ephemeral writable /tmp for Python tempfile (PDF parsing uses NamedTemporaryFile).
   # The init-volumes container chowns /tmp to appuser (UID 1000) so the worker can
