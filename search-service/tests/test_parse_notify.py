@@ -7,6 +7,7 @@ from worker.parsing import notify
 
 class FakeSns:
     def __init__(self):
+        self.clients = []
         self.published = []
 
     def publish(self, **kw):
@@ -18,7 +19,11 @@ class FakeSns:
 def sns(monkeypatch):
     fake = FakeSns()
     import boto3
-    monkeypatch.setattr(boto3, "client", lambda *a, **k: fake)
+
+    def client(service, **kwargs):
+        fake.clients.append((service, kwargs))
+        return fake
+    monkeypatch.setattr(boto3, "client", client)
     return fake
 
 
@@ -48,6 +53,7 @@ def test_publishes_counts_and_breakdown(monkeypatch, sns):
     notify.notify_batch_failure(succeeded_documents=7, retry_next_night_documents=3,
                                 other_failure_documents=2, failed_pages=19, reason="HTTP 402")
     (msg,) = sns.published
+    assert sns.clients == [("sns", {"region_name": "us-east-2"})]
     assert msg["TopicArn"] == "arn:aws:sns:us-east-2:1:ASKWRI_Admins"
     assert "production" in msg["Subject"]
     body = msg["Message"]

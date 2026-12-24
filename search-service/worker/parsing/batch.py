@@ -199,6 +199,32 @@ def _park(conn, batch_row_id, reason: str) -> tuple[int, int]:
     return n, len(docs)
 
 
+def _release_expired_parked(conn, now: datetime, retry_days: int) -> tuple[int, int, list]:
+    """Release nightly jobs after repeated 402s have left them parked too long.
+
+    The 402 path intentionally waits for the next night, but an indefinitely
+    unavailable balance or a stopped nightly schedule must not strand jobs.
+    Returns (affected pages, affected documents, document IDs).
+    """
+    cutoff = now - timedelta(days=retry_days)
+    rows = conn.execute(
+        """SELECT p.document_id, count(*)
+           FROM parse_pages p
+           JOIN ingestion_jobs j ON j.document_id = p.document_id
+           WHERE p.status = 'pending'
+             AND p.error LIKE 'batch: submit failed: HTTP 402:%'
+             AND p.updated_at < %s
+             AND j.status = 'queued' AND j.awaiting_batch
+             AND j.parse_mode = 'nightly'
+           GROUP BY p.document_id""",
+        (cutoff,),
+    ).fetchall()
+    docs = [row[0] for row in rows]
+    pages = sum(int(row[1]) for row in rows)
+    _to_real_time(conn, docs, f"HTTP 402 persisted for {retry_days} days")
+    return pages, len(docs), docs
+
+
 def _item(page_id, key: str, transport: str) -> dict:
     if transport == "inline":
         source = {"type": "base64", "media_type": "application/pdf",
@@ -255,8 +281,8 @@ def _apply(row_id, items: dict, billed: float, s) -> None:
                 (_text(message), FINISH.get(stop, stop or "unknown"), usage.get("input_tokens"),
                  usage.get("output_tokens"), (usage.get("output_tokens_details") or {}).get("thinking_tokens"),
                  cost, page_id))
-        conn.execute("UPDATE parse_batches SET status = 'collected', billed_cost = %s, completed_at = now() "
-                     "WHERE id = %s", (billed, row_id))
+        conn.execute("UPDATE parse_batches SET status = 'collected', billed_cost = %s, error = NULL, "
+                     "completed_at = now() WHERE id = %s", (billed, row_id))
         released = _release(conn, [p[1] for p in pages])
     logger.info("batch %s: %d returned, %d failed, billed $%.4f; %d documents ready",
                 row_id, len(got), failed, billed, released)
@@ -269,6 +295,32 @@ def _apply(row_id, items: dict, billed: float, s) -> None:
             failed_pages=failed,
             reason="batch items failed; affected pages will be parsed in real time",
         )
+
+
+def _record_collection_error(batch_row_id, reason: str) -> tuple[int, int] | None:
+    """Record a fresh collection error once, returning (pages, documents).
+
+    The collector runs every few minutes. A transient OpenRouter failure is
+    retried on the next poll, but sending an SNS alert every poll would create
+    notification storms. The row is the de-duplication point: only a changed
+    error emits an alert. A successful collection clears it in _apply.
+    """
+    detail = reason[:2000]
+    with get_pool().connection() as conn:
+        changed = conn.execute(
+            """UPDATE parse_batches SET error = %s
+               WHERE id = %s AND (error IS NULL OR error <> %s)
+               RETURNING id""",
+            (detail, batch_row_id, detail),
+        ).fetchone()
+        if not changed:
+            return None
+        pages, documents = conn.execute(
+            """SELECT count(*), count(DISTINCT document_id)
+               FROM parse_pages WHERE batch_id = %s AND status = 'submitted'""",
+            (batch_row_id,),
+        ).fetchone()
+    return int(pages), int(documents)
 
 
 def collect(now: datetime) -> None:
@@ -328,7 +380,18 @@ def collect(now: datetime) -> None:
                 notify.notify_batch_failure(succeeded_documents=0, retry_next_night_documents=0,
                                             other_failure_documents=documents, failed_pages=pages,
                                             reason="batch not returned within stale window")
-        except Exception:  # noqa: BLE001: one bad batch never blocks the others
+        except Exception as exc:  # noqa: BLE001: one bad batch never blocks the others
+            reason = f"collection error: {type(exc).__name__}: {exc}"
+            scope = _record_collection_error(row_id, reason)
+            if scope:
+                pages, documents = scope
+                notify.notify_batch_failure(
+                    succeeded_documents=0,
+                    retry_next_night_documents=0,
+                    other_failure_documents=documents,
+                    failed_pages=pages,
+                    reason=reason,
+                )
             logger.exception("batch %s (%s): collect failed; retrying at the next poll", row_id, ob_id)
 
 
@@ -338,29 +401,47 @@ def submit(now: datetime) -> int:
     The claim (date check, page selection, rows marked 'submitted') commits in
     one transaction under an advisory lock, BEFORE the POST. A crash after it
     leaves a 'submitting' row; collect() sends its pages to real time once it
-    is older than parse_batch_stale_hours. Any failure to build or post the
-    batch sends its pages to real time at once."""
+    is older than parse_batch_stale_hours. Submit failures send pages to real
+    time immediately except HTTP 402, which waits for another nightly attempt
+    and falls back after parse_batch_retry_days to avoid permanent stranding."""
     s = get_settings()
     day = due_date(now, s)
+    take, held = [], []
+    row_id = None
+    expired_pages = expired_documents = 0
     with get_pool().connection() as conn:
         with conn.transaction():
             if not conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (LOCK_KEY,)).fetchone()[0]:
                 return 0
-            if conn.execute("SELECT 1 FROM parse_batches WHERE eastern_date = %s LIMIT 1", (day,)).fetchone():
-                return 0
+            expired_pages, expired_documents, _expired_ids = _release_expired_parked(
+                conn, now, s.parse_batch_retry_days)
             _close_orphans(conn)
-            rows = conn.execute(_SELECT_PENDING).fetchall()
-            take, held = rows[:s.parse_batch_max_pages], rows[s.parse_batch_max_pages:]
-            if held:
-                conn.execute("UPDATE parse_pages SET held_by_cap = true WHERE id = ANY(%s)", ([r[0] for r in held],))
-            if not take:
-                conn.execute("INSERT INTO parse_batches (eastern_date, status) VALUES (%s, 'empty')", (day,))
-                return 0
-            row_id = conn.execute(
-                """INSERT INTO parse_batches (eastern_date, status, request_count)
-                   VALUES (%s, 'submitting', %s) RETURNING id""", (day, len(take))).fetchone()[0]
-            conn.execute("""UPDATE parse_pages SET status = 'submitted', batch_id = %s, held_by_cap = false,
+            if conn.execute("SELECT 1 FROM parse_batches WHERE eastern_date = %s LIMIT 1", (day,)).fetchone():
+                pass
+            else:
+                rows = conn.execute(_SELECT_PENDING).fetchall()
+                take, held = rows[:s.parse_batch_max_pages], rows[s.parse_batch_max_pages:]
+                if held:
+                    conn.execute("UPDATE parse_pages SET held_by_cap = true WHERE id = ANY(%s)",
+                                 ([r[0] for r in held],))
+                if take:
+                    row_id = conn.execute(
+                        """INSERT INTO parse_batches (eastern_date, status, request_count)
+                           VALUES (%s, 'submitting', %s) RETURNING id""", (day, len(take))).fetchone()[0]
+                    conn.execute("""UPDATE parse_pages SET status = 'submitted', batch_id = %s, held_by_cap = false,
                                    updated_at = now() WHERE id = ANY(%s)""", (row_id, [r[0] for r in take]))
+                else:
+                    conn.execute("INSERT INTO parse_batches (eastern_date, status) VALUES (%s, 'empty')", (day,))
+    if expired_documents:
+        notify.notify_batch_failure(
+            succeeded_documents=0,
+            retry_next_night_documents=0,
+            other_failure_documents=expired_documents,
+            failed_pages=expired_pages,
+            reason=f"HTTP 402 persisted for {s.parse_batch_retry_days} days; released to real time",
+        )
+    if row_id is None:
+        return 0
     if held:
         logger.warning("batch %s: %d pages over PARSE_BATCH_MAX_PAGES=%d wait for the next night",
                        day, len(held), s.parse_batch_max_pages)

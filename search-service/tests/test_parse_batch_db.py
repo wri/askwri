@@ -234,6 +234,30 @@ def test_a_402_does_not_retry_the_same_night(env):
     assert job(db, d) == ("queued", True, "nightly")
 
 
+def test_a_402_that_keeps_failing_eventually_releases_to_real_time(env, monkeypatch):
+    batch, fake, configure, db = env
+    notices = []
+    monkeypatch.setattr(batch.notify, "notify_batch_failure", lambda **kw: notices.append(kw))
+    configure(parse_batch_retry_days=3)
+    from worker.parsing.batch_client import BatchAPIError
+    fake.fail = BatchAPIError("HTTP 402: credits", status=402)
+    d = seed(db, 2)
+    batch.submit(NIGHT)
+    with psycopg.connect(db) as conn:
+        conn.execute("UPDATE parse_pages SET updated_at = %s WHERE document_id = %s",
+                     (NIGHT - timedelta(days=4), d))
+    notices.clear()
+    assert batch.submit(NIGHT + timedelta(days=1)) == 0
+    assert job(db, d) == ("queued", False, "immediate")
+    assert notices == [{
+        "succeeded_documents": 0,
+        "retry_next_night_documents": 0,
+        "other_failure_documents": 1,
+        "failed_pages": 2,
+        "reason": "HTTP 402 persisted for 3 days; released to real time",
+    }]
+
+
 def test_a_page_file_that_cannot_be_read_abandons_the_night(env, monkeypatch):
     batch, fake, configure, db = env
     configure(parse_batch_file_transport="inline")
@@ -366,6 +390,8 @@ def test_a_running_batch_is_left_alone_until_30_hours_then_goes_to_real_time(env
 
 def test_collect_survives_one_bad_batch(env, monkeypatch):
     batch, fake, configure, db = env
+    notices = []
+    monkeypatch.setattr(batch.notify, "notify_batch_failure", lambda **kw: notices.append(kw))
     a = seed(db, 1)
     batch.submit(NIGHT)
     b = seed(db, 1)
@@ -376,6 +402,14 @@ def test_collect_survives_one_bad_batch(env, monkeypatch):
                         lambda bid: (_ for _ in ()).throw(RuntimeError("boom")) if bid == "or-1" else real_get(bid))
     batch.collect(NIGHT + timedelta(days=1, hours=2))
     assert page_states(db, a) == ["submitted"] and page_states(db, b) == ["returned"]
+    assert len(notices) == 1
+    assert notices[0]["other_failure_documents"] == 1
+    assert notices[0]["failed_pages"] == 1
+    assert q(db, "SELECT error FROM parse_batches WHERE openrouter_batch_id='or-1'") == [
+        ("collection error: RuntimeError: boom",)]
+    # The same error on the next poll is recorded but not re-notified.
+    batch.collect(NIGHT + timedelta(days=1, hours=2, minutes=1))
+    assert len(notices) == 1
 
 
 def test_a_row_a_crash_left_submitting_goes_to_real_time_after_30_hours(env, monkeypatch):
