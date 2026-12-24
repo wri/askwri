@@ -20,7 +20,13 @@ TERMINAL = {"completed", "ended", "failed", "expired", "cancelled"}
 
 
 class BatchAPIError(RuntimeError):
-    pass
+    """A batch call that did not succeed. `status` is the HTTP status when the
+    upstream answered (None for a network error or an unreadable body), so a
+    caller can tell a 402 (balance not topped up yet) from a broken batch."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 def _call(method: str, url: str, **kw):
@@ -30,7 +36,8 @@ def _call(method: str, url: str, **kw):
         raise BatchAPIError(type(exc).__name__) from exc
     if r.status_code >= 400:
         detail = _error_detail(r)
-        raise BatchAPIError(f"HTTP {r.status_code}: {detail}" if detail else f"HTTP {r.status_code}")
+        raise BatchAPIError(f"HTTP {r.status_code}: {detail}" if detail else f"HTTP {r.status_code}",
+                            status=r.status_code)
     try:
         return r.json()
     except ValueError as exc:

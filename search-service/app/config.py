@@ -205,6 +205,10 @@ class Settings(BaseSettings):
     classify_topic_only: bool = False          # restrict a classify run to the topic facet
     reclassify_poll_first: bool = True          # poll reclassify_jobs before ingestion_jobs
     quality_min_chars_per_page: int = 200      # extraction_confidence gate input
+    # SNS topic for admin notifications (parse-batch failures). Empty disables
+    # notifications (local dev, tests). Set to the ASKWRI_Admins topic ARN in
+    # deployed environments.
+    sns_admin_topic_arn: str = ""
 
     # Metadata judge (docs/superpowers/specs/2026-12-08-metadata-judge-autopromote-design.md).
     # A System One decision model through OpenRouter's Decisions API, on the

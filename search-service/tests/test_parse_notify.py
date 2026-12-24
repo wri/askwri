@@ -1,0 +1,71 @@
+"""Unit tests for worker/parsing/notify.py (SNS parse-batch failure alerts)."""
+import pytest
+
+from app.config import Settings
+from worker.parsing import notify
+
+
+class FakeSns:
+    def __init__(self):
+        self.published = []
+
+    def publish(self, **kw):
+        self.published.append(kw)
+        return {"MessageId": "m1"}
+
+
+@pytest.fixture
+def sns(monkeypatch):
+    fake = FakeSns()
+    import boto3
+    monkeypatch.setattr(boto3, "client", lambda *a, **k: fake)
+    return fake
+
+
+def _settings(monkeypatch, **kw):
+    s = Settings(**kw)
+    monkeypatch.setattr(notify, "get_settings", lambda: s)
+    return s
+
+
+def test_no_topic_arn_is_a_noop(monkeypatch, sns):
+    _settings(monkeypatch, sns_admin_topic_arn="")
+    notify.notify_batch_failure(succeeded_documents=0, retry_next_night_documents=5,
+                                other_failure_documents=0, failed_pages=20, reason="402")
+    assert sns.published == []
+
+
+def test_no_failures_is_a_noop(monkeypatch, sns):
+    _settings(monkeypatch, sns_admin_topic_arn="arn:aws:sns:us-east-2:1:ASKWRI_Admins")
+    notify.notify_batch_failure(succeeded_documents=10, retry_next_night_documents=0,
+                                other_failure_documents=0, failed_pages=0, reason="")
+    assert sns.published == []
+
+
+def test_publishes_counts_and_breakdown(monkeypatch, sns):
+    _settings(monkeypatch, sns_admin_topic_arn="arn:aws:sns:us-east-2:1:ASKWRI_Admins",
+              environment="production")
+    notify.notify_batch_failure(succeeded_documents=7, retry_next_night_documents=3,
+                                other_failure_documents=2, failed_pages=19, reason="HTTP 402")
+    (msg,) = sns.published
+    assert msg["TopicArn"] == "arn:aws:sns:us-east-2:1:ASKWRI_Admins"
+    assert "production" in msg["Subject"]
+    body = msg["Message"]
+    assert "Succeeded documents: 7" in body
+    assert "Failed documents: 5" in body
+    assert "Retried next night: 3" in body
+    assert "Other recovery paths: 2" in body
+    assert "Affected pages: 19" in body
+    assert "HTTP 402" in body
+
+
+def test_publish_failure_never_raises(monkeypatch):
+    _settings(monkeypatch, sns_admin_topic_arn="arn:aws:sns:us-east-2:1:ASKWRI_Admins")
+    import boto3
+
+    def boom(*a, **k):
+        raise RuntimeError("sns down")
+    monkeypatch.setattr(boto3, "client", boom)
+    # Must not raise: a notification failure cannot break the batch loop.
+    notify.notify_batch_failure(succeeded_documents=0, retry_next_night_documents=1,
+                                other_failure_documents=0, failed_pages=3, reason="x")
