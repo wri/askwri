@@ -264,6 +264,27 @@ resource "aws_iam_role_policy" "ecs_task_s3" {
   })
 }
 
+# SNS publish for parse-batch failure notifications (worker/parsing/notify.py).
+# Scoped to the ASKWRI_Admins topic only.
+resource "aws_iam_role_policy" "ecs_task_sns" {
+  name = "${var.project_name}-${var.environment}-ecs-task-sns-policy"
+  role = aws_iam_role.ecs_task.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "PublishAdminNotifications"
+        Effect = "Allow"
+        Action = [
+          "sns:Publish"
+        ]
+        Resource = "arn:aws:sns:${var.aws_region}:${data.aws_caller_identity.current.account_id}:ASKWRI_Admins"
+      }
+    ]
+  })
+}
+
 # =============================================================================
 # ECS Task Definition
 # =============================================================================
