@@ -235,6 +235,9 @@ def test_a_402_does_not_retry_the_same_night(env):
 
 
 def test_a_402_that_keeps_failing_eventually_releases_to_real_time(env, monkeypatch):
+    """Consecutive nightly 402s: each retry refreshes updated_at, so the
+    fallback must measure from the FIRST park (parked_at), not the last
+    attempt. No manual backdating: the real flow must reach the cutoff."""
     batch, fake, configure, db = env
     notices = []
     monkeypatch.setattr(batch.notify, "notify_batch_failure", lambda **kw: notices.append(kw))
@@ -242,12 +245,13 @@ def test_a_402_that_keeps_failing_eventually_releases_to_real_time(env, monkeypa
     from worker.parsing.batch_client import BatchAPIError
     fake.fail = BatchAPIError("HTTP 402: credits", status=402)
     d = seed(db, 2)
-    batch.submit(NIGHT)
-    with psycopg.connect(db) as conn:
-        conn.execute("UPDATE parse_pages SET updated_at = %s WHERE document_id = %s",
-                     (NIGHT - timedelta(days=4), d))
+    # Night 0: parked. Nights 1-2: still 402, still parked (updated_at moves).
+    for night in range(3):
+        assert batch.submit(NIGHT + timedelta(days=night)) == 0
+        assert job(db, d) == ("queued", True, "nightly")
     notices.clear()
-    assert batch.submit(NIGHT + timedelta(days=1)) == 0
+    # Night 3: parked_at is now 3 days old -> released to real time.
+    assert batch.submit(NIGHT + timedelta(days=3)) == 0
     assert job(db, d) == ("queued", False, "immediate")
     assert notices == [{
         "succeeded_documents": 0,
@@ -256,6 +260,52 @@ def test_a_402_that_keeps_failing_eventually_releases_to_real_time(env, monkeypa
         "failed_pages": 2,
         "reason": "HTTP 402 persisted for 3 days; released to real time",
     }]
+
+
+def test_a_402_without_detail_is_also_released_after_retry_days(env, monkeypatch):
+    """batch_client formats a 402 with no error detail as 'HTTP 402' (no
+    colon). Those pages must expire too, not only the 'HTTP 402: ...' form."""
+    batch, fake, configure, db = env
+    notices = []
+    monkeypatch.setattr(batch.notify, "notify_batch_failure", lambda **kw: notices.append(kw))
+    configure(parse_batch_retry_days=3)
+    from worker.parsing.batch_client import BatchAPIError
+    fake.fail = BatchAPIError("HTTP 402", status=402)
+    d = seed(db, 2)
+    for night in range(3):
+        assert batch.submit(NIGHT + timedelta(days=night)) == 0
+    notices.clear()
+    assert batch.submit(NIGHT + timedelta(days=3)) == 0
+    assert job(db, d) == ("queued", False, "immediate")
+    assert notices[0]["reason"] == "HTTP 402 persisted for 3 days; released to real time"
+
+
+def test_an_old_402_on_a_previous_content_hash_does_not_release_new_content(env, monkeypatch):
+    """A re-upload keeps the old content_hash's rows. An old 402 on those must
+    not switch the new content's job to real time before it has had any
+    nightly attempts."""
+    batch, fake, configure, db = env
+    configure(parse_batch_retry_days=3)
+    from worker.parsing.batch_client import BatchAPIError
+    fake.fail = BatchAPIError("HTTP 402: credits", status=402)
+    d = seed(db, 2)
+    batch.submit(NIGHT)
+    # Re-upload: the document now has a new content hash and fresh pages.
+    with psycopg.connect(db) as conn:
+        conn.execute("UPDATE documents SET content_hash = 'h2' WHERE id = %s", (d,))
+        conn.execute("""INSERT INTO parse_pages (document_id, content_hash, page_number, s3_key)
+                        VALUES (%s, 'h2', 1, %s), (%s, 'h2', 2, %s)""",
+                     (d, f"pages/{d}/new1.pdf", d, f"pages/{d}/new2.pdf"))
+    # The old rows are 4 days old, but the new content's pages are not parked.
+    with psycopg.connect(db) as conn:
+        conn.execute("UPDATE parse_pages SET parked_at = %s WHERE content_hash = 'h'",
+                     (NIGHT - timedelta(days=4),))
+    fake.fail = None
+    assert batch.submit(NIGHT + timedelta(days=1)) == 2
+    assert job(db, d) == ("queued", True, "nightly")
+    assert [r[0] for r in q(db, """SELECT status FROM parse_pages
+                                   WHERE document_id=%s AND content_hash='h2'
+                                   ORDER BY page_number""", d)] == ["submitted", "submitted"]
 
 
 def test_a_page_file_that_cannot_be_read_abandons_the_night(env, monkeypatch):
@@ -410,6 +460,25 @@ def test_collect_survives_one_bad_batch(env, monkeypatch):
     # The same error on the next poll is recorded but not re-notified.
     batch.collect(NIGHT + timedelta(days=1, hours=2, minutes=1))
     assert len(notices) == 1
+
+
+def test_collect_survives_a_failing_error_recording(env, monkeypatch):
+    """Recording the collection error is best-effort: a DB failure there must
+    not escape collect and stop the remaining batches being checked."""
+    batch, fake, configure, db = env
+    a = seed(db, 1)
+    batch.submit(NIGHT)
+    b = seed(db, 1)
+    batch.submit(NIGHT + timedelta(days=1))
+    finish_batch(fake, "or-2", [ok_item(page_ids(db, b)[0])])
+    real_get = fake.get
+    monkeypatch.setattr(batch.batch_client, "get",
+                        lambda bid: (_ for _ in ()).throw(RuntimeError("boom")) if bid == "or-1" else real_get(bid))
+    monkeypatch.setattr(batch, "_record_collection_error",
+                        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("db down")))
+    batch.collect(NIGHT + timedelta(days=1, hours=2))
+    # The second batch was still collected despite the bookkeeping failure.
+    assert page_states(db, a) == ["submitted"] and page_states(db, b) == ["returned"]
 
 
 def test_a_row_a_crash_left_submitting_goes_to_real_time_after_30_hours(env, monkeypatch):

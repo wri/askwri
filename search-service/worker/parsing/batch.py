@@ -150,6 +150,9 @@ def _to_real_time(conn, document_ids, reason: str) -> None:
         return
     conn.execute("""UPDATE ingestion_jobs SET parse_mode = 'immediate', awaiting_batch = false, updated_at = now()
                     WHERE status = 'queued' AND document_id = ANY(%s)""", (ids,))
+    # Leaving the nightly batch: these pages are no longer parked for a 402.
+    conn.execute("""UPDATE parse_pages SET parked_at = NULL
+                    WHERE document_id = ANY(%s) AND status = 'pending'""", (ids,))
     logger.warning("batch: %d documents go to real time (%s)", len(ids), reason)
 
 
@@ -179,7 +182,7 @@ def _unsend(conn, batch_row_id, reason: str, status: str) -> tuple[int, int]:
     return n, len(docs)
 
 
-def _park(conn, batch_row_id, reason: str) -> tuple[int, int]:
+def _park(conn, batch_row_id, reason: str, now: datetime) -> tuple[int, int]:
     """A batch the account cannot pay for yet (HTTP 402): its pages back to
     pending and the row closed as abandoned, but the documents are LEFT waiting
     (awaiting_batch stays true) so the next night's submit retries them.
@@ -188,12 +191,19 @@ def _park(conn, batch_row_id, reason: str) -> tuple[int, int]:
     that has not been topped up yet, not a broken batch, and real-time parsing
     costs double. The row still closes, so submit() does not retry tonight
     (one batch per Eastern date); the next date is a fresh attempt. Returns
-    (affected pages, affected documents)."""
+    (affected pages, affected documents).
+
+    parked_at records the FIRST 402 for each page and is kept across nightly
+    retries (coalesce), so _release_expired_parked can measure how long the
+    balance has been unavailable. updated_at cannot: submit() and _park() both
+    refresh it on every attempt."""
     docs = [r[0] for r in conn.execute(
         "SELECT DISTINCT document_id FROM parse_pages WHERE batch_id = %s AND status = 'submitted'",
         (batch_row_id,)).fetchall()]
-    n = conn.execute("""UPDATE parse_pages SET status = 'pending', batch_id = NULL, error = %s, updated_at = now()
-                    WHERE batch_id = %s AND status = 'submitted'""", (f"batch: {reason}"[:2000], batch_row_id)).rowcount
+    n = conn.execute("""UPDATE parse_pages SET status = 'pending', batch_id = NULL, error = %s,
+                               parked_at = coalesce(parked_at, %s), updated_at = now()
+                    WHERE batch_id = %s AND status = 'submitted'""",
+                     (f"batch: {reason}"[:2000], now, batch_row_id)).rowcount
     conn.execute("UPDATE parse_batches SET status = 'abandoned', error = %s, completed_at = now() WHERE id = %s",
                  (reason[:2000], batch_row_id))
     return n, len(docs)
@@ -204,16 +214,23 @@ def _release_expired_parked(conn, now: datetime, retry_days: int) -> tuple[int, 
 
     The 402 path intentionally waits for the next night, but an indefinitely
     unavailable balance or a stopped nightly schedule must not strand jobs.
-    Returns (affected pages, affected documents, document IDs).
+    parked_at is the first 402 (see _park), so a persistent 402 reaches the
+    cutoff even though every nightly retry refreshes updated_at. Only the
+    document's CURRENT content hash counts: a re-upload keeps the old rows, and
+    an old 402 must not switch the new content's job to real time before it has
+    had any nightly attempts. Returns (affected pages, affected documents,
+    document IDs).
     """
     cutoff = now - timedelta(days=retry_days)
     rows = conn.execute(
         """SELECT p.document_id, count(*)
            FROM parse_pages p
+           JOIN documents d ON d.id = p.document_id
            JOIN ingestion_jobs j ON j.document_id = p.document_id
            WHERE p.status = 'pending'
-             AND p.error LIKE 'batch: submit failed: HTTP 402:%'
-             AND p.updated_at < %s
+             AND p.parked_at IS NOT NULL
+             AND p.parked_at <= %s
+             AND (d.content_hash IS NULL OR p.content_hash = d.content_hash)
              AND j.status = 'queued' AND j.awaiting_batch
              AND j.parse_mode = 'nightly'
            GROUP BY p.document_id""",
@@ -266,7 +283,7 @@ def _apply(row_id, items: dict, billed: float, s) -> None:
                 failed += 1
                 failed_documents.add(document_by_page[page_id])
                 conn.execute("""UPDATE parse_pages SET status = 'returned', text = NULL, finish = NULL,
-                                       error = %s, updated_at = now() WHERE id = %s""",
+                                       error = %s, parked_at = NULL, updated_at = now() WHERE id = %s""",
                              (f"batch: {problem}"[:2000], page_id))
                 continue
             got.append((page_id, message))
@@ -276,7 +293,7 @@ def _apply(row_id, items: dict, billed: float, s) -> None:
             conn.execute(
                 """UPDATE parse_pages SET status = 'returned', text = %s, finish = %s, attempts = attempts + 1,
                           input_tokens = %s, output_tokens = %s, reasoning_tokens = %s, cost = %s, error = NULL,
-                          updated_at = now()
+                          parked_at = NULL, updated_at = now()
                    WHERE id = %s""",
                 (_text(message), FINISH.get(stop, stop or "unknown"), usage.get("input_tokens"),
                  usage.get("output_tokens"), (usage.get("output_tokens_details") or {}).get("thinking_tokens"),
@@ -382,7 +399,13 @@ def collect(now: datetime) -> None:
                                             reason="batch not returned within stale window")
         except Exception as exc:  # noqa: BLE001: one bad batch never blocks the others
             reason = f"collection error: {type(exc).__name__}: {exc}"
-            scope = _record_collection_error(row_id, reason)
+            # Bookkeeping is best-effort: a pool timeout or failed UPDATE here
+            # must not escape and stop the remaining batches being checked.
+            try:
+                scope = _record_collection_error(row_id, reason)
+            except Exception:  # noqa: BLE001
+                logger.exception("batch %s (%s): could not record the collection error", row_id, ob_id)
+                scope = None
             if scope:
                 pages, documents = scope
                 notify.notify_batch_failure(
@@ -464,7 +487,7 @@ def submit(now: datetime) -> int:
             if getattr(exc, "status", None) == 402:
                 # Balance not topped up yet: keep the documents waiting for the
                 # next night instead of paying double for real-time parsing.
-                failed_pages, retry_next_night = _park(conn, row_id, f"submit failed: {exc}")
+                failed_pages, retry_next_night = _park(conn, row_id, f"submit failed: {exc}", now)
             else:
                 failed_pages, other_failures = _unsend(conn, row_id, f"submit failed: {exc}", "abandoned")
         notify.notify_batch_failure(
@@ -487,11 +510,18 @@ def release_all() -> int:
     batch go back to the claim; the parse stage then parses them in real time.
     Pages already in a batch keep waiting for it; collection continues."""
     with get_pool().connection() as conn:
-        n = conn.execute(
+        rows = conn.execute(
             """UPDATE ingestion_jobs j SET awaiting_batch = false, updated_at = now()
                WHERE j.status = 'queued' AND j.awaiting_batch
                  AND NOT EXISTS (SELECT 1 FROM parse_pages p
-                                 WHERE p.document_id = j.document_id AND p.status = 'submitted')""").rowcount
+                                 WHERE p.document_id = j.document_id AND p.status = 'submitted')
+               RETURNING j.document_id""").fetchall()
+        ids = [r[0] for r in rows if r[0] is not None]
+        if ids:
+            # No longer parked for a 402: the kill switch sends them to real time.
+            conn.execute("""UPDATE parse_pages SET parked_at = NULL
+                            WHERE document_id = ANY(%s) AND status = 'pending'""", (ids,))
+    n = len(rows)
     if n:
         logger.warning("batch disabled: %d waiting jobs released to real time", n)
     return n
