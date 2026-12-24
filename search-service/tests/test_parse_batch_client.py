@@ -49,8 +49,25 @@ def test_create_posts_routing_fields_before_requests(calls):
 def test_a_rejection_says_why(calls):
     log, replies = calls
     replies.append(Resp(400, {"error": {"message": "bad item"}}))
-    with pytest.raises(batch_client.BatchAPIError, match="bad item"):
+    with pytest.raises(batch_client.BatchAPIError, match="bad item") as exc:
         batch_client.create("r", [])
+    assert exc.value.status == 400
+
+
+def test_a_402_carries_its_status(calls):
+    log, replies = calls
+    replies.append(Resp(402, {"error": {"message": "This batch is estimated to cost $69.58"}}))
+    with pytest.raises(batch_client.BatchAPIError, match="estimated to cost") as exc:
+        batch_client.create("r", [])
+    assert exc.value.status == 402
+
+
+def test_a_network_error_has_no_status(calls):
+    log, replies = calls
+    replies.append(batch_client.requests.ConnectionError("reset"))
+    with pytest.raises(batch_client.BatchAPIError) as exc:
+        batch_client.create("r", [])
+    assert exc.value.status is None
 
 
 @pytest.mark.parametrize("reply", [Resp(503, {}), Resp(429, {}), Resp(200, None),

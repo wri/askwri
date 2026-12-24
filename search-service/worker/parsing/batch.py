@@ -13,7 +13,9 @@ tick(), once per worker loop (worker/main.py):
 One night is one batch. Pages past PARSE_BATCH_MAX_PAGES or MAX_BATCH_BYTES
 wait for the next night, first in line (held_by_cap). Anything that goes wrong
 with a batch or one of its items sends the pages to real time, never to another
-night.
+night — except an HTTP 402 on submit (the account's balance does not cover the
+batch's estimate yet): those pages stay waiting and are retried the next night,
+because real-time parsing costs double and the balance may be topped up.
 
 The collector only stores replies (status 'returned'). The parse stage's
 ladder finalizes them, so a batch page and a real-time page are finished by
@@ -32,7 +34,7 @@ from zoneinfo import ZoneInfo
 
 from app.config import get_settings
 from app.db import get_pool
-from worker.parsing import batch_client, pagefiles, policy
+from worker.parsing import batch_client, notify, pagefiles, policy
 from worker.parsing.openrouter import FINISH
 
 logger = logging.getLogger(__name__)
@@ -162,17 +164,39 @@ def _release(conn, document_ids) -> int:
               AND NOT {_STILL_WAITING}""", (ids,)).rowcount
 
 
-def _unsend(conn, batch_row_id, reason: str, status: str) -> None:
+def _unsend(conn, batch_row_id, reason: str, status: str) -> tuple[int, int]:
     """A batch that will not return: its pages back to pending, their documents
-    to real time, the row closed with `status` (abandoned | orphaned)."""
+    to real time, the row closed with `status` (abandoned | orphaned). Returns
+    (affected pages, affected documents)."""
     docs = [r[0] for r in conn.execute(
         "SELECT DISTINCT document_id FROM parse_pages WHERE batch_id = %s AND status = 'submitted'",
         (batch_row_id,)).fetchall()]
-    conn.execute("""UPDATE parse_pages SET status = 'pending', batch_id = NULL, error = %s, updated_at = now()
-                    WHERE batch_id = %s AND status = 'submitted'""", (f"batch: {reason}"[:2000], batch_row_id))
+    n = conn.execute("""UPDATE parse_pages SET status = 'pending', batch_id = NULL, error = %s, updated_at = now()
+                    WHERE batch_id = %s AND status = 'submitted'""", (f"batch: {reason}"[:2000], batch_row_id)).rowcount
     conn.execute("UPDATE parse_batches SET status = %s, error = %s, completed_at = now() WHERE id = %s",
                  (status, reason[:2000], batch_row_id))
     _to_real_time(conn, docs, reason)
+    return n, len(docs)
+
+
+def _park(conn, batch_row_id, reason: str) -> tuple[int, int]:
+    """A batch the account cannot pay for yet (HTTP 402): its pages back to
+    pending and the row closed as abandoned, but the documents are LEFT waiting
+    (awaiting_batch stays true) so the next night's submit retries them.
+
+    Unlike _unsend this does not send them to real time: a 402 is a balance
+    that has not been topped up yet, not a broken batch, and real-time parsing
+    costs double. The row still closes, so submit() does not retry tonight
+    (one batch per Eastern date); the next date is a fresh attempt. Returns
+    (affected pages, affected documents)."""
+    docs = [r[0] for r in conn.execute(
+        "SELECT DISTINCT document_id FROM parse_pages WHERE batch_id = %s AND status = 'submitted'",
+        (batch_row_id,)).fetchall()]
+    n = conn.execute("""UPDATE parse_pages SET status = 'pending', batch_id = NULL, error = %s, updated_at = now()
+                    WHERE batch_id = %s AND status = 'submitted'""", (f"batch: {reason}"[:2000], batch_row_id)).rowcount
+    conn.execute("UPDATE parse_batches SET status = 'abandoned', error = %s, completed_at = now() WHERE id = %s",
+                 (reason[:2000], batch_row_id))
+    return n, len(docs)
 
 
 def _item(page_id, key: str, transport: str) -> dict:
@@ -205,6 +229,8 @@ def _apply(row_id, items: dict, billed: float, s) -> None:
             "SELECT id, document_id FROM parse_pages WHERE batch_id = %s AND status = 'submitted'",
             (row_id,)).fetchall()
         got, failed = [], 0
+        document_by_page = {page_id: document_id for page_id, document_id in pages}
+        failed_documents = set()
         for page_id, _doc in pages:
             message, problem = _body(items.get(str(page_id)))
             if message is not None and not _served_ok(message.get("model"), s):
@@ -212,6 +238,7 @@ def _apply(row_id, items: dict, billed: float, s) -> None:
             if message is None:
                 # 'returned' with no text: the ladder parses it in real time.
                 failed += 1
+                failed_documents.add(document_by_page[page_id])
                 conn.execute("""UPDATE parse_pages SET status = 'returned', text = NULL, finish = NULL,
                                        error = %s, updated_at = now() WHERE id = %s""",
                              (f"batch: {problem}"[:2000], page_id))
@@ -233,6 +260,15 @@ def _apply(row_id, items: dict, billed: float, s) -> None:
         released = _release(conn, [p[1] for p in pages])
     logger.info("batch %s: %d returned, %d failed, billed $%.4f; %d documents ready",
                 row_id, len(got), failed, billed, released)
+    if failed:
+        all_documents = set(document_by_page.values())
+        notify.notify_batch_failure(
+            succeeded_documents=len(all_documents - failed_documents),
+            retry_next_night_documents=0,
+            other_failure_documents=len(failed_documents),
+            failed_pages=failed,
+            reason="batch items failed; affected pages will be parsed in real time",
+        )
 
 
 def collect(now: datetime) -> None:
@@ -250,7 +286,10 @@ def collect(now: datetime) -> None:
                 # and the POST (submit handles every failure it sees itself).
                 if stale:
                     with get_pool().connection() as conn:
-                        _unsend(conn, row_id, "submit never completed", "orphaned")
+                        pages, documents = _unsend(conn, row_id, "submit never completed", "orphaned")
+                    notify.notify_batch_failure(succeeded_documents=0, retry_next_night_documents=0,
+                                                other_failure_documents=documents, failed_pages=pages,
+                                                reason="submit never completed")
                 continue
             try:
                 b = batch_client.get(ob_id)
@@ -276,12 +315,19 @@ def collect(now: datetime) -> None:
                     if not stale:
                         raise
                     with get_pool().connection() as conn:
-                        _unsend(conn, row_id, f"results unreadable within {s.parse_batch_stale_hours}h",
-                                "abandoned")
+                        pages, documents = _unsend(
+                            conn, row_id, f"results unreadable within {s.parse_batch_stale_hours}h", "abandoned")
+                    notify.notify_batch_failure(succeeded_documents=0, retry_next_night_documents=0,
+                                                other_failure_documents=documents, failed_pages=pages,
+                                                reason="results unreadable")
                     continue
             elif stale:
                 with get_pool().connection() as conn:
-                    _unsend(conn, row_id, f"not returned within {s.parse_batch_stale_hours}h", "abandoned")
+                    pages, documents = _unsend(
+                        conn, row_id, f"not returned within {s.parse_batch_stale_hours}h", "abandoned")
+                notify.notify_batch_failure(succeeded_documents=0, retry_next_night_documents=0,
+                                            other_failure_documents=documents, failed_pages=pages,
+                                            reason="batch not returned within stale window")
         except Exception:  # noqa: BLE001: one bad batch never blocks the others
             logger.exception("batch %s (%s): collect failed; retrying at the next poll", row_id, ob_id)
 
@@ -330,8 +376,23 @@ def submit(now: datetime) -> int:
                            day, len(left), MAX_BATCH_BYTES)
         created = batch_client.create(s.parse_batch_route, items)
     except Exception as exc:  # noqa: BLE001: a presign, S3 read or POST failure; never retried tonight
+        retry_next_night = 0
+        other_failures = 0
+        failed_pages = 0
         with get_pool().connection() as conn:
-            _unsend(conn, row_id, f"submit failed: {exc}", "abandoned")
+            if getattr(exc, "status", None) == 402:
+                # Balance not topped up yet: keep the documents waiting for the
+                # next night instead of paying double for real-time parsing.
+                failed_pages, retry_next_night = _park(conn, row_id, f"submit failed: {exc}")
+            else:
+                failed_pages, other_failures = _unsend(conn, row_id, f"submit failed: {exc}", "abandoned")
+        notify.notify_batch_failure(
+            succeeded_documents=0,
+            retry_next_night_documents=retry_next_night,
+            other_failure_documents=other_failures,
+            failed_pages=failed_pages,
+            reason=f"submit failed: {exc}",
+        )
         return 0
     with get_pool().connection() as conn:
         conn.execute("""UPDATE parse_batches SET openrouter_batch_id = %s, status = 'submitted', submitted_at = now()

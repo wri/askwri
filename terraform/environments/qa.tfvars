@@ -133,6 +133,21 @@ ingestion_worker_desired_count = 0
 # would strip that document's English handles.
 ingestion_worker_environment_variables = {
   "SPARSE_EN_HANDLES" = "true"
+  # Nightly batch parse, matching production.tfvars. QA's worker is scaled to 0
+  # (ingestion_worker_desired_count above), so these are inert until it is
+  # scaled up for a run. Transport must stay inline (a presigned URL dies before
+  # the batch runs) — see docs/research/2026-12-10-parse-batch-probe.md.
+  # Kill switch: set PARSE_BATCH_ENABLED back to "false".
+  "PARSE_BATCH_ENABLED"        = "true"
+  "PARSE_BATCH_FILE_TRANSPORT" = "inline"
+  # OpenRouter's 402 gate compares its own worst-case estimate (~$0.17/page,
+  # assuming every page emits the full 24k-token budget) against the account
+  # balance, not the actual spend (~$0.01-0.02/page). 500 pages/night keeps the
+  # estimate near $86, inside a ~$129 balance; the rest waits for the next night
+  # (held_by_cap). Raise only alongside the balance.
+  "PARSE_BATCH_MAX_PAGES"      = "500"
+  # Parse-batch failure notifications (worker/parsing/notify.py). Empty disables.
+  "SNS_ADMIN_TOPIC_ARN"        = "arn:aws:sns:us-east-2:905418285725:ASKWRI_Admins"
 }
 
 # =============================================================================

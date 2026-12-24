@@ -195,6 +195,45 @@ def test_a_failed_submit_sends_its_documents_to_real_time(env, error):
     assert q(db, "SELECT status FROM parse_batches") == [("abandoned",)]
 
 
+def test_a_402_parks_the_documents_for_the_next_night(env, monkeypatch):
+    """A 402 is a balance that has not been topped up yet, not a broken batch:
+    the pages go back to pending and the documents stay waiting (nightly), so
+    the next night's submit retries them instead of paying double in real time."""
+    batch, fake, configure, db = env
+    notices = []
+    monkeypatch.setattr(batch.notify, "notify_batch_failure", lambda **kw: notices.append(kw))
+    from worker.parsing.batch_client import BatchAPIError
+    fake.fail = BatchAPIError("HTTP 402: This batch is estimated to cost $69.58, which exceeds "
+                              "your available balance of $38.02.", status=402)
+    d = seed(db, 2)
+    assert batch.submit(NIGHT) == 0
+    assert page_states(db, d) == ["pending", "pending"]
+    assert job(db, d) == ("queued", True, "nightly")
+    assert q(db, "SELECT status FROM parse_batches") == [("abandoned",)]
+    assert notices == [{
+        "succeeded_documents": 0,
+        "retry_next_night_documents": 1,
+        "other_failure_documents": 0,
+        "failed_pages": 2,
+        "reason": f"submit failed: {fake.fail}",
+    }]
+    # The next night retries the same pages (the row closed, so tonight does not).
+    fake.fail = None
+    assert batch.submit(NIGHT + timedelta(days=1)) == 2
+    assert page_states(db, d) == ["submitted", "submitted"]
+
+
+def test_a_402_does_not_retry_the_same_night(env):
+    batch, fake, configure, db = env
+    from worker.parsing.batch_client import BatchAPIError
+    fake.fail = BatchAPIError("HTTP 402: credits", status=402)
+    d = seed(db, 1)
+    batch.submit(NIGHT)
+    assert batch.submit(NIGHT + timedelta(hours=3)) == 0
+    assert len(fake.created) == 0
+    assert job(db, d) == ("queued", True, "nightly")
+
+
 def test_a_page_file_that_cannot_be_read_abandons_the_night(env, monkeypatch):
     batch, fake, configure, db = env
     configure(parse_batch_file_transport="inline")
@@ -281,8 +320,10 @@ def test_a_truncated_or_refused_reply_is_stored_for_the_ladder(env):
     lambda p: ok_item(p, msg("x", model="some-other-model")),   # never stored as text
     None,                                                       # missing from the results
 ])
-def test_a_failed_item_goes_straight_to_real_time(env, bad):
+def test_a_failed_item_goes_straight_to_real_time(env, bad, monkeypatch):
     batch, fake, configure, db = env
+    notices = []
+    monkeypatch.setattr(batch.notify, "notify_batch_failure", lambda **kw: notices.append(kw))
     d = seed(db, 2)
     batch.submit(NIGHT)
     p1, p2 = page_ids(db, d)
@@ -292,6 +333,11 @@ def test_a_failed_item_goes_straight_to_real_time(env, bad):
     # 'returned' with no text: the ladder parses it in real time on the next claim.
     assert row[0] == "returned" and row[1] is None and row[2] is None and row[3].startswith("batch: ")
     assert job(db, d)[1] is False
+    assert len(notices) == 1
+    assert notices[0]["succeeded_documents"] == 0
+    assert notices[0]["other_failure_documents"] == 1
+    assert notices[0]["retry_next_night_documents"] == 0
+    assert notices[0]["failed_pages"] == 1
 
 
 def test_a_job_with_only_oversized_pages_left_is_released(env):
