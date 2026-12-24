@@ -65,7 +65,7 @@ def save(conn, row_id, outcome) -> None:
     conn.execute(
         """UPDATE parse_pages SET status=%s, method=%s, text=%s, finish=%s, attempts=%s, cost=%s,
                   error=%s, input_tokens=%s, output_tokens=%s, reasoning_tokens=%s, quality=%s,
-                  flags=%s, updated_at=now()
+                  flags=%s, parked_at=NULL, updated_at=now()
            WHERE id=%s""",
         (outcome.status, outcome.method, outcome.text, outcome.finish, outcome.attempts, outcome.cost,
          outcome.error, outcome.input_tokens, outcome.output_tokens, outcome.reasoning_tokens,
