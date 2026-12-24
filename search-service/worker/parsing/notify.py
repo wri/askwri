@@ -13,16 +13,19 @@ logger = logging.getLogger(__name__)
 
 
 def notify_batch_failure(*, succeeded_documents: int, retry_next_night_documents: int,
-                         other_failure_documents: int, failed_pages: int, reason: str) -> None:
+                         other_failure_documents: int, failed_pages: int, reason: str,
+                         retrying_documents: int = 0) -> None:
     """Publish a parse-batch failure summary to the admin SNS topic.
 
     succeeded_documents: documents whose submitted pages all returned.
     retry_next_night_documents: documents parked for the next night (HTTP 402).
     other_failure_documents: documents sent to another recovery path.
+    retrying_documents: documents still in the batch, retried on the next poll
+        (a transient collection error; no page has left the batch).
     failed_pages: number of affected pages for operational context.
     reason: short description of what went wrong.
     """
-    failed = retry_next_night_documents + other_failure_documents
+    failed = retry_next_night_documents + other_failure_documents + retrying_documents
     if failed == 0:
         return
     settings = get_settings()
@@ -37,6 +40,7 @@ def notify_batch_failure(*, succeeded_documents: int, retry_next_night_documents
         f"Failed documents: {failed}\n"
         f"  - Retried next night: {retry_next_night_documents}\n"
         f"  - Other recovery paths: {other_failure_documents}\n"
+        f"  - Still retrying (no pages left the batch): {retrying_documents}\n"
         f"Affected pages: {failed_pages}\n\n"
         f"Reason: {reason}"
     )

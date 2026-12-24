@@ -453,13 +453,36 @@ def test_collect_survives_one_bad_batch(env, monkeypatch):
     batch.collect(NIGHT + timedelta(days=1, hours=2))
     assert page_states(db, a) == ["submitted"] and page_states(db, b) == ["returned"]
     assert len(notices) == 1
-    assert notices[0]["other_failure_documents"] == 1
+    # A fresh-batch poll error leaves every page in the batch: reported as
+    # still-retrying, not as documents re-routed to another recovery path.
+    assert notices[0]["retrying_documents"] == 1
+    assert notices[0]["other_failure_documents"] == 0
     assert notices[0]["failed_pages"] == 1
     assert q(db, "SELECT error FROM parse_batches WHERE openrouter_batch_id='or-1'") == [
         ("collection error: RuntimeError: boom",)]
     # The same error on the next poll is recorded but not re-notified.
     batch.collect(NIGHT + timedelta(days=1, hours=2, minutes=1))
     assert len(notices) == 1
+
+
+def test_a_flapping_collection_error_alerts_once(env, monkeypatch):
+    """An outage whose messages alternate (HTTP 502, then ConnectionError, then
+    HTTP 503) is one error kind: it must not re-alert on every poll."""
+    batch, fake, configure, db = env
+    notices = []
+    monkeypatch.setattr(batch.notify, "notify_batch_failure", lambda **kw: notices.append(kw))
+    d = seed(db, 1)
+    batch.submit(NIGHT)
+    from worker.parsing.batch_client import BatchAPIError
+    errors = [BatchAPIError("HTTP 502: bad gateway"), ConnectionError("reset"),
+              BatchAPIError("HTTP 503: unavailable")]
+    for i, err in enumerate(errors):
+        monkeypatch.setattr(batch.batch_client, "get",
+                            lambda bid, e=err: (_ for _ in ()).throw(e))
+        batch.collect(NIGHT + timedelta(hours=2, minutes=i))
+    assert len(notices) == 1
+    assert notices[0]["retrying_documents"] == 1
+    assert page_states(db, d) == ["submitted"]
 
 
 def test_collect_survives_a_failing_error_recording(env, monkeypatch):
