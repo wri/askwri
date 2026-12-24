@@ -315,20 +315,23 @@ def _apply(row_id, items: dict, billed: float, s) -> None:
 
 
 def _record_collection_error(batch_row_id, reason: str) -> tuple[int, int] | None:
-    """Record a fresh collection error once, returning (pages, documents).
+    """Record the first collection error for a batch, returning (pages, documents).
 
     The collector runs every few minutes. A transient OpenRouter failure is
     retried on the next poll, but sending an SNS alert every poll would create
-    notification storms. The row is the de-duplication point: only a changed
-    error emits an alert. A successful collection clears it in _apply.
+    notification storms. The row is the de-duplication point: only the FIRST
+    error for a batch emits an alert, so an outage whose messages alternate
+    (HTTP 502, then ConnectionError, then HTTP 503) alerts once, not every
+    poll. A successful collection clears it in _apply, so a later failure after
+    recovery alerts again.
     """
     detail = reason[:2000]
     with get_pool().connection() as conn:
         changed = conn.execute(
             """UPDATE parse_batches SET error = %s
-               WHERE id = %s AND (error IS NULL OR error <> %s)
+               WHERE id = %s AND error IS NULL
                RETURNING id""",
-            (detail, batch_row_id, detail),
+            (detail, batch_row_id),
         ).fetchone()
         if not changed:
             return None
@@ -408,10 +411,14 @@ def collect(now: datetime) -> None:
                 scope = None
             if scope:
                 pages, documents = scope
+                # A fresh-batch poll error leaves every page in the batch: the
+                # next poll retries it. Report it as still-retrying, not as
+                # documents re-routed to another recovery path.
                 notify.notify_batch_failure(
                     succeeded_documents=0,
                     retry_next_night_documents=0,
-                    other_failure_documents=documents,
+                    other_failure_documents=0,
+                    retrying_documents=documents,
                     failed_pages=pages,
                     reason=reason,
                 )

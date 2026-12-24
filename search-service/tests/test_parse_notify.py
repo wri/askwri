@@ -65,6 +65,20 @@ def test_publishes_counts_and_breakdown(monkeypatch, sns):
     assert "HTTP 402" in body
 
 
+def test_retrying_documents_are_reported_separately(monkeypatch, sns):
+    """A transient poll error leaves pages in the batch: it is reported as
+    still-retrying, not as documents sent to another recovery path."""
+    _settings(monkeypatch, sns_admin_topic_arn="arn:aws:sns:us-east-2:1:ASKWRI_Admins")
+    notify.notify_batch_failure(succeeded_documents=0, retry_next_night_documents=0,
+                                other_failure_documents=0, retrying_documents=4,
+                                failed_pages=9, reason="collection error: HTTP 502")
+    (msg,) = sns.published
+    body = msg["Message"]
+    assert "Failed documents: 4" in body
+    assert "Other recovery paths: 0" in body
+    assert "Still retrying (no pages left the batch): 4" in body
+
+
 def test_publish_failure_never_raises(monkeypatch):
     _settings(monkeypatch, sns_admin_topic_arn="arn:aws:sns:us-east-2:1:ASKWRI_Admins")
     import boto3
