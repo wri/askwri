@@ -502,3 +502,65 @@ def test_failed_call_releases_its_reservation(monkeypatch):
         "a failed call must not leave its estimate in the window")
     get_settings.cache_clear()
     be._pacer = None
+
+
+def test_oversized_batch_is_split_to_fit_the_tpm_budget(monkeypatch):
+    """A batch whose estimate exceeds the whole TPM budget must be split
+    before sending: the pacer cannot wait out a batch larger than the window
+    (with an empty window it sends immediately), so an unsplit 96-text batch
+    over 150k tokens would bypass pacing and throttle."""
+    import app.bedrock_embed as be
+
+    monkeypatch.setenv("BEDROCK_EMBED_TPM", "100")
+    from app.config import get_settings
+    get_settings.cache_clear()
+
+    # Each text is ~50 tokens; 10 texts is ~500 tokens, well over the 100 budget.
+    texts = ["word " * 40 for _ in range(10)]
+    assert be._estimate_tokens(texts) > 100
+
+    batches = be._split_to_budget(texts)
+    assert len(batches) > 1, "an over-budget batch must be split"
+    assert [t for b in batches for t in b] == texts, "no text may be lost"
+    assert all(be._estimate_tokens(b) <= 100 for b in batches), (
+        "every sub-batch must fit the budget")
+    get_settings.cache_clear()
+
+
+def test_embed_documents_sends_split_batches(monkeypatch):
+    """embed_documents must send the split sub-batches, not one oversized
+    call."""
+    import app.bedrock_embed as be
+
+    stub = _StubBedrockClient()
+    monkeypatch.setattr(be, "get_client", lambda: stub)
+    monkeypatch.setenv("BEDROCK_EMBED_TPM", "100")
+    monkeypatch.setenv("BEDROCK_EMBED_BATCH_SIZE", "96")
+    from app.config import get_settings
+    get_settings.cache_clear()
+    be._pacer = None
+
+    texts = ["word " * 40 for _ in range(10)]
+    vectors = be.embed_documents(texts)
+
+    assert len(vectors) == 10
+    assert len(stub.calls) > 1, "the over-budget batch must be split into calls"
+    assert sum(len(c["body"]["texts"]) for c in stub.calls) == 10
+    get_settings.cache_clear()
+    be._pacer = None
+
+
+def test_a_single_text_over_budget_is_still_sent(monkeypatch):
+    """A single text larger than the budget cannot be split further; it must
+    still be sent (the pacer's empty-window guard covers it) rather than
+    looping forever."""
+    import app.bedrock_embed as be
+
+    monkeypatch.setenv("BEDROCK_EMBED_TPM", "10")
+    from app.config import get_settings
+    get_settings.cache_clear()
+
+    huge = "word " * 1000
+    assert be._estimate_tokens([huge]) > 10
+    assert be._split_to_budget([huge]) == [[huge]]
+    get_settings.cache_clear()
