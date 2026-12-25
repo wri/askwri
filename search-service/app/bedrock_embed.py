@@ -109,6 +109,25 @@ def _estimate_tokens(texts: List[str]) -> int:
     return max(1, int(total))
 
 
+def _split_to_budget(texts: List[str]) -> List[List[str]]:
+    """Split a batch whose estimate exceeds the TPM budget into sub-batches.
+
+    The pacer cannot wait out a batch larger than the whole window: with an
+    empty window it sends immediately (the deadlock guard in wait_for), which
+    is exactly the throttle this pacing exists to prevent. The batch-size cap
+    is by TEXT COUNT, not tokens, so a 96-text batch can exceed 150k tokens.
+    Splitting keeps every call inside the budget so the pacer can pace it.
+
+    A single text larger than the budget cannot be split further and is sent
+    as-is (the deadlock guard covers it).
+    """
+    budget = get_settings().bedrock_embed_tpm
+    if budget <= 0 or len(texts) <= 1 or _estimate_tokens(texts) <= budget:
+        return [texts]
+    mid = len(texts) // 2
+    return _split_to_budget(texts[:mid]) + _split_to_budget(texts[mid:])
+
+
 class _TokenPacer:
     """Rolling-window pacer for bulk document embeds.
 
@@ -318,9 +337,10 @@ def embed_documents(texts: List[str]) -> List[List[float]]:
     step = _batch_size()
     total_tokens = 0
     for i in range(0, len(texts), step):
-        batch_vectors, tokens = _invoke(texts[i:i + step], "search_document")
-        total_tokens += tokens
-        vectors.extend(batch_vectors)
+        for batch in _split_to_budget(texts[i:i + step]):
+            batch_vectors, tokens = _invoke(batch, "search_document")
+            total_tokens += tokens
+            vectors.extend(batch_vectors)
     if total_tokens:
         logger.info(f"embed_documents: {len(texts)} texts, {total_tokens} billed tokens")
     return vectors

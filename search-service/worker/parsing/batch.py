@@ -218,8 +218,10 @@ def _release_expired_parked(conn, now: datetime, retry_days: int) -> tuple[int, 
     cutoff even though every nightly retry refreshes updated_at. Only the
     document's CURRENT content hash counts: a re-upload keeps the old rows, and
     an old 402 must not switch the new content's job to real time before it has
-    had any nightly attempts. Returns (affected pages, affected documents,
-    document IDs).
+    had any nightly attempts. Withdrawn documents are excluded: _to_real_time
+    clears awaiting_batch, which would make _close_orphans skip them and leave
+    a withdrawn document's job claimable. Returns (affected pages, affected
+    documents, document IDs).
     """
     cutoff = now - timedelta(days=retry_days)
     rows = conn.execute(
@@ -231,6 +233,7 @@ def _release_expired_parked(conn, now: datetime, retry_days: int) -> tuple[int, 
              AND p.parked_at IS NOT NULL
              AND p.parked_at <= %s
              AND (d.content_hash IS NULL OR p.content_hash = d.content_hash)
+             AND d.status <> 'withdrawn'
              AND j.status = 'queued' AND j.awaiting_batch
              AND j.parse_mode = 'nightly'
            GROUP BY p.document_id""",
