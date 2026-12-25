@@ -66,6 +66,10 @@ def _reset_app_state(db_url: str) -> None:
 @pytest.fixture(scope="session")
 def stages_test_db():
     """Create a uniquely named scratch DB, apply migrations, then drop it."""
+    # Save the ambient DATABASE_URL: this fixture points the app at a scratch
+    # DB and drops it on teardown, so without restoring, later modules would
+    # connect to a dropped DB.
+    orig_db_url = os.environ.get("DATABASE_URL")
     with psycopg.connect(_SUPERDB_URL, autocommit=True) as conn:
         conn.execute(f"DROP DATABASE IF EXISTS {_TEST_DB}")
         conn.execute(f"CREATE DATABASE {_TEST_DB}")
@@ -96,6 +100,12 @@ def stages_test_db():
             f"WHERE datname='{_TEST_DB}' AND pid <> pg_backend_pid()"
         )
         conn.execute(f"DROP DATABASE IF EXISTS {_TEST_DB}")
+    if orig_db_url is not None:
+        _reset_app_state(orig_db_url)
+    else:
+        os.environ.pop("DATABASE_URL", None)
+        from app.config import get_settings
+        get_settings.cache_clear()
 
 
 # ---------------------------------------------------------------------------
@@ -3643,6 +3653,13 @@ class TestParseLLMExtraction:
     def _mock_parse(self, monkeypatch):
         """Mock _load_pdf_bytes to return fake bytes, _parse_pdf to return fake text."""
         from worker.stages import parse as _parse
+        # Pin the backend: a local .env.local may set PARSE_BACKEND=sonnet,
+        # which would route run() through _parse_sonnet and parse the fake
+        # bytes with pypdf (PdfStreamError). These tests exercise the pypdf
+        # branch, so pin it explicitly.
+        monkeypatch.setenv("PARSE_BACKEND", "pypdf")
+        from app.config import get_settings
+        get_settings.cache_clear()
         monkeypatch.setattr(_parse, "_load_pdf_bytes", lambda doc: b"%PDF-1.5 fake")
         monkeypatch.setattr(_parse, "_parse_pdf", lambda content: (self._FAKE_TEXT, []))
 

@@ -32,7 +32,9 @@ class FakeS3:
 def test_sweep_passes_the_objects_parse_mode(monkeypatch, metadata, mode):
     import boto3
     seen = []
-    monkeypatch.setattr(boto3, "client", lambda name: FakeS3(metadata))
+    # **kw: app.s3_client passes aws_access_key_id/secret when S3_* is set
+    # (local MinIO), so a name-only stub breaks under a local .env.local.
+    monkeypatch.setattr(boto3, "client", lambda name, **kw: FakeS3(metadata))
     monkeypatch.setattr(intake_s3, "get_settings", lambda: Settings(documents_s3_bucket="b"))
     monkeypatch.setattr(intake_s3, "get_pool",
                         lambda: type("P", (), {"connection": lambda self: contextlib.nullcontext(None)})())

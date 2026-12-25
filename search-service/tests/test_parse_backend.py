@@ -20,7 +20,9 @@ def _clear_settings_cache():
 
 def test_parse_backend_defaults_to_pypdf(monkeypatch):
     monkeypatch.delenv("PARSE_BACKEND", raising=False)
-    assert get_settings().parse_backend == "pypdf"
+    # _env_file=None: a local .env.local may pin PARSE_BACKEND=sonnet; this
+    # asserts the shipped DEFAULT, not the local pin.
+    assert Settings(_env_file=None).parse_backend == "pypdf"
 
 
 def test_unknown_backend_is_rejected_at_startup():

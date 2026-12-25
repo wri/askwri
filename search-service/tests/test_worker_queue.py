@@ -73,6 +73,10 @@ def _insert_document(conn) -> uuid.UUID:
 @pytest.fixture(scope="session")
 def worker_test_db():
     """Create askwri_worker_test, apply migrations, yield URL, then drop."""
+    # Save the ambient DATABASE_URL: this fixture points the app at a scratch
+    # DB and drops it on teardown, so without restoring, later modules would
+    # connect to a dropped DB.
+    orig_db_url = os.environ.get("DATABASE_URL")
     with psycopg.connect(_SUPERDB_URL, autocommit=True) as conn:
         conn.execute(f"DROP DATABASE IF EXISTS {_TEST_DB}")
         conn.execute(f"CREATE DATABASE {_TEST_DB}")
@@ -103,6 +107,12 @@ def worker_test_db():
             f"WHERE datname='{_TEST_DB}' AND pid <> pg_backend_pid()"
         )
         conn.execute(f"DROP DATABASE IF EXISTS {_TEST_DB}")
+    if orig_db_url is not None:
+        _reset_app_state(orig_db_url)
+    else:
+        os.environ.pop("DATABASE_URL", None)
+        from app.config import get_settings
+        get_settings.cache_clear()
 
 
 # ---------------------------------------------------------------------------
