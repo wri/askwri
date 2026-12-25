@@ -308,6 +308,28 @@ def test_an_old_402_on_a_previous_content_hash_does_not_release_new_content(env,
                                    ORDER BY page_number""", d)] == ["submitted", "submitted"]
 
 
+def test_a_withdrawn_document_is_not_released_by_the_402_expiry(env, monkeypatch):
+    """A withdrawn document must not be switched to real time by the 402
+    expiry: _to_real_time clears awaiting_batch, which would make
+    _close_orphans skip it and leave the withdrawn document's job claimable."""
+    batch, fake, configure, db = env
+    configure(parse_batch_retry_days=3)
+    from worker.parsing.batch_client import BatchAPIError
+    fake.fail = BatchAPIError("HTTP 402: credits", status=402)
+    d = seed(db, 2)
+    batch.submit(NIGHT)
+    # Withdraw the document while its pages are parked.
+    with psycopg.connect(db) as conn:
+        conn.execute("UPDATE documents SET status = 'withdrawn' WHERE id = %s", (d,))
+        conn.execute("UPDATE parse_pages SET parked_at = %s WHERE document_id = %s",
+                     (NIGHT - timedelta(days=4), d))
+    fake.fail = None
+    batch.submit(NIGHT + timedelta(days=1))
+    # The orphan close must have run: job done, pages dropped, not real time.
+    assert job(db, d)[0] == "done"
+    assert page_states(db, d) == []
+
+
 def test_a_page_file_that_cannot_be_read_abandons_the_night(env, monkeypatch):
     batch, fake, configure, db = env
     configure(parse_batch_file_transport="inline")
