@@ -204,7 +204,7 @@ jobs:
       # own scratch database.
       - name: Ingestion resilience regressions
         working-directory: search-service
-        run: pytest tests/test_parse_batch_db.py tests/test_parse_batch_client.py tests/test_parse_notify.py tests/test_parse_stream_budget.py tests/test_s3_client.py tests/test_bedrock_embed.py tests/test_answer_translation.py tests/test_explicit_facets_flag_off.py tests/test_understanding.py -v
+        run: pytest tests/test_parse_batch_db.py tests/test_parse_batch_client.py tests/test_parse_notify.py tests/test_parse_stream_budget.py tests/test_s3_client.py tests/test_bedrock_embed.py tests/test_intake_parse_mode.py tests/test_answer_translation.py tests/test_explicit_facets_flag_off.py tests/test_understanding.py -v
 
   # ==========================================================================
   # Docker Build Test

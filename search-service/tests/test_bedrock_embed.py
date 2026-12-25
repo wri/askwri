@@ -359,13 +359,32 @@ def test_embed_one_is_paced_and_recorded(monkeypatch):
             }
 
     monkeypatch.setattr(be, "get_client", lambda: _Stub())
-    monkeypatch.setenv("BEDROCK_EMBED_TPM", "100000000")
+    monkeypatch.setenv("BEDROCK_EMBED_TPM", "150000")
     from app.config import get_settings
     get_settings.cache_clear()
     be._pacer = None
 
+    # Fake clock: a paced call must sleep, and the sleep has to advance time
+    # so the wait loop exits instead of spinning on the real clock.
+    now = [0.0]
+    slept = []
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(be.time, "sleep", fake_sleep)
+    monkeypatch.setattr(be.time, "monotonic", lambda: now[0])
+
+    # Fill the window to the cap: a paced call must wait, so this fails if
+    # pacing is ever dropped from the embed_one path.
+    be._get_pacer().record(150_000)
+
     be.embed_one("a tag label")
 
+    assert slept, "embed_one must wait on the shared pacer window"
+    # The seeded entry aged out during the wait, so the window now holds only
+    # the reconciled billed count.
     assert sum(t for _, t in be._get_pacer()._window) == 1234
     get_settings.cache_clear()
     be._pacer = None
@@ -393,15 +412,93 @@ def test_embed_query_records_but_never_blocks(monkeypatch):
     be._pacer = None
     be._embed_query_cached.cache_clear()
 
-    # Fill the window so a paced call would have to sleep.
-    be._get_pacer().record(149_000)
+    # Fake clock so a paced call would sleep in fake time and exit at once.
+    now = [0.0]
     slept = []
-    monkeypatch.setattr(be.time, "sleep", lambda s: slept.append(s))
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(be.time, "sleep", fake_sleep)
+    monkeypatch.setattr(be.time, "monotonic", lambda: now[0])
+
+    # Fill the window to the cap: any paced call (estimate >= 1) must wait,
+    # so this fails if pace=False is ever dropped from the query path.
+    be._get_pacer().record(150_000)
 
     be.embed_query("a query")
 
     assert not slept, "query embedding must not block on the bulk window"
-    assert sum(t for _, t in be._get_pacer()._window) == 149_000 + 17
+    assert sum(t for _, t in be._get_pacer()._window) == 150_000 + 17
     be._embed_query_cached.cache_clear()
+    get_settings.cache_clear()
+    be._pacer = None
+
+
+def test_pacer_reserves_atomically_for_concurrent_callers(monkeypatch):
+    """Two concurrent callers must not both pass the window check and then
+    both send: the estimate is reserved under the same lock that checks the
+    window, so the second caller sees the first's reservation and waits.
+
+    The worker runs reclassification in a ThreadPoolExecutor, so without the
+    reservation a burst of embed_one calls could overshoot the account bucket
+    even though each one individually fit."""
+    import app.bedrock_embed as be
+
+    now = [0.0]
+    slept = []
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(be.time, "sleep", fake_sleep)
+    monkeypatch.setattr(be.time, "monotonic", lambda: now[0])
+    pacer = be._TokenPacer(150_000)
+
+    # First caller reserves 100k (fits).
+    first = pacer.wait_for(100_000)
+    assert first is not None
+    assert not slept
+
+    # Second caller wants 100k: 100k + 100k > 150k, so it must wait for the
+    # first reservation to age out rather than also passing the check.
+    second = pacer.wait_for(100_000)
+    assert slept, "the second caller must wait on the first's reservation"
+    assert second is not None
+
+    # Reconciling replaces the live reservation's estimate with the billed
+    # count (the first one aged out during the wait).
+    pacer.reconcile(second, 40_000)
+    assert second[1] == 40_000, "reconcile must overwrite the reservation"
+    assert sum(t for _, t in pacer._window) == 40_000
+
+    # A non-paced call (reservation None) appends its billed count directly.
+    pacer.reconcile(None, 17)
+    assert pacer._window[-1][1] == 17
+
+
+def test_failed_call_releases_its_reservation(monkeypatch):
+    """A failed Bedrock call bills nothing, so its reservation must be freed
+    rather than held for a minute — otherwise the retry that follows would
+    block on a request that never happened."""
+    import app.bedrock_embed as be
+
+    class _Boom:
+        def invoke_model(self, modelId, body, **kw):
+            raise RuntimeError("ThrottlingException")
+
+    monkeypatch.setattr(be, "get_client", lambda: _Boom())
+    monkeypatch.setenv("BEDROCK_EMBED_TPM", "150000")
+    from app.config import get_settings
+    get_settings.cache_clear()
+    be._pacer = None
+
+    with pytest.raises(RuntimeError, match="ThrottlingException"):
+        be.embed_one("a tag label")
+
+    assert not be._get_pacer()._window, (
+        "a failed call must not leave its estimate in the window")
     get_settings.cache_clear()
     be._pacer = None

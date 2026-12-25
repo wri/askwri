@@ -124,6 +124,12 @@ class _TokenPacer:
     call returns. The estimate has to be an upper bound: the header arrives
     too late to prevent a request that already exceeded the bucket.
 
+    The estimate is RESERVED atomically under the same lock that checks the
+    window (see wait_for), so two concurrent callers cannot both observe room
+    and then both send. The worker runs reclassification in a
+    ThreadPoolExecutor, so without the reservation a burst of embed_one calls
+    could overshoot the account bucket even though each one individually fit.
+
     A budget of 0 disables pacing (tests, or a provisioned-throughput setup).
     """
 
@@ -132,10 +138,16 @@ class _TokenPacer:
         self._window: deque = deque()
         self._lock = threading.Lock()
 
-    def wait_for(self, estimated_tokens: int) -> None:
-        """Block until `estimated_tokens` more fit in the rolling window."""
+    def wait_for(self, estimated_tokens: int):
+        """Block until `estimated_tokens` fit, then RESERVE them atomically.
+
+        Returns a reservation handle to pass to `reconcile`, or None when
+        pacing is disabled. The reservation is appended under the same lock
+        that checks the window, so a concurrent caller sees it and waits
+        instead of also passing the check.
+        """
         if self._budget <= 0:
-            return
+            return None
         while True:
             with self._lock:
                 now = time.monotonic()
@@ -143,15 +155,46 @@ class _TokenPacer:
                     self._window.popleft()
                 used = sum(t for _, t in self._window)
                 if used + estimated_tokens <= self._budget or not self._window:
-                    return
+                    reservation = [now, estimated_tokens]
+                    self._window.append(reservation)
+                    return reservation
                 sleep_for = _WINDOW_S - (now - self._window[0][0])
             time.sleep(max(sleep_for, 0.05))
 
+    def reconcile(self, reservation, billed_tokens: int) -> None:
+        """Replace a reservation's estimate with the REAL billed count.
+
+        `reservation` is the handle from `wait_for`; None means the call was
+        not paced (the query path) and the billed count is appended directly.
+        """
+        if self._budget <= 0:
+            return
+        with self._lock:
+            if reservation is not None:
+                reservation[1] = max(0, billed_tokens)
+            elif billed_tokens > 0:
+                self._window.append([time.monotonic(), billed_tokens])
+
+    def release(self, reservation) -> None:
+        """Drop a reservation whose call failed (nothing was billed).
+
+        Without this a failed call would hold its estimate in the window for
+        a full minute, blocking the retry that is about to follow.
+        """
+        if self._budget <= 0 or reservation is None:
+            return
+        with self._lock:
+            try:
+                self._window.remove(reservation)
+            except ValueError:
+                pass  # already aged out
+
     def record(self, tokens: int) -> None:
+        """Append a token count directly (tests, seeding)."""
         if self._budget <= 0 or tokens <= 0:
             return
         with self._lock:
-            self._window.append((time.monotonic(), tokens))
+            self._window.append([time.monotonic(), tokens])
 
 
 _pacer = None
@@ -225,26 +268,35 @@ def _invoke(texts: List[str], input_type: str, *, pace: bool = True
     path uses it: a single query is tens of tokens against a 150k window, so
     waiting buys nothing, while blocking a /query for up to a minute behind a
     bulk re-embed in the same process would be a latency regression.
+
+    The estimate is reserved atomically before the call and reconciled with
+    the billed header afterward, so concurrent callers cannot both pass the
+    window check and overshoot the bucket.
     """
     settings = get_settings()
     pacer = _get_pacer()
-    if pace:
-        pacer.wait_for(_estimate_tokens(texts))
+    reservation = pacer.wait_for(_estimate_tokens(texts)) if pace else None
     body = json.dumps({
         "texts": texts,
         "input_type": input_type,
         "truncate": "END",
         "embedding_types": ["float"],
     })
-    response = get_client().invoke_model(
-        modelId=settings.bedrock_embed_model_id, body=body,
-    )
+    try:
+        response = get_client().invoke_model(
+            modelId=settings.bedrock_embed_model_id, body=body,
+        )
+    except Exception:
+        # Nothing was billed, so free the reservation instead of holding it
+        # for a minute and blocking the retry.
+        pacer.release(reservation)
+        raise
     # Billed tokens come back in a Bedrock response header, not the Cohere
     # payload. A missing header records 0 tokens — visible in usage.calls
     # rather than silently absent.
     headers = response.get("ResponseMetadata", {}).get("HTTPHeaders", {})
     tokens = int(headers.get("x-amzn-bedrock-input-token-count") or 0)
-    pacer.record(tokens)
+    pacer.reconcile(reservation, tokens)
     usage_meter.record_tokens(
         f"embed:{input_type}", settings.bedrock_embed_model_id,
         input_tokens=tokens,
