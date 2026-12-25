@@ -515,8 +515,10 @@ def test_oversized_batch_is_split_to_fit_the_tpm_budget(monkeypatch):
     from app.config import get_settings
     get_settings.cache_clear()
 
-    # Each text is ~50 tokens; 10 texts is ~500 tokens, well over the 100 budget.
-    texts = ["word " * 40 for _ in range(10)]
+    # Each text is ~17 tokens (tiktoken) / ~48 (char fallback); 10 texts is
+    # well over the 100 budget, but each single text still fits it — so the
+    # split can succeed in BOTH estimate paths.
+    texts = ["word " * 13 for _ in range(10)]
     assert be._estimate_tokens(texts) > 100
 
     batches = be._split_to_budget(texts)
@@ -540,7 +542,7 @@ def test_embed_documents_sends_split_batches(monkeypatch):
     get_settings.cache_clear()
     be._pacer = None
 
-    texts = ["word " * 40 for _ in range(10)]
+    texts = ["word " * 13 for _ in range(10)]
     vectors = be.embed_documents(texts)
 
     assert len(vectors) == 10
