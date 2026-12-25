@@ -193,6 +193,19 @@ jobs:
         working-directory: search-service
         run: pytest tests/test_core_topic_abstain.py tests/test_core_topic_abstain_db.py tests/test_understanding_llm.py tests/test_abstention_exact.py tests/test_facet_parsers.py tests/test_facet_filter.py tests/test_lane_wiring.py -v
 
+      # Added 2026-12-24 (PR #595 review): regression coverage for the
+      # production paths this PR added — the 402 retry/parking state machine
+      # (test_parse_batch_db, DB-backed against the Postgres service above),
+      # batch status propagation (test_parse_batch_client), SNS failure alerts
+      # (test_parse_notify), the pypdf stream budget
+      # (test_parse_stream_budget), S3 identity wiring (test_s3_client),
+      # Bedrock pacing (test_bedrock_embed), and the multilingual/exclusion
+      # suites. All hermetic except test_parse_batch_db, which provisions its
+      # own scratch database.
+      - name: Ingestion resilience regressions
+        working-directory: search-service
+        run: pytest tests/test_parse_batch_db.py tests/test_parse_batch_client.py tests/test_parse_notify.py tests/test_parse_stream_budget.py tests/test_s3_client.py tests/test_bedrock_embed.py tests/test_answer_translation.py tests/test_explicit_facets_flag_off.py tests/test_understanding.py -v
+
   # ==========================================================================
   # Docker Build Test
   # ==========================================================================

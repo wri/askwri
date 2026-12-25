@@ -477,6 +477,7 @@ tenacity==9.1.4
 tiktoken==0.13.0
     # via
     #   -c requirements.txt
+    #   -r requirements.in
     #   llama-index-core
 tinytag==2.3.2
     # via

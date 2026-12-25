@@ -748,6 +748,9 @@ class TestS3KeyAndSummaryLanguage:
         monkeypatch.setenv("DOCUMENTS_LOCAL_DIR", str(tmp_path))
         monkeypatch.setenv("CACHE_DIR", self._cache_dir)
         monkeypatch.setenv("RETRIEVAL_BACKEND", "postgres")
+        # Pin the prefix: a local .env may set DOCUMENTS_S3_PREFIX without a
+        # trailing slash, which would make s3_key 'documentsdoc.pdf'.
+        monkeypatch.setenv("DOCUMENTS_S3_PREFIX", "documents/")
         _reset_app_state()
 
         import scripts.migrate_csv_to_postgres as _script

@@ -37,6 +37,78 @@ def _batch_size() -> int:
                       _MAX_TEXTS_PER_CALL))
 
 
+_encoder = None
+_encoder_failed = False
+_encoder_lock = threading.Lock()
+
+
+def _get_encoder():
+    """cl100k_base encoder for pre-send token estimates, or None.
+
+    Loaded from llama-index's bundled tiktoken cache (it ships inside the
+    llama-index-core wheel), so this works offline in the deploy image. If
+    tiktoken or the cache is missing we return None and the caller falls back
+    to a character-class bound.
+    """
+    global _encoder, _encoder_failed
+    if _encoder is not None or _encoder_failed:
+        return _encoder
+    with _encoder_lock:
+        if _encoder is not None or _encoder_failed:
+            return _encoder
+        try:
+            import os
+
+            import llama_index.core
+            import tiktoken
+
+            if "TIKTOKEN_CACHE_DIR" not in os.environ:
+                cache = os.path.join(
+                    os.path.dirname(os.path.abspath(llama_index.core.__file__)),
+                    "_static", "tiktoken_cache",
+                )
+                if os.path.isdir(cache):
+                    os.environ["TIKTOKEN_CACHE_DIR"] = cache
+            _encoder = tiktoken.get_encoding("cl100k_base")
+        except Exception:  # noqa: BLE001 — an estimate must never break embedding
+            logger.warning("tiktoken unavailable — pacing on a character bound")
+            _encoder_failed = True
+    return _encoder
+
+
+# Cohere embed-v4 does not use cl100k_base, so a raw tiktoken count is a
+# proxy, not a guarantee. The multiplier keeps the pre-send estimate an upper
+# bound across tokenizer differences (measured: cl100k over-counts Hindi by
+# ~1.8x, but English/code run closer to parity).
+_ESTIMATE_SAFETY = 1.25
+
+
+def _estimate_tokens(texts: List[str]) -> int:
+    """Conservative pre-send token estimate for one InvokeModel batch.
+
+    The pacer has to decide BEFORE the call whether the batch fits the
+    window; the billed count only arrives in the response header, too late to
+    prevent a throttled request. cl100k_base is a far closer proxy than
+    chars/N for non-Latin scripts (chars/2 under-counted the ask-hin0 Hindi
+    document by ~2x), and the safety multiplier keeps it an upper bound.
+    """
+    encoder = _get_encoder()
+    if encoder is not None:
+        try:
+            count = sum(len(encoder.encode(t, disallowed_special=()))
+                        for t in texts)
+            return max(1, int(count * _ESTIMATE_SAFETY))
+        except Exception:  # noqa: BLE001 — fall through to the character bound
+            pass
+    # Fallback: character-class bound. ASCII runs ~0.75 tok/char worst case
+    # (base64/punctuation); non-ASCII up to ~2.5 (emoji), ~1.2 for CJK.
+    total = 0.0
+    for t in texts:
+        non_ascii = sum(1 for c in t if ord(c) > 127)
+        total += (len(t) - non_ascii) * 0.75 + non_ascii * 2.5
+    return max(1, int(total))
+
+
 class _TokenPacer:
     """Rolling-window pacer for bulk document embeds.
 
@@ -44,9 +116,13 @@ class _TokenPacer:
     cross-region inference profile). A single large document can exceed that
     on its own — sample hindi document is 560 chunks = 252,058 billed tokens
     — so firing batches back-to-back throttles no matter how many retries are
-    configured: retries only help when the burst fits the bucket. Pacing on
-    the REAL billed count (the x-amzn-bedrock-input-token-count header) makes
-    a large document take longer instead of failing the job.
+    configured: retries only help when the burst fits the bucket.
+
+    Pacing uses a conservative pre-send estimate (see _estimate_tokens) to
+    decide whether a batch fits, then corrects the rolling window with the
+    REAL billed count (the x-amzn-bedrock-input-token-count header) once the
+    call returns. The estimate has to be an upper bound: the header arrives
+    too late to prevent a request that already exceeded the bucket.
 
     A budget of 0 disables pacing (tests, or a provisioned-throughput setup).
     """
@@ -136,9 +212,24 @@ def get_client():
     return _client
 
 
-def _invoke(texts: List[str], input_type: str) -> tuple[List[List[float]], int]:
-    """One InvokeModel call -> (vectors, billed input tokens)."""
+def _invoke(texts: List[str], input_type: str, *, pace: bool = True
+            ) -> tuple[List[List[float]], int]:
+    """One InvokeModel call -> (vectors, billed input tokens).
+
+    Paced here rather than in embed_documents so EVERY embed-v4 call shares
+    the account's TPM window: embed_one (tag/classify) draws from the same
+    quota, and leaving it unpaced let a document batch overflow the bucket
+    right after a reclassification burst.
+
+    `pace=False` still RECORDS the billed tokens but never blocks. The query
+    path uses it: a single query is tens of tokens against a 150k window, so
+    waiting buys nothing, while blocking a /query for up to a minute behind a
+    bulk re-embed in the same process would be a latency regression.
+    """
     settings = get_settings()
+    pacer = _get_pacer()
+    if pace:
+        pacer.wait_for(_estimate_tokens(texts))
     body = json.dumps({
         "texts": texts,
         "input_type": input_type,
@@ -153,6 +244,7 @@ def _invoke(texts: List[str], input_type: str) -> tuple[List[List[float]], int]:
     # rather than silently absent.
     headers = response.get("ResponseMetadata", {}).get("HTTPHeaders", {})
     tokens = int(headers.get("x-amzn-bedrock-input-token-count") or 0)
+    pacer.record(tokens)
     usage_meter.record_tokens(
         f"embed:{input_type}", settings.bedrock_embed_model_id,
         input_tokens=tokens,
@@ -167,19 +259,14 @@ def embed_documents(texts: List[str]) -> List[List[float]]:
     Batches are paced against BEDROCK_EMBED_TPM so one large document cannot
     exceed the Bedrock tokens/min bucket (see _TokenPacer). Without pacing a
     560-chunk document fires 252k tokens in seconds against a 150k bucket and
-    every retry fails the same way.
+    every retry fails the same way. Pacing lives in _invoke so every
+    embed-v4 call shares the window.
     """
     vectors: List[List[float]] = []
     step = _batch_size()
-    pacer = _get_pacer()
     total_tokens = 0
     for i in range(0, len(texts), step):
-        batch = texts[i:i + step]
-        # Conservative estimate (~2 chars/token). Real counts are recorded
-        # after each call, so the window self-corrects.
-        pacer.wait_for(max(1, sum(len(t) for t in batch) // 2))
-        batch_vectors, tokens = _invoke(batch, "search_document")
-        pacer.record(tokens)
+        batch_vectors, tokens = _invoke(texts[i:i + step], "search_document")
         total_tokens += tokens
         vectors.extend(batch_vectors)
     if total_tokens:
@@ -189,7 +276,7 @@ def embed_documents(texts: List[str]) -> List[List[float]]:
 
 @lru_cache(maxsize=256)
 def _embed_query_cached(text: str) -> tuple:
-    return tuple(_invoke([text], "search_query")[0][0])
+    return tuple(_invoke([text], "search_query", pace=False)[0][0])
 
 
 def embed_query(text: str) -> List[float]:

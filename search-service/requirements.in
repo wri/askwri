@@ -46,6 +46,10 @@ pgvector>=0.5.1
 boto3>=1.44.14
 langdetect>=1.0.9
 opencc-python-reimplemented>=0.1.7
+# Pre-send token estimate for the Bedrock embed pacer (app/bedrock_embed.py).
+# Already a transitive dep of llama-index-core, which also ships the BPE cache
+# in its wheel — so the estimate works offline in the deploy image.
+tiktoken>=0.13.0
 
 # Security floors (docs/security/advisory-sweep-2026-10-22.md).
 #

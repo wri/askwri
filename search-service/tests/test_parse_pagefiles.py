@@ -6,7 +6,10 @@ from worker.parsing import pagefiles
 
 @pytest.fixture
 def local(tmp_path, monkeypatch):
-    monkeypatch.delenv("DOCUMENTS_S3_BUCKET", raising=False)
+    # setenv(""), not delenv: pydantic's env_file still supplies
+    # DOCUMENTS_S3_BUCKET from a local .env.local, so delenv would leave the
+    # S3 branch active and these local-path tests would hit S3.
+    monkeypatch.setenv("DOCUMENTS_S3_BUCKET", "")
     monkeypatch.setenv("CACHE_DIR", str(tmp_path))
     get_settings.cache_clear()
     yield tmp_path

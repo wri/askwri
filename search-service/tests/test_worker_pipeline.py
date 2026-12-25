@@ -142,16 +142,25 @@ def _seed_tags(conn) -> None:
     conn.commit()
 
 
-def _run_full_pipeline(monkeypatch, tmp_path) -> None:
+def _run_full_pipeline(monkeypatch, tmp_path, parse_backend="pypdf") -> None:
     """Set up env, monkeypatches, and drive intake + process_one_job loop."""
     intake_dir = tmp_path / "intake"
     intake_dir.mkdir()
     shutil.copy(_FIXTURE_PDF, intake_dir / "sample.pdf")
 
     monkeypatch.setenv("INTAKE_LOCAL_DIR", str(intake_dir))
-    monkeypatch.delenv("DOCUMENTS_S3_BUCKET", raising=False)
+    # setenv(""), not delenv: pydantic's env_file still supplies
+    # DOCUMENTS_S3_BUCKET from a local .env.local, so delenv would leave the
+    # S3 branch active and the parse stage would look for the PDF in S3.
+    monkeypatch.setenv("DOCUMENTS_S3_BUCKET", "")
     monkeypatch.delenv("SEARCH_SERVICE_URL", raising=False)
     monkeypatch.setenv("DOCUMENTS_LOCAL_DIR", str(tmp_path / "nonexistent"))
+    # Pin the prefix: a local .env may set DOCUMENTS_S3_PREFIX without a
+    # trailing slash, which would make s3_key 'documentssample.pdf'.
+    monkeypatch.setenv("DOCUMENTS_S3_PREFIX", "documents/")
+    # Pin the backend: a local .env.local may set PARSE_BACKEND=sonnet, which
+    # would route parse through _parse_sonnet instead of the pypdf branch.
+    monkeypatch.setenv("PARSE_BACKEND", parse_backend)
 
     from app.config import get_settings
     get_settings.cache_clear()
@@ -193,6 +202,10 @@ def _run_full_pipeline(monkeypatch, tmp_path) -> None:
 @pytest.fixture(scope="session")
 def pipeline_test_db():
     """Create a uniquely named scratch DB, apply migrations, then drop it."""
+    # Save the ambient DATABASE_URL: this fixture points the app at a scratch
+    # DB and drops it on teardown, so without restoring, later modules would
+    # connect to a dropped DB.
+    orig_db_url = os.environ.get("DATABASE_URL")
     with psycopg.connect(_SUPERDB_URL, autocommit=True) as conn:
         conn.execute(f"DROP DATABASE IF EXISTS {_TEST_DB}")
         conn.execute(f"CREATE DATABASE {_TEST_DB}")
@@ -223,6 +236,12 @@ def pipeline_test_db():
             f"WHERE datname='{_TEST_DB}' AND pid <> pg_backend_pid()"
         )
         conn.execute(f"DROP DATABASE IF EXISTS {_TEST_DB}")
+    if orig_db_url is not None:
+        _reset_app_state(orig_db_url)
+    else:
+        os.environ.pop("DATABASE_URL", None)
+        from app.config import get_settings
+        get_settings.cache_clear()
 
 
 # ---------------------------------------------------------------------------
@@ -553,11 +572,10 @@ class TestWorkerPipeline:
                 [{"page": 1, "end_pos": 58}, {"page": 2, "end_pos": 122}],
                 {})
 
-        monkeypatch.setenv("PARSE_BACKEND", "sonnet")
         monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
         monkeypatch.setattr("worker.stages.parse._parse_sonnet", fake_ocr)
 
-        _run_full_pipeline(monkeypatch, tmp_path)
+        _run_full_pipeline(monkeypatch, tmp_path, parse_backend="sonnet")
         assert len(ocr_calls) == 1, f"first ingest should OCR once, got {len(ocr_calls)}"
         assert len(_extract_calls) == 1, "first ingest runs metadata extraction once"
 

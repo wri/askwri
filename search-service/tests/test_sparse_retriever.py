@@ -43,6 +43,10 @@ def _reset_app_state(db_url):
 
 @pytest.fixture(scope="module")
 def sparse_test_db():
+    # Save the ambient DATABASE_URL: this fixture points the app at a scratch
+    # DB and drops it on teardown, so without restoring, every later module
+    # (test_topic_retrieval, test_topic_sense) would connect to a dropped DB.
+    orig_db_url = os.environ.get("DATABASE_URL")
     with psycopg.connect(_SUPERDB_URL, autocommit=True) as conn:
         conn.execute(f"DROP DATABASE IF EXISTS {_TEST_DB}")
         conn.execute(f"CREATE DATABASE {_TEST_DB}")
@@ -62,13 +66,18 @@ def sparse_test_db():
     )
     _reset_app_state(_TEST_DB_URL)
     yield _TEST_DB_URL
-    _reset_app_state(_TEST_DB_URL)
     import app.db as _db
     if _db._pool is not None:
         _db._pool.close()
         _db._pool = None
     with psycopg.connect(_SUPERDB_URL, autocommit=True) as conn:
         conn.execute(f"DROP DATABASE IF EXISTS {_TEST_DB} WITH (FORCE)")
+    if orig_db_url is not None:
+        _reset_app_state(orig_db_url)
+    else:
+        os.environ.pop("DATABASE_URL", None)
+        from app.config import get_settings
+        get_settings.cache_clear()
 
 
 @pytest.fixture(scope="module")
