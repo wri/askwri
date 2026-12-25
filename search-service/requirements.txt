@@ -297,7 +297,9 @@ striprtf==0.0.26
 tenacity==9.1.4
     # via llama-index-core
 tiktoken==0.13.0
-    # via llama-index-core
+    # via
+    #   -r requirements.in
+    #   llama-index-core
 tinytag==2.3.2
     # via
     #   -r requirements.in

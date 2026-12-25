@@ -298,3 +298,110 @@ def test_embed_documents_paces_and_records_real_tokens(monkeypatch):
     assert sum(t for _, t in be._get_pacer()._window) == 3 * 42902
     get_settings.cache_clear()
     be._pacer = None
+
+
+def test_estimate_is_an_upper_bound_for_multilingual_text():
+    """The pre-send estimate must not UNDER-count: the billed count only
+    arrives after the request, so an underestimate lets the batch exceed the
+    TPM window and throttle (the ask-hin0 failure). chars/2 under-counted the
+    Hindi document by ~2x; the tokenizer-based estimate must clear it."""
+    import app.bedrock_embed as be
+
+    hindi = ("विश्व संसाधन संस्थान जलवायु परिवर्तन और सतत विकास पर रिपोर्ट "
+             "प्रकाशित करता है। इसका शोध दुनिया भर में वनों, जल, भोजन और "
+             "ऊर्जा प्रणालियों को शामिल करता है।") * 20
+    zh = "株洲完整街道设计指南" * 20
+    en = "Complete street design guide for Zhuzhou, China. " * 20
+    ru = ("Институт мировых ресурсов публикует доклады об изменении климата "
+          "и устойчивом развитии.") * 20
+
+    encoder = be._get_encoder()
+    assert encoder is not None, "tiktoken must load from the bundled cache"
+
+    for text in (hindi, zh, en, ru):
+        actual = len(encoder.encode(text, disallowed_special=()))
+        estimate = be._estimate_tokens([text])
+        assert estimate >= actual, (
+            f"estimate {estimate} must be an upper bound on {actual} tokens")
+
+    # Hindi is the measured case: ~1.9 chars/token, so the old chars/2 bound
+    # (len // 2) was ~2x low and let the batch blow the bucket.
+    assert be._estimate_tokens([hindi]) > len(hindi) // 2
+    assert be._estimate_tokens([zh]) > len(zh) // 2
+
+
+def test_estimate_falls_back_to_character_bound_without_tiktoken(monkeypatch):
+    """A missing tiktoken/cache must degrade to a conservative character
+    bound, never raise — an estimate cannot break embedding."""
+    import app.bedrock_embed as be
+
+    monkeypatch.setattr(be, "_get_encoder", lambda: None)
+    # ASCII: 0.75 tok/char worst case; non-ASCII: 2.5 tok/char (emoji).
+    assert be._estimate_tokens(["a" * 100]) == 75
+    assert be._estimate_tokens(["🌍" * 10]) == 25
+    assert be._estimate_tokens([""]) == 1
+
+
+def test_embed_one_is_paced_and_recorded(monkeypatch):
+    """embed_one (tag/classify) draws from the SAME account TPM quota as
+    document embeds, so it must go through the shared pacer — otherwise a
+    reclassification burst leaves the window blind and the next document
+    batch overflows the bucket."""
+    import app.bedrock_embed as be
+
+    class _Stub:
+        def invoke_model(self, modelId, body, **kw):
+            return {
+                "body": _StubStream(json.dumps(
+                    {"embeddings": {"float": [[0.5] * 1536]}})),
+                "ResponseMetadata": {"HTTPHeaders": {
+                    "x-amzn-bedrock-input-token-count": "1234"}},
+            }
+
+    monkeypatch.setattr(be, "get_client", lambda: _Stub())
+    monkeypatch.setenv("BEDROCK_EMBED_TPM", "100000000")
+    from app.config import get_settings
+    get_settings.cache_clear()
+    be._pacer = None
+
+    be.embed_one("a tag label")
+
+    assert sum(t for _, t in be._get_pacer()._window) == 1234
+    get_settings.cache_clear()
+    be._pacer = None
+
+
+def test_embed_query_records_but_never_blocks(monkeypatch):
+    """A query embed is tens of tokens against a 150k window: it must be
+    recorded (it consumes quota) but must not block a /query behind a bulk
+    re-embed sharing the process."""
+    import app.bedrock_embed as be
+
+    class _Stub:
+        def invoke_model(self, modelId, body, **kw):
+            return {
+                "body": _StubStream(json.dumps(
+                    {"embeddings": {"float": [[0.5] * 1536]}})),
+                "ResponseMetadata": {"HTTPHeaders": {
+                    "x-amzn-bedrock-input-token-count": "17"}},
+            }
+
+    monkeypatch.setattr(be, "get_client", lambda: _Stub())
+    monkeypatch.setenv("BEDROCK_EMBED_TPM", "150000")
+    from app.config import get_settings
+    get_settings.cache_clear()
+    be._pacer = None
+    be._embed_query_cached.cache_clear()
+
+    # Fill the window so a paced call would have to sleep.
+    be._get_pacer().record(149_000)
+    slept = []
+    monkeypatch.setattr(be.time, "sleep", lambda s: slept.append(s))
+
+    be.embed_query("a query")
+
+    assert not slept, "query embedding must not block on the bulk window"
+    assert sum(t for _, t in be._get_pacer()._window) == 149_000 + 17
+    be._embed_query_cached.cache_clear()
+    get_settings.cache_clear()
+    be._pacer = None
