@@ -1,11 +1,18 @@
-"""The `ecs_task_s3` policy lets the worker read, write and delete page files.
+"""The ingestion worker's task role lets it read, write and delete page files.
 
 `worker/parsing/pagefiles.py` stores each split page at
 `s3://${DOCUMENTS_S3_BUCKET}/derived/parse-pages/<hash>/p00007.pdf` and the
 nightly batch hands OpenRouter a presigned GET on it, so the ingestion worker's
-task role (`aws_iam_role.ecs_task`, shared by all three task definitions) needs
-Get, Put and Delete on that prefix. Without it every page write 403s in the
-deployed environment while CACHE_DIR/parse-pages hides the bug locally.
+task role needs Get, Put and Delete on that prefix. Without it every page write
+403s in the deployed environment while CACHE_DIR/parse-pages hides the bug
+locally.
+
+The role is resolved from the `ingestion_worker` task definition rather than
+hard-coded: the worker moved off the shared `ecs_task` role onto
+`ecs_ingestion_task` (so it can publish SNS alerts), and a test pinned to the
+old policy name would keep passing while the worker lost its grant. Actions are
+aggregated across every policy attached to that role, because the ingestion
+policy splits Get/Put/Delete into separate statements.
 
 Static check, same shape and same limits as test_iam_intake_put.py: IAM is
 authoritative only at runtime; this proves the grant exists in the HCL with the
@@ -24,19 +31,44 @@ ECS_TF = (
 PARSE_PAGES_PREFIX = "derived/parse-pages/*"
 
 
-def _policy_block_text() -> str:
-    """Return the raw text of the `aws_iam_role_policy "ecs_task_s3"` block."""
+def _task_role(task_definition: str) -> str:
+    """The `aws_iam_role.<name>` a task definition runs as."""
     text = ECS_TF.read_text()
     m = re.search(
-        r'resource "aws_iam_role_policy" "ecs_task_s3"\s*\{.*?policy\s*=\s*jsonencode\(\{(.*?)\}\)\s*\}',
+        rf'resource "aws_ecs_task_definition" "{task_definition}"\s*\{{(.*?)\n\}}',
         text,
         re.DOTALL,
     )
     assert m, (
-        "could not locate the `aws_iam_role_policy \"ecs_task_s3\"` "
-        "jsonencode block in ecs.tf — did the resource get renamed?"
+        f"could not locate the `aws_ecs_task_definition \"{task_definition}\"` "
+        "block in ecs.tf — did the resource get renamed?"
     )
-    return m.group(1)
+    role = re.search(r'task_role_arn\s*=\s*aws_iam_role\.(\w+)\.arn', m.group(1))
+    assert role, (
+        f"`{task_definition}` has no task_role_arn — cannot tell which role "
+        "its policies attach to"
+    )
+    return role.group(1)
+
+
+def _policy_block_texts(role: str) -> list[str]:
+    """The jsonencode bodies of every policy attached to `role`."""
+    text = ECS_TF.read_text()
+    bodies = []
+    for m in re.finditer(
+        r'resource "aws_iam_role_policy" "(\w+)"\s*\{(.*?)\n\}',
+        text,
+        re.DOTALL,
+    ):
+        name, body = m.groups()
+        attached = re.search(r'role\s*=\s*aws_iam_role\.(\w+)\.id', body)
+        if not attached or attached.group(1) != role:
+            continue
+        policy = re.search(r'policy\s*=\s*jsonencode\(\{(.*?)\}\)', body, re.DOTALL)
+        assert policy, f"policy {name} has no jsonencode block"
+        bodies.append(policy.group(1))
+    assert bodies, f"no aws_iam_role_policy attaches to aws_iam_role.{role}"
+    return bodies
 
 
 def _statements(policy_text: str) -> list[dict]:
@@ -84,15 +116,20 @@ def _statements(policy_text: str) -> list[dict]:
 
 
 def test_worker_policy_grants_get_put_delete_on_parse_pages():
-    stmts = _statements(_policy_block_text())
-    granted = [
-        s for s in stmts
+    role = _task_role("ingestion_worker")
+    stmts = [s for body in _policy_block_texts(role) for s in _statements(body)]
+    # The ingestion policy splits Get/Put/Delete into separate statements, so
+    # aggregate the actions granted on the prefix across all of them.
+    granted = {
+        action
+        for s in stmts
         if s["Effect"] == "Allow"
-        and {"s3:GetObject", "s3:PutObject", "s3:DeleteObject"}.issubset(set(s["Action"]))
         and any(r.endswith(PARSE_PAGES_PREFIX) for r in s["Resource"])
-    ]
-    assert granted, (
-        "No Allow statement grants s3:GetObject + s3:PutObject + s3:DeleteObject "
-        f"on {PARSE_PAGES_PREFIX} — page writes 403 in the deployed worker. "
-        "Statements found:\n" + repr(stmts)
+        for action in s["Action"]
+    }
+    missing = {"s3:GetObject", "s3:PutObject", "s3:DeleteObject"} - granted
+    assert not missing, (
+        f"aws_iam_role.{role} (the ingestion worker's task role) is missing "
+        f"{sorted(missing)} on {PARSE_PAGES_PREFIX} — page writes 403 in the "
+        "deployed worker. Statements found:\n" + repr(stmts)
     )
