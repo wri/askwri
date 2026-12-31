@@ -161,6 +161,86 @@ def test_a_quiet_night_records_an_empty_batch(env):
     assert fake.created == [] and q(db, "SELECT status FROM parse_batches") == [("empty",)]
 
 
+def test_a_quiet_night_with_nothing_pending_is_silent(env, monkeypatch):
+    """An empty night with no backlog reports nothing: there is nothing to say."""
+    batch, fake, configure, db = env
+    nights = []
+    monkeypatch.setattr(batch.notify, "notify_batch_night", lambda **kw: nights.append(kw))
+    configure(parse_batch_max_pages=1)
+    seed(db, 1)
+    batch.submit(NIGHT)                       # the only page is sent
+    batch.submit(NIGHT + timedelta(days=1))   # nothing left: an empty night
+    assert q(db, "SELECT status FROM parse_batches ORDER BY eastern_date") == [
+        ("submitted",), ("empty",)]
+    assert nights == []
+
+
+def test_an_empty_night_while_documents_wait_on_returned_pages_alerts(env, monkeypatch):
+    """The stuck case: a night finds no pending pages because every page is
+    already 'returned' but the job is still parked. Nothing will ever pick
+    those up, so the empty night must alert instead of going silent."""
+    batch, fake, configure, db = env
+    notices = []
+    monkeypatch.setattr(batch.notify, "notify_batch_failure", lambda **kw: notices.append(kw))
+    d = seed(db, 2)
+    batch.submit(NIGHT)
+    p1, p2 = page_ids(db, d)
+    finish_batch(fake, "or-1", [ok_item(p1), ok_item(p2)])
+    batch.collect(NIGHT + timedelta(hours=2))
+    # Force the parked state the collector should never leave behind.
+    with psycopg.connect(db) as conn:
+        conn.execute("UPDATE ingestion_jobs SET awaiting_batch = true WHERE document_id = %s", (d,))
+    batch.submit(NIGHT + timedelta(days=1))   # no pending pages: an empty night
+    assert q(db, "SELECT status FROM parse_batches ORDER BY eastern_date") == [
+        ("collected",), ("empty",)]
+    assert len(notices) == 1
+    assert notices[0]["retrying_documents"] == 1
+    assert notices[0]["failed_pages"] == 2
+    assert "still waiting on an open batch" in notices[0]["reason"]
+
+
+def test_a_collected_batch_reports_processed_and_pending(env, monkeypatch):
+    batch, fake, configure, db = env
+    nights = []
+    monkeypatch.setattr(batch.notify, "notify_batch_night", lambda **kw: nights.append(kw))
+    configure(parse_batch_max_pages=2)
+    d = seed(db, 3)
+    batch.submit(NIGHT)
+    p1, p2 = page_ids(db, d)[:2]
+    finish_batch(fake, "or-1", [ok_item(p1), ok_item(p2)])
+    batch.collect(NIGHT + timedelta(hours=2))
+    assert nights == [{"processed_documents": 1, "processed_pages": 2,
+                       "pending_documents": 1, "pending_pages": 1}]
+
+
+def test_a_just_accepted_batch_is_not_an_error_while_it_is_fresh(env, monkeypatch):
+    """OpenRouter answers 503 'not readable yet' for a batch it just accepted.
+    Within the grace window that is not a collection error: no error recorded,
+    no alert, pages stay submitted."""
+    batch, fake, configure, db = env
+    notices = []
+    monkeypatch.setattr(batch.notify, "notify_batch_failure", lambda **kw: notices.append(kw))
+    from worker.parsing.batch_client import BatchAPIError
+    d = seed(db, 2)
+    batch.submit(NIGHT)
+    # submit() stamps submitted_at with the real clock; pin it to NIGHT so the
+    # grace window is measured from a known time.
+    with psycopg.connect(db) as conn:
+        conn.execute("UPDATE parse_batches SET submitted_at = %s", (NIGHT,))
+    monkeypatch.setattr(batch.batch_client, "get", lambda bid: (_ for _ in ()).throw(
+        BatchAPIError("HTTP 503: Batch job batch-x was just accepted and is not readable yet.",
+                      status=503)))
+    batch.collect(NIGHT + timedelta(minutes=1))
+    assert notices == []
+    assert q(db, "SELECT error FROM parse_batches") == [(None,)]
+    assert page_states(db, d) == ["submitted", "submitted"]
+    # Past the grace window the same 503 is a real error and alerts once.
+    batch.collect(NIGHT + timedelta(minutes=30))
+    assert len(notices) == 1
+    assert notices[0]["retrying_documents"] == 1
+    assert q(db, "SELECT error FROM parse_batches")[0][0].startswith("collection error: BatchAPIError")
+
+
 def test_a_second_submitter_is_a_noop_while_the_lock_is_held(env):
     batch, fake, configure, db = env
     seed(db, 2)
