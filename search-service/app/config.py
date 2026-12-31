@@ -277,6 +277,10 @@ class Settings(BaseSettings):
     parse_batch_retry_days: int = 3           # 402-parked pages -> real time after this many days
     parse_batch_poll_minutes: int = 10        # how often submitted batches are checked
     parse_batch_stale_hours: int = 30         # submitted longer ago than this -> real time
+    # A batch OpenRouter just accepted answers 503 "not readable yet" for a
+    # short while. Within this window that is not an error: wait for the next
+    # poll instead of recording a collection error and alerting.
+    parse_batch_readable_grace_minutes: int = 5
     # Same model as parse_openrouter_model (tests/test_model_pins.py).
     parse_batch_route: str = "anthropic/claude-sonnet-5.5"
     # How a batch item reaches its page: "inline" (base64 in the item body) or
