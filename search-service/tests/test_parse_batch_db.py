@@ -200,6 +200,34 @@ def test_an_empty_night_while_documents_wait_on_returned_pages_alerts(env, monke
     assert "no later night will batch them" in notices[0]["reason"]
 
 
+def test_stalled_counts_ignore_old_content_hash_and_withdrawn_documents(env, monkeypatch):
+    """Parse-page rows survive a re-upload. An old batch's 'returned' rows must
+    not make a fresh job look stalled, and a withdrawn document must not be
+    reported as stuck."""
+    batch, fake, configure, db = env
+    notices = []
+    monkeypatch.setattr(batch.notify, "notify_batch_failure", lambda **kw: notices.append(kw))
+    d = seed(db, 2)
+    batch.submit(NIGHT)
+    p1, p2 = page_ids(db, d)
+    finish_batch(fake, "or-1", [ok_item(p1), ok_item(p2)])
+    batch.collect(NIGHT + timedelta(hours=2))
+    # Re-upload: new content hash, fresh pending pages, job parked again.
+    with psycopg.connect(db) as conn:
+        conn.execute("UPDATE documents SET content_hash = 'h2' WHERE id = %s", (d,))
+        conn.execute("""INSERT INTO parse_pages (document_id, content_hash, page_number, s3_key)
+                        VALUES (%s, 'h2', 1, %s), (%s, 'h2', 2, %s)""",
+                     (d, f"pages/{d}/new1.pdf", d, f"pages/{d}/new2.pdf"))
+        conn.execute("UPDATE ingestion_jobs SET awaiting_batch = true WHERE document_id = %s", (d,))
+    # The old 'returned' rows are not the current content: not stalled.
+    with psycopg.connect(db) as conn:
+        assert batch._stuck_counts(conn) == (0, 0)
+    # Withdraw the document: its returned rows must not be reported as stuck.
+    with psycopg.connect(db) as conn:
+        conn.execute("UPDATE documents SET status = 'withdrawn' WHERE id = %s", (d,))
+        assert batch._stuck_counts(conn) == (0, 0)
+
+
 def test_a_collected_batch_reports_processed_and_pending(env, monkeypatch):
     batch, fake, configure, db = env
     nights = []
