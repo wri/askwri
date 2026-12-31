@@ -79,6 +79,38 @@ def test_retrying_documents_are_reported_separately(monkeypatch, sns):
     assert "Still retrying (no pages left the batch): 4" in body
 
 
+def test_stalled_documents_are_reported_separately(monkeypatch, sns):
+    """Documents parked with every page already returned are stalled, not
+    retrying: the alert must not send on-call hunting for an open batch."""
+    _settings(monkeypatch, sns_admin_topic_arn="arn:aws:sns:us-east-2:1:ASKWRI_Admins")
+    notify.notify_batch_failure(succeeded_documents=0, retry_next_night_documents=0,
+                                other_failure_documents=0, stalled_documents=3,
+                                failed_pages=7, reason="no later night will batch them")
+    (msg,) = sns.published
+    body = msg["Message"]
+    assert "Failed documents: 0" in body
+    assert "Still retrying (no pages left the batch): 0" in body
+    assert "Stalled (all pages returned, nothing pending): 3" in body
+
+
+def test_messages_are_labelled_with_the_batch_date(monkeypatch, sns):
+    _settings(monkeypatch, sns_admin_topic_arn="arn:aws:sns:us-east-2:1:ASKWRI_Admins")
+    notify.notify_batch_night(processed_documents=1, processed_pages=2,
+                              pending_documents=0, pending_pages=0,
+                              eastern_date="2026-12-28")
+    (msg,) = sns.published
+    assert "Batch date: 2026-12-28" in msg["Message"]
+
+
+def test_failure_messages_are_labelled_with_the_batch_date(monkeypatch, sns):
+    _settings(monkeypatch, sns_admin_topic_arn="arn:aws:sns:us-east-2:1:ASKWRI_Admins")
+    notify.notify_batch_failure(succeeded_documents=0, retry_next_night_documents=1,
+                                other_failure_documents=0, failed_pages=2, reason="x",
+                                eastern_date="2026-12-28")
+    (msg,) = sns.published
+    assert "Batch date: 2026-12-28" in msg["Message"]
+
+
 def test_processed_and_pending_counts_are_reported_when_nonzero(monkeypatch, sns):
     _settings(monkeypatch, sns_admin_topic_arn="arn:aws:sns:us-east-2:1:ASKWRI_Admins")
     notify.notify_batch_failure(succeeded_documents=3, retry_next_night_documents=0,
@@ -111,6 +143,7 @@ def test_night_summary_reports_processed_and_pending(monkeypatch, sns):
     body = msg["Message"]
     assert "Processed this night: 14 documents, 500 pages" in body
     assert "Pending for a later night: 91 documents, 3785 pages" in body
+    assert "Batch date:" not in body
 
 
 def test_night_summary_is_a_noop_when_nothing_to_report(monkeypatch, sns):

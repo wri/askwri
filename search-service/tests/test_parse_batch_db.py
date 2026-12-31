@@ -194,9 +194,10 @@ def test_an_empty_night_while_documents_wait_on_returned_pages_alerts(env, monke
     assert q(db, "SELECT status FROM parse_batches ORDER BY eastern_date") == [
         ("collected",), ("empty",)]
     assert len(notices) == 1
-    assert notices[0]["retrying_documents"] == 1
+    assert notices[0]["stalled_documents"] == 1
+    assert notices[0].get("retrying_documents", 0) == 0
     assert notices[0]["failed_pages"] == 2
-    assert "still waiting on an open batch" in notices[0]["reason"]
+    assert "no later night will batch them" in notices[0]["reason"]
 
 
 def test_a_collected_batch_reports_processed_and_pending(env, monkeypatch):
@@ -210,7 +211,8 @@ def test_a_collected_batch_reports_processed_and_pending(env, monkeypatch):
     finish_batch(fake, "or-1", [ok_item(p1), ok_item(p2)])
     batch.collect(NIGHT + timedelta(hours=2))
     assert nights == [{"processed_documents": 1, "processed_pages": 2,
-                       "pending_documents": 1, "pending_pages": 1}]
+                       "pending_documents": 1, "pending_pages": 1,
+                       "eastern_date": "2026-12-11"}]
 
 
 def test_a_just_accepted_batch_is_not_an_error_while_it_is_fresh(env, monkeypatch):
