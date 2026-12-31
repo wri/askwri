@@ -192,16 +192,27 @@ def _stuck_counts(conn) -> tuple[int, int]:
     """Waiting jobs whose pages are all 'returned' (the batch answered) but
     that are still parked: nothing is pending or submitted, so no later night
     will ever pick them up. A job with 'submitted' pages is in flight, not
-    stuck, and is not counted here."""
+    stuck, and is not counted here.
+
+    Scoped to the document's CURRENT content hash and excluding withdrawn
+    documents, like _pending_counts: parse-page rows survive a re-upload, so
+    an old batch's 'returned' rows must not make a fresh job look stalled or
+    alert on a withdrawn document."""
     row = conn.execute(
         """SELECT count(DISTINCT j.document_id), count(p.id)
            FROM ingestion_jobs j
-           JOIN parse_pages p ON p.document_id = j.document_id AND p.status = 'returned'
+           JOIN documents d ON d.id = j.document_id
+           JOIN parse_pages p ON p.document_id = j.document_id
+                AND p.status = 'returned'
+                AND (d.content_hash IS NULL OR p.content_hash = d.content_hash)
            WHERE j.status = 'queued' AND j.awaiting_batch
+             AND d.status <> 'withdrawn'
              AND NOT EXISTS (
                  SELECT 1 FROM parse_pages q
                  WHERE q.document_id = j.document_id
-                   AND q.status IN ('pending', 'submitted'))"""
+                   AND (d.content_hash IS NULL OR q.content_hash = d.content_hash)
+                   AND (q.status = 'submitted'
+                        OR (q.status = 'pending' AND NOT q.oversized)))"""
     ).fetchone()
     return int(row[0] or 0), int(row[1] or 0)
 
