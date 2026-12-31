@@ -344,6 +344,9 @@ def _apply(row_id, items: dict, billed: float, s) -> None:
                      "completed_at = now() WHERE id = %s", (billed, row_id))
         released = _release(conn, [p[1] for p in pages])
         pending_documents, pending_pages = _pending_counts(conn)
+        date_row = conn.execute("SELECT eastern_date FROM parse_batches WHERE id = %s",
+                                (row_id,)).fetchone()
+        eastern_date = str(date_row[0]) if date_row else None
     all_documents = set(document_by_page.values())
     logger.info("batch %s: %d returned, %d failed, billed $%.4f; %d documents ready",
                 row_id, len(got), failed, billed, released)
@@ -358,6 +361,7 @@ def _apply(row_id, items: dict, billed: float, s) -> None:
             processed_pages=len(pages) - failed,
             pending_documents=pending_documents,
             pending_pages=pending_pages,
+            eastern_date=eastern_date,
         )
     else:
         notify.notify_batch_night(
@@ -365,6 +369,7 @@ def _apply(row_id, items: dict, billed: float, s) -> None:
             processed_pages=len(pages),
             pending_documents=pending_documents,
             pending_pages=pending_pages,
+            eastern_date=eastern_date,
         )
 
 
@@ -538,15 +543,18 @@ def submit(now: datetime) -> int:
         if stuck_documents:
             notify.notify_batch_failure(
                 succeeded_documents=0, retry_next_night_documents=0,
-                other_failure_documents=0, retrying_documents=stuck_documents,
+                other_failure_documents=0, stalled_documents=stuck_documents,
                 failed_pages=stuck_pages,
-                reason="no pages were pending, but documents are still waiting on an open batch",
+                reason="documents are parked but every page already returned and nothing is "
+                       "pending; no later night will batch them",
                 pending_documents=pending_documents, pending_pages=pending_pages,
+                eastern_date=str(day),
             )
         elif pending_documents or pending_pages:
             notify.notify_batch_night(
                 processed_documents=0, processed_pages=0,
                 pending_documents=pending_documents, pending_pages=pending_pages,
+                eastern_date=str(day),
             )
     if row_id is None:
         return 0

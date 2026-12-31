@@ -41,11 +41,18 @@ def _night_lines(processed_documents: int, processed_pages: int,
     return ("\n".join(lines) + "\n") if lines else ""
 
 
+def _date_line(eastern_date: str | None) -> str:
+    """Label the message with the batch's Eastern date so a late collection
+    cannot be mistaken for the current night."""
+    return f"Batch date: {eastern_date}\n" if eastern_date else ""
+
+
 def notify_batch_failure(*, succeeded_documents: int, retry_next_night_documents: int,
                          other_failure_documents: int, failed_pages: int, reason: str,
-                         retrying_documents: int = 0,
+                         retrying_documents: int = 0, stalled_documents: int = 0,
                          processed_documents: int = 0, processed_pages: int = 0,
-                         pending_documents: int = 0, pending_pages: int = 0) -> None:
+                         pending_documents: int = 0, pending_pages: int = 0,
+                         eastern_date: str | None = None) -> None:
     """Publish a parse-batch failure summary to the admin SNS topic.
 
     succeeded_documents: documents whose submitted pages all returned.
@@ -53,24 +60,30 @@ def notify_batch_failure(*, succeeded_documents: int, retry_next_night_documents
     other_failure_documents: documents sent to another recovery path.
     retrying_documents: documents still in the batch, retried on the next poll
         (a transient collection error; no page has left the batch).
+    stalled_documents: documents parked with every page already returned and
+        nothing pending or submitted, so no later night will ever batch them.
     failed_pages: number of affected pages for operational context.
     reason: short description of what went wrong.
     processed_documents/processed_pages: what this night's batch handled.
     pending_documents/pending_pages: what is still waiting for a later night.
+    eastern_date: the batch's Eastern date, shown so a late collection is not
+        mistaken for the current night.
     """
     failed = retry_next_night_documents + other_failure_documents
-    if failed == 0 and retrying_documents == 0:
+    if failed == 0 and retrying_documents == 0 and stalled_documents == 0:
         return
     settings = get_settings()
     env = settings.environment
     subject = f"AskWRI parse batch failures ({env})"
     message = (
         f"Parse batch failures in {env}.\n\n"
-        f"Succeeded documents: {succeeded_documents}\n"
+        + _date_line(eastern_date)
+        + f"Succeeded documents: {succeeded_documents}\n"
         f"Failed documents: {failed}\n"
         f"  - Retried next night: {retry_next_night_documents}\n"
         f"  - Other recovery paths: {other_failure_documents}\n"
         f"  - Still retrying (no pages left the batch): {retrying_documents}\n"
+        f"  - Stalled (all pages returned, nothing pending): {stalled_documents}\n"
         f"Affected pages: {failed_pages}\n"
         + _night_lines(processed_documents, processed_pages, pending_documents, pending_pages)
         + f"\nReason: {reason}"
@@ -79,11 +92,14 @@ def notify_batch_failure(*, succeeded_documents: int, retry_next_night_documents
 
 
 def notify_batch_night(*, processed_documents: int, processed_pages: int,
-                       pending_documents: int, pending_pages: int) -> None:
+                       pending_documents: int, pending_pages: int,
+                       eastern_date: str | None = None) -> None:
     """Publish a nightly parse-batch summary (processed vs pending).
 
-    Sent once per night when a batch is collected (or a night is empty) and
-    there is something to report. No-op when both counts are zero.
+    Sent when a batch is collected (or a night is empty) and there is
+    something to report. No-op when both counts are zero. The batch's Eastern
+    date is included so a late collection is not mistaken for the current
+    night.
     """
     if not (processed_documents or processed_pages or pending_documents or pending_pages):
         return
@@ -92,6 +108,7 @@ def notify_batch_night(*, processed_documents: int, processed_pages: int,
     subject = f"AskWRI parse batch night ({env})"
     message = (
         f"Parse batch night in {env}.\n\n"
+        + _date_line(eastern_date)
         + _night_lines(processed_documents, processed_pages, pending_documents, pending_pages)
     )
     _publish(subject, message)
