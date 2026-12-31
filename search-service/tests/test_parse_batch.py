@@ -103,6 +103,30 @@ def test_tick_polls_at_most_every_poll_interval(monkeypatch):
     assert len(polls) == 2
 
 
+def test_tick_does_not_poll_a_batch_it_just_submitted(monkeypatch):
+    """A batch submitted this tick is not readable yet: the first collection
+    attempt must wait a full poll interval, not run in the same tick."""
+    s = Settings(parse_backend="sonnet", openrouter_api_key=SecretStr("k"), parse_batch_enabled=True)
+    monkeypatch.setattr(batch, "get_settings", lambda: s)
+    monkeypatch.setattr(batch, "_last_poll", float("-inf"))
+    monkeypatch.setattr(batch, "submit", lambda now: 3)      # pages sent
+    polls = []
+    monkeypatch.setattr(batch, "collect", lambda now: polls.append(now))
+    monkeypatch.setattr(batch.time, "monotonic", lambda: 1000.0)
+    batch.tick()
+    assert polls == [], "a just-submitted batch must not be polled in the same tick"
+    assert batch._last_poll == 1000.0
+
+
+def test_not_readable_yet_is_a_503_with_that_detail():
+    from worker.parsing.batch_client import BatchAPIError
+    assert batch._not_readable_yet(
+        BatchAPIError("HTTP 503: Batch job batch-x was just accepted and is not readable yet.", status=503))
+    assert not batch._not_readable_yet(BatchAPIError("HTTP 503: unavailable", status=503))
+    assert not batch._not_readable_yet(BatchAPIError("HTTP 502: bad gateway", status=502))
+    assert not batch._not_readable_yet(ConnectionError("reset"))
+
+
 def test_run_tick_survives_a_batch_failure(monkeypatch):
     from worker import main
     monkeypatch.setattr(main, "_embed_sweep_tick", lambda: None)

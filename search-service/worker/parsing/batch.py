@@ -106,6 +106,12 @@ def _apportion(billed: float, weights: list) -> list:
     return [billed * w / total for w in weights]
 
 
+def _not_readable_yet(exc: Exception) -> bool:
+    """OpenRouter's 503 for a batch that was just accepted and is not readable
+    yet. A normal state for a fresh batch, not a failure."""
+    return getattr(exc, "status", None) == 503 and "not readable yet" in str(exc)
+
+
 # A document's current pages that a batch has not finished and that hold its
 # job back. A submitted page always holds it. Oversized pages never go in a
 # batch, and an immediate job's pending pages are parsed in real time on the next
@@ -165,6 +171,50 @@ def _release(conn, document_ids) -> int:
         f"""UPDATE ingestion_jobs j SET awaiting_batch = false, updated_at = now()
             WHERE j.status = 'queued' AND j.awaiting_batch AND j.document_id = ANY(%s)
               AND NOT {_STILL_WAITING}""", (ids,)).rowcount
+
+
+def _pending_counts(conn) -> tuple[int, int]:
+    """Documents and pages still waiting for a later night's batch."""
+    row = conn.execute(
+        """SELECT count(DISTINCT p.document_id), count(*)
+           FROM parse_pages p
+           JOIN ingestion_jobs j ON j.document_id = p.document_id
+                AND j.status = 'queued' AND j.awaiting_batch
+           JOIN documents d ON d.id = p.document_id
+           WHERE p.status = 'pending' AND NOT p.oversized
+             AND d.status <> 'withdrawn'
+             AND (d.content_hash IS NULL OR p.content_hash = d.content_hash)"""
+    ).fetchone()
+    return int(row[0] or 0), int(row[1] or 0)
+
+
+def _stuck_counts(conn) -> tuple[int, int]:
+    """Waiting jobs whose pages are all 'returned' (the batch answered) but
+    that are still parked: nothing is pending or submitted, so no later night
+    will ever pick them up. A job with 'submitted' pages is in flight, not
+    stuck, and is not counted here.
+
+    Scoped to the document's CURRENT content hash and excluding withdrawn
+    documents, like _pending_counts: parse-page rows survive a re-upload, so
+    an old batch's 'returned' rows must not make a fresh job look stalled or
+    alert on a withdrawn document."""
+    row = conn.execute(
+        """SELECT count(DISTINCT j.document_id), count(p.id)
+           FROM ingestion_jobs j
+           JOIN documents d ON d.id = j.document_id
+           JOIN parse_pages p ON p.document_id = j.document_id
+                AND p.status = 'returned'
+                AND (d.content_hash IS NULL OR p.content_hash = d.content_hash)
+           WHERE j.status = 'queued' AND j.awaiting_batch
+             AND d.status <> 'withdrawn'
+             AND NOT EXISTS (
+                 SELECT 1 FROM parse_pages q
+                 WHERE q.document_id = j.document_id
+                   AND (d.content_hash IS NULL OR q.content_hash = d.content_hash)
+                   AND (q.status = 'submitted'
+                        OR (q.status = 'pending' AND NOT q.oversized)))"""
+    ).fetchone()
+    return int(row[0] or 0), int(row[1] or 0)
 
 
 def _unsend(conn, batch_row_id, reason: str, status: str) -> tuple[int, int]:
@@ -304,16 +354,33 @@ def _apply(row_id, items: dict, billed: float, s) -> None:
         conn.execute("UPDATE parse_batches SET status = 'collected', billed_cost = %s, error = NULL, "
                      "completed_at = now() WHERE id = %s", (billed, row_id))
         released = _release(conn, [p[1] for p in pages])
+        pending_documents, pending_pages = _pending_counts(conn)
+        date_row = conn.execute("SELECT eastern_date FROM parse_batches WHERE id = %s",
+                                (row_id,)).fetchone()
+        eastern_date = str(date_row[0]) if date_row else None
+    all_documents = set(document_by_page.values())
     logger.info("batch %s: %d returned, %d failed, billed $%.4f; %d documents ready",
                 row_id, len(got), failed, billed, released)
     if failed:
-        all_documents = set(document_by_page.values())
         notify.notify_batch_failure(
             succeeded_documents=len(all_documents - failed_documents),
             retry_next_night_documents=0,
             other_failure_documents=len(failed_documents),
             failed_pages=failed,
             reason="batch items failed; affected pages will be parsed in real time",
+            processed_documents=len(all_documents - failed_documents),
+            processed_pages=len(pages) - failed,
+            pending_documents=pending_documents,
+            pending_pages=pending_pages,
+            eastern_date=eastern_date,
+        )
+    else:
+        notify.notify_batch_night(
+            processed_documents=len(all_documents),
+            processed_pages=len(pages),
+            pending_documents=pending_documents,
+            pending_pages=pending_pages,
+            eastern_date=eastern_date,
         )
 
 
@@ -368,7 +435,12 @@ def collect(now: datetime) -> None:
                 continue
             try:
                 b = batch_client.get(ob_id)
-            except batch_client.BatchAPIError:
+            except batch_client.BatchAPIError as exc:
+                if _not_readable_yet(exc) and now - since < timedelta(
+                        minutes=s.parse_batch_readable_grace_minutes):
+                    # A batch OpenRouter just accepted is not readable yet: a
+                    # normal state, not a failure. Wait for the next poll.
+                    continue
                 if not stale:
                     raise
                 b = {}
@@ -441,6 +513,7 @@ def submit(now: datetime) -> int:
     day = due_date(now, s)
     take, held = [], []
     row_id = None
+    empty_night = False
     expired_pages = expired_documents = 0
     with get_pool().connection() as conn:
         with conn.transaction():
@@ -465,6 +538,7 @@ def submit(now: datetime) -> int:
                                    updated_at = now() WHERE id = ANY(%s)""", (row_id, [r[0] for r in take]))
                 else:
                     conn.execute("INSERT INTO parse_batches (eastern_date, status) VALUES (%s, 'empty')", (day,))
+                    empty_night = True
     if expired_documents:
         notify.notify_batch_failure(
             succeeded_documents=0,
@@ -473,6 +547,26 @@ def submit(now: datetime) -> int:
             failed_pages=expired_pages,
             reason=f"HTTP 402 persisted for {s.parse_batch_retry_days} days; released to real time",
         )
+    if empty_night:
+        with get_pool().connection() as conn:
+            pending_documents, pending_pages = _pending_counts(conn)
+            stuck_documents, stuck_pages = _stuck_counts(conn)
+        if stuck_documents:
+            notify.notify_batch_failure(
+                succeeded_documents=0, retry_next_night_documents=0,
+                other_failure_documents=0, stalled_documents=stuck_documents,
+                failed_pages=stuck_pages,
+                reason="documents are parked but every page already returned and nothing is "
+                       "pending; no later night will batch them",
+                pending_documents=pending_documents, pending_pages=pending_pages,
+                eastern_date=str(day),
+            )
+        elif pending_documents or pending_pages:
+            notify.notify_batch_night(
+                processed_documents=0, processed_pages=0,
+                pending_documents=pending_documents, pending_pages=pending_pages,
+                eastern_date=str(day),
+            )
     if row_id is None:
         return 0
     if held:
@@ -548,7 +642,10 @@ def tick(now: datetime | None = None) -> None:
     # parked for a batch must still be released (the kill switch) and the
     # batches already sent must still be collected.
     if s.parse_batch_enabled and s.parse_backend == "sonnet":
-        submit(now)
+        if submit(now):
+            # A batch just submitted is not readable yet: wait a full poll
+            # interval before the first collection attempt.
+            _last_poll = time.monotonic()
     else:
         release_all()
     if time.monotonic() - _last_poll >= s.parse_batch_poll_minutes * 60:
