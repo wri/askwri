@@ -29,7 +29,7 @@ annotated-types==0.8.0
     # via
     #   -c requirements.txt
     #   pydantic
-anthropic==2.15.0
+anthropic==2.25.0
     # via
     #   -c requirements.txt
     #   -r requirements.in
@@ -47,9 +47,9 @@ attrs==26.1.0
     # via
     #   -c requirements.txt
     #   aiohttp
-awscrt==0.38.0
+awscrt==0.38.3
     # via botocore
-banks==2.5.1
+banks==2.5.2
     # via
     #   -c requirements.txt
     #   -r requirements.in
@@ -62,11 +62,11 @@ bm25s==0.3.10
     # via
     #   -c requirements.txt
     #   llama-index-retrievers-bm25
-boto3==1.44.14
+boto3==1.45.10
     # via
     #   -c requirements.txt
     #   -r requirements.in
-botocore==1.44.18
+botocore==1.45.11
     # via
     #   -c requirements.txt
     #   -r requirements-dev.in
@@ -121,7 +121,7 @@ docstring-parser==0.18.0
     # via
     #   -c requirements.txt
     #   anthropic
-fastapi==0.165.0
+fastapi==0.170.3
     # via
     #   -c requirements.txt
     #   -r requirements.in
@@ -260,7 +260,7 @@ marshmallow==3.26.2
     # via
     #   -c requirements.txt
     #   dataclasses-json
-multidict==7.2.1
+multidict==7.3.0
     # via
     #   -c requirements.txt
     #   -r requirements.in
@@ -284,7 +284,7 @@ nltk==3.10.4
     #   -r requirements.in
     #   llama-index
     #   llama-index-core
-numpy==2.5.5
+numpy==2.6.0
     # via
     #   -c requirements.txt
     #   -r requirements.in
@@ -341,11 +341,11 @@ propcache==0.5.2
     #   -c requirements.txt
     #   aiohttp
     #   yarl
-psycopg==3.3.9
+psycopg==3.3.11
     # via
     #   -c requirements.txt
     #   -r requirements.in
-psycopg-binary==3.3.9
+psycopg-binary==3.3.11
     # via
     #   -c requirements.txt
     #   psycopg
@@ -369,7 +369,7 @@ pydantic-core==2.50.5
     # via
     #   -c requirements.txt
     #   pydantic
-pydantic-settings==2.16.3
+pydantic-settings==2.16.4
     # via
     #   -c requirements.txt
     #   -r requirements.in
@@ -380,7 +380,7 @@ pypdf==6.21.4
     #   -c requirements.txt
     #   -r requirements.in
     #   llama-index-readers-file
-pypdfium2==5.15.2
+pypdfium2==5.16.1
     # via
     #   -c requirements.txt
     #   -r requirements.in
@@ -402,13 +402,13 @@ python-dateutil==2.9.0.post0
     #   -c requirements.txt
     #   botocore
     #   pandas
-python-dotenv==1.2.4
+python-dotenv==1.2.5
     # via
     #   -c requirements.txt
     #   -r requirements.in
     #   pydantic-settings
     #   uvicorn
-python-multipart==0.0.34
+python-multipart==0.0.37
     # via
     #   -c requirements.txt
     #   -r requirements.in
@@ -474,12 +474,12 @@ tenacity==9.1.4
     # via
     #   -c requirements.txt
     #   llama-index-core
-tiktoken==0.13.0
+tiktoken==0.14.0
     # via
     #   -c requirements.txt
     #   -r requirements.in
     #   llama-index-core
-tinytag==2.3.2
+tinytag==2.3.4
     # via
     #   -c requirements.txt
     #   -r requirements.in
@@ -534,13 +534,13 @@ tzdata==2026.3
     # via
     #   -c requirements.txt
     #   pandas
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   -c requirements.txt
     #   -r requirements.in
     #   botocore
     #   requests
-uvicorn==0.55.0
+uvicorn==0.58.0
     # via
     #   -c requirements.txt
     #   -r requirements.in

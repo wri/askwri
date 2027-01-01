@@ -8,18 +8,18 @@
 #   ./scripts/compile-requirements.sh
 #
 # Core FastAPI and dependencies
-fastapi>=0.165.0,<1.0.0
-uvicorn[standard]>=0.55.0,<1.0.0
+fastapi>=0.170.3,<1.0.0
+uvicorn[standard]>=0.58.0,<1.0.0
 pydantic>=2.14.4,<3.0.0
-pydantic-settings>=2.16.3,<3.0.0
-python-multipart>=0.0.34,<0.1.0
-python-dotenv>=1.2.4
+pydantic-settings>=2.16.4,<3.0.0
+python-multipart>=0.0.37,<0.1.0
+python-dotenv>=1.2.5
 
 # Core LlamaIndex - using latest versions
 llama-index>=0.14.26
 llama-index-readers-file>=0.8.0
 openai>=2.54.0
-anthropic>=2.15.0   # scripts/batch_parse.py: one-time Batch rebuild
+anthropic>=2.25.0   # scripts/batch_parse.py: one-time Batch rebuild
 
 # Hybrid retrieval (dense encode + rerank are Bedrock API calls — spec v3;
 # no in-process models, so no sentence-transformers/onnxruntime/optimum)
@@ -29,7 +29,7 @@ rank-bm25>=0.2.2
 # Data processing (scipy is a direct dep of the sparse-lane scripts —
 # scripts/build_sparse_keyword.py — not just a transitive of removed models)
 pandas>=2.3.3
-numpy>=2.5.5
+numpy>=2.6.0
 scipy>=1.18.1
 
 # HTTP client
@@ -39,17 +39,17 @@ requests>=2.34.2
 certifi>=2026.11.20
 
 # Postgres / pgvector (system of record for chunks + embeddings)
-psycopg[binary,pool]>=3.3.9
+psycopg[binary,pool]>=3.3.11
 pgvector>=0.5.1
 
 # Phase 1 ingestion worker
-boto3>=1.44.14
+boto3>=1.45.10
 langdetect>=1.0.9
 opencc-python-reimplemented>=0.1.7
 # Pre-send token estimate for the Bedrock embed pacer (app/bedrock_embed.py).
 # Already a transitive dep of llama-index-core, which also ships the BPE cache
 # in its wheel — so the estimate works offline in the deploy image.
-tiktoken>=0.13.0
+tiktoken>=0.14.0
 
 # Security floors (docs/security/advisory-sweep-2026-10-22.md).
 #
@@ -58,13 +58,13 @@ tiktoken>=0.13.0
 # named here. Delete a floor once the package that pulls it in requires the same
 # version anyway.
 pypdf>=6.21.4        # parse stage reads untrusted PDFs
-pypdfium2>=4.30.0    # parse ladder: render oversized/overflowing pages; page text layer
+pypdfium2>=5.16.1    # parse ladder: render oversized/overflowing pages; page text layer
 nltk>=3.10.4         # via llama-index-core sentence splitting
 pillow>=13.0.0       # via llama-index-readers-file; also builds the raster-PDF
                      # fixture for test_parse_backend.py, so a llama-index bump
                      # that drops it becomes a resolver change, not a test error
 aiohttp>=3.14.5      # via llama-index-core
-urllib3>=2.8.0       # via boto3 / requests
-multidict>=7.2.1     # via aiohttp
-banks>=2.5.1         # via llama-index-core prompt templates
-tinytag>=2.3.2       # via llama-index-readers-file
+urllib3>=2.8.1       # via boto3 / requests
+multidict>=7.3.0     # via aiohttp
+banks>=2.5.2         # via llama-index-core prompt templates
+tinytag>=2.3.4       # via llama-index-readers-file
